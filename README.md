@@ -3,6 +3,14 @@
 A local-first AI workbench for Windows, written in Rust + iced. Chat with models running on your own GPU, give them
 tools scoped to a project folder, and let them remember and learn.
 
+![Chat: the model writing a file, with live line counts and its task list](docs/chat.png)
+
+![Models: recommendations for this PC from the Nightperch Engine](docs/models.png)
+
+## Download
+Get the installer from [Releases](https://github.com/quietsource/Nightperch/releases). The builds are not code-signed, so
+Windows SmartScreen may warn you the first time.
+
 ## What it does
 - **Two local engines** – llama.cpp (set up automatically for your GPU: CUDA, Vulkan or CPU) and the bundled Nightperch Engine.
 - **Model browser** – search Hugging Face, see per-quantization sizes and fit hints, download with pause and resume.
