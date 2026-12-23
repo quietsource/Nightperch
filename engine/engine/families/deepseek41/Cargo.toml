@@ -1,0 +1,21 @@
+[package]
+name = "perchcore-family-deepseek41"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-artifacts = { path = "../../artifacts" }
+perchcore-family-common = { path = "../common" }
+perchcore-family-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+perchcore-family-common = { path = "../common", features = ["catalog-headers"] }
+# The slice header fixture (`engine/fixtures/assessment/headers`) is gzipped.
+flate2.workspace = true
+# The reference's Engram rows of the R1 fixtures (`tests/fixtures/engram_rows.json`).
+serde_json.workspace = true
+sha2 = "=0.11.0"
+
+[lints]
+workspace = true

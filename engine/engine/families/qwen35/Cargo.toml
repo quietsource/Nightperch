@@ -1,0 +1,18 @@
+[package]
+name = "perchcore-family-qwen35"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-artifacts = { path = "../../artifacts" }
+perchcore-family-common = { path = "../common" }
+perchcore-family-contracts = { path = "../contracts" }
+perchcore-family-qwen = { path = "../qwen" }
+sha2 = "=0.11.0"
+
+[dev-dependencies]
+perchcore-family-common = { path = "../common", features = ["catalog-headers"] }
+
+[lints]
+workspace = true

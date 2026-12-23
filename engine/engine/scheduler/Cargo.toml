@@ -1,0 +1,22 @@
+[package]
+name = "perchcore-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-generation = { path = "../generation" }
+perchcore-family-contracts = { path = "../families/contracts" }
+perchcore-executor = { path = "../executor" }
+perchcore-state = { path = "../state" }
+seismic-threads.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The controlled execution domain (`fixtures`), for the owner's tests.
+perchcore-executor = { path = "../executor", features = ["fixtures"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

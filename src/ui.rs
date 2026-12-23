@@ -1,0 +1,842 @@
+//! Core view primitives, the floating island, Spaces board and Chat.
+use crate::menu::{ctx, Editor, Target};
+use crate::app::*;
+use crate::icons::icon;
+use crate::store::{Approval, Conversation, Workspace};
+use crate::theme::{self, *};
+use crate::tools;
+use std::time::Instant;
+use iced::font::Weight;
+use iced::widget::{column, container, mouse_area, responsive, row, scrollable, space, stack, text, text_editor, Column, Text};
+use iced::{mouse, Alignment, Background, Border, Color, Element, Font, Length, Padding};
+use iced::widget::text_editor::{Binding, Status as EdStatus};
+
+pub type El<'a> = Element<'a, Msg>;
+pub const COMPOSER_W: f32 = 1240.0;
+pub const THREAD_W: f32 = 1500.0;
+
+pub fn sans() -> Font { Font::with_name("Segoe UI") }
+pub fn semi() -> Font { Font { weight: Weight::Semibold, ..Font::with_name("Segoe UI") } }
+pub fn txt<'a>(s: impl Into<String>, size: f32, c: Color) -> Text<'a> { text(s.into()).size(size).font(sans()).color(theme::fade(c)) }
+pub fn bold<'a>(s: impl Into<String>, size: f32, c: Color) -> Text<'a> { text(s.into()).size(size).font(semi()).color(theme::fade(c)) }
+pub fn pad(v: f32, h: f32) -> Padding { Padding::from([v, h]) }
+pub fn gap<'a>(w: f32, h: f32) -> El<'a> { space().width(Length::Fixed(w)).height(Length::Fixed(h)).into() }
+pub fn fill<'a>() -> El<'a> { space().width(Length::Fill).into() }
+
+#[derive(Clone, Copy)]
+pub struct Look { pub base: Color, pub hover: Color, pub line: Color, pub line_hover: Color, pub radius: f32, pub pad: Padding, pub width: Length }
+impl Look {
+    pub fn primary() -> Look { Look { base: PRIMARY, hover: hex(0xB8C5FF), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(10.0, 20.0), width: Length::Shrink } }
+    pub fn tonal() -> Look { Look { base: alpha(SURFACE3, 0.55), hover: SURFACE3, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(9.0, 16.0), width: Length::Shrink } }
+    pub fn ghost() -> Look { Look { base: alpha(SURFACE3, 0.0), hover: alpha(SURFACE3, 0.9), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 12.0, pad: pad(8.0, 10.0), width: Length::Fill } }
+    pub fn chip(active: bool) -> Look {
+        // quiet at rest: no box, no outline; a soft tint when selected, a soft wash on hover
+        if active { Look { base: alpha(PRIMARY, 0.13), hover: alpha(PRIMARY, 0.18), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(7.0, 14.0), width: Length::Shrink } }
+        else { Look { base: alpha(SURFACE3, 0.0), hover: alpha(SURFACE3, 0.7), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(7.0, 14.0), width: Length::Shrink } }
+    }
+    pub fn card() -> Look { Look { base: alpha(SURFACE2, 0.0), hover: alpha(SURFACE2, 0.9), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 20.0, pad: pad(14.0, 16.0), width: Length::Fill } }
+    pub fn danger() -> Look { Look { base: alpha(RED, 0.0), hover: alpha(RED, 0.16), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(9.0, 16.0), width: Length::Shrink } }
+    pub fn icon_btn() -> Look { Look { base: alpha(SURFACE3, 0.0), hover: SURFACE3, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(8.0, 8.0), width: Length::Shrink } }
+    pub fn w(mut self, w: Length) -> Look { self.width = w; self }
+    pub fn p(mut self, p: Padding) -> Look { self.pad = p; self }
+    pub fn r(mut self, r: f32) -> Look { self.radius = r; self }
+}
+
+fn badge_small<'a>(t: &str) -> El<'a> { container(txt(t.to_string(), 10.5, MUTED)).padding(pad(2.0, 8.0)).style(theme::tinted(alpha(MUTED, 0.1), alpha(MUTED, 0.25), 999.0)).into() }
+
+/// The message box, so it can be given the keyboard back.
+pub const COMPOSER: &str = "composer";
+
+impl App {
+    /// Hover-animated tappable surface: the primitive every button/chip/card is built from.
+    pub fn tap<'a>(&self, key: &str, content: impl Into<El<'a>>, msg: Option<Msg>, look: Look) -> El<'a> {
+        let t = self.anims.get(&format!("h:{key}"));
+        let f = theme::cur_fade();
+        let enabled = msg.is_some();
+        let (bg, line) = (lerp(look.base, look.hover, if enabled { t } else { 0.0 }), lerp(look.line, look.line_hover, if enabled { t } else { 0.0 }));
+        let c = container(content.into()).padding(look.pad).width(look.width).align_y(Alignment::Center).style(move |_| container::Style {
+            background: Some(Background::Color(fa(f, if enabled { bg } else { alpha(bg, bg.a * 0.5) }))),
+            border: Border { color: fa(f, line), width: 1.0, radius: look.radius.into() }, ..Default::default() });
+        let mut m = mouse_area(c).on_enter(Msg::Hover(key.to_string())).on_exit(Msg::Unhover(key.to_string())).interaction(if enabled { mouse::Interaction::Pointer } else { mouse::Interaction::NotAllowed });
+        if let Some(msg) = msg { m = m.on_press(msg); }
+        m.into()
+    }
+    pub fn btn<'a>(&self, key: &str, ic: Option<&'static str>, label: &str, msg: Option<Msg>, look: Look, fg: Color) -> El<'a> {
+        let mut r = row![].spacing(8).align_y(Alignment::Center);
+        if let Some(i) = ic { r = r.push(icon(i, 16.0, fg)); }
+        r = r.push(bold(label, 14.0, fg));
+        self.tap(key, r, msg, look)
+    }
+    pub fn icon_btn<'a>(&self, key: &str, ic: &'static str, msg: Option<Msg>, color: Color) -> El<'a> {
+        self.tap(key, icon(ic, 17.0, color), msg, Look::icon_btn())
+    }
+    pub fn switch<'a>(&self, key: &str, on: bool, msg: Option<Msg>) -> El<'a> {
+        let t = if self.anims.has(&format!("tg:{key}")) { self.anims.get(&format!("tg:{key}")) } else if on { 1.0 } else { 0.0 }.clamp(0.0, 1.0);
+        let f = theme::cur_fade();
+        let track = lerp(SURFACE3, PRIMARY, t);
+        let knob = lerp(MUTED, ON_PRIMARY, t);
+        let l = (t * 100.0) as u16 + 1; let r = ((1.0 - t) * 100.0) as u16 + 1;
+        let inner = row![space().width(Length::FillPortion(l)), container(space()).width(18).height(18).style(move |_| container::Style { background: Some(Background::Color(fa(f, knob))), border: Border { radius: 9.0.into(), ..Default::default() }, ..Default::default() }), space().width(Length::FillPortion(r))].align_y(Alignment::Center);
+        let c = container(inner).width(42).height(24).padding(3).style(move |_| container::Style { background: Some(Background::Color(fa(f, track))), border: Border { radius: 12.0.into(), ..Default::default() }, ..Default::default() });
+        let mut m = mouse_area(c).interaction(mouse::Interaction::Pointer);
+        if let Some(msg) = msg { m = m.on_press(msg); }
+        m.into()
+    }
+    pub fn bar<'a>(&self, frac: f32, color: Color, h: f32) -> El<'a> {
+        let f = theme::cur_fade();
+        let p = (frac.clamp(0.0, 1.0) * 1000.0) as u16;
+        let seg = |c: Color| container(space()).height(h).style(move |_| container::Style { background: Some(Background::Color(fa(f, c))), border: Border { radius: (h / 2.0).into(), ..Default::default() }, ..Default::default() });
+        container(row![seg(color).width(Length::FillPortion(p.max(1))), space().width(Length::FillPortion(1000 - p.min(999)))]).width(Length::Fill).height(h)
+            .style(move |_| container::Style { background: Some(Background::Color(fa(f, SURFACE3))), border: Border { radius: (h / 2.0).into(), ..Default::default() }, ..Default::default() }).into()
+    }
+
+    // ------------------------------------------------------------------ shell
+    pub fn view(&self) -> El<'_> {
+        let enter = self.anims.get("enter").clamp(0.0, 1.0);
+        theme::set_fade(1.0);
+        let side_t = self.anims.get("side").clamp(0.0, 1.0);
+        let sidebar = container(self.sidebar()).width(Length::Fixed(224.0 * side_t)).clip(true).height(Length::Fill);
+        let top = self.topbar(side_t < 0.5);
+        theme::set_fade(enter);
+        let slide = (1.0 - enter) * 14.0;
+        let body = match self.screen {
+            Screen::Board | Screen::Chat => self.chat(),
+            Screen::Models => self.models(),
+            Screen::Skills => self.skills_view(),
+            Screen::Connect => self.connect_view(),
+            Screen::Memory => self.memory_view(),
+            Screen::Settings => self.settings_view(),
+        };
+        let body = container(body).padding(Padding { top: slide, ..Padding::ZERO }).width(Length::Fill).height(Length::Fill);
+        theme::set_fade(1.0);
+        let grad = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI)).add_stop(0.0, hex(0x171A21)).add_stop(1.0, hex(0x0F1216));
+        let main = container(column![top, body]).width(Length::Fill).height(Length::Fill);
+        let hair = container(space()).width(1).height(Length::Fill).style(|_| container::Style { background: Some(Background::Color(alpha(Color::WHITE, 0.05))), ..Default::default() });
+        let rad = 0.0_f32;
+        let shell = container(row![sidebar, if side_t > 0.02 { hair.into() } else { gap(0.0, 0.0) }, main]).width(Length::Fill).height(Length::Fill).clip(true)
+            .style(move |_| container::Style { background: Some(Background::Gradient(grad.into())), border: Border { radius: rad.into(), ..Default::default() }, ..Default::default() });
+        let mut layers: Vec<El<'_>> = vec![shell.into()];
+        if let Some(s) = self.sheet_layer() { layers.push(s); }
+        if self.dl_panel && self.has_dl_history() && side_t > 0.5 { layers.push(self.dl_panel_layer()); }
+        if let Some((msg, err, _)) = &self.toast {
+            let a = self.anims.get("toast").clamp(0.0, 1.0);
+            let col = if *err { RED } else { TEAL };
+            let f = a;
+            let t = container(row![icon(if *err { "x" } else { "check" }, 16.0, col), txt(msg.clone(), 14.0, TEXT)].spacing(10).align_y(Alignment::Center))
+                .padding(pad(12.0, 18.0)).style(move |_| container::Style { background: Some(Background::Color(fa(f, SURFACE3))), border: Border { color: fa(f, alpha(col, 0.5)), width: 1.0, radius: 999.0.into() }, shadow: iced::Shadow { color: Color { a: 0.4 * f, ..Color::BLACK }, offset: iced::Vector::new(0.0, 8.0), blur_radius: 24.0 }, ..Default::default() });
+            layers.push(container(t).center_x(Length::Fill).align_y(iced::alignment::Vertical::Bottom).padding(Padding { bottom: 40.0 - 14.0 * (1.0 - a), ..Padding::ZERO }).width(Length::Fill).height(Length::Fill).into());
+        }
+        if !self.maximized { layers.push(self.resize_edges()); }
+        if let Some(d) = self.dialog_layer() { layers.push(d); }
+        if let Some(m) = self.menu_layer() { layers.push(m); }
+        // anything with no menu of its own gets the general one
+        ctx(Target::App, stack(layers))
+    }
+
+    fn resize_edges(&self) -> El<'_> {
+        use iced::window::Direction as D;
+        let h = |d: D, w: Length, hh: Length, it: mouse::Interaction| -> El<'_> { mouse_area(space().width(w).height(hh)).on_press(Msg::WinResize(d)).interaction(it).into() };
+        let (c, e) = (Length::Fixed(10.0), Length::Fixed(5.0));
+        column![
+            row![h(D::NorthWest, c, c, mouse::Interaction::ResizingDiagonallyDown), h(D::North, Length::Fill, e, mouse::Interaction::ResizingVertically), h(D::NorthEast, c, c, mouse::Interaction::ResizingDiagonallyUp)],
+            row![h(D::West, e, Length::Fill, mouse::Interaction::ResizingHorizontally), space().width(Length::Fill), h(D::East, e, Length::Fill, mouse::Interaction::ResizingHorizontally)].height(Length::Fill),
+            row![h(D::SouthWest, c, c, mouse::Interaction::ResizingDiagonallyUp), h(D::South, Length::Fill, e, mouse::Interaction::ResizingVertically), h(D::SouthEast, c, c, mouse::Interaction::ResizingDiagonallyDown)],
+        ].width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn side_item<'a>(&self, key: &str, ic: Option<&'static str>, label: &str, selected: bool, strong: bool, indent: f32, msg: Msg) -> El<'a> {
+        let col = if selected || strong { TEXT } else { hex(0xB9BFCB) };
+        let f = theme::cur_fade();
+        let mut r = row![].spacing(10).align_y(Alignment::Center);
+        r = r.push(container(space()).width(3).height(14).style(move |_| container::Style { background: Some(Background::Color(fa(f, if selected { PRIMARY } else { Color::TRANSPARENT }))), border: Border { radius: 2.0.into(), ..Default::default() }, ..Default::default() }));
+        r = r.push(gap(indent, 0.0));
+        if let Some(i) = ic { r = r.push(icon(i, 16.0, if selected { PRIMARY } else if strong { TEXT } else { MUTED })); }
+        r = r.push(if strong { bold(label.to_string(), 13.5, col) } else { txt(label.to_string(), 13.5, col) });
+        self.tap(key, r, Some(msg), Look { base: if selected { alpha(PRIMARY, 0.09) } else { alpha(Color::WHITE, 0.0) }, hover: if selected { alpha(PRIMARY, 0.13) } else { alpha(Color::WHITE, 0.045) }, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 11.0, pad: pad(7.0, 8.0), width: Length::Fill })
+    }
+    /// The guide line joining a chat to its project: a vertical stem with a short elbow.
+    fn branch<'a>(&self, last: bool) -> El<'a> {
+        let f = theme::cur_fade();
+        let line = move |w: f32, h: Length| container(space()).width(w).height(h).style(move |_| container::Style { background: Some(Background::Color(fa(f, alpha(Color::WHITE, 0.11)))), ..Default::default() });
+        let stem = column![line(1.0, Length::Fill), if last { container(space()).height(Length::Fill).width(1) } else { line(1.0, Length::Fill) }];
+        container(row![stem, column![space().height(Length::Fill), line(8.0, Length::Fixed(1.0)), space().height(Length::Fill)]].height(Length::Fill)).padding(Padding { left: 17.0, ..Padding::ZERO }).height(Length::Fill).into()
+    }
+    fn leaf<'a>(&self, c: &Conversation, last: bool) -> El<'a> {
+        let on = self.cur.as_deref() == Some(&c.id) && matches!(self.screen, Screen::Chat | Screen::Board);
+        let item = self.tap(&format!("sc{}", c.id), txt(short(&c.title, 23), 13.0, if on { TEXT } else { hex(0xAEB5C4) }), Some(Msg::OpenConv(c.id.clone())),
+            Look { base: alpha(PRIMARY, if on { 0.11 } else { 0.0 }), hover: if on { alpha(PRIMARY, 0.15) } else { alpha(Color::WHITE, 0.045) }, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 9.0, pad: pad(5.0, 9.0), width: Length::Fill });
+        row![self.branch(last), ctx(Target::Chat(c.id.clone()), item)].spacing(3).height(30).align_y(Alignment::Center).into()
+    }
+
+    /// (label, fraction, speed bytes/s, active, any-error) across the runtime install and model downloads.
+    pub fn dl_summary(&self) -> (String, f32, f32, bool, bool) {
+        let active: Vec<&Download> = self.downloads.iter().filter(|d| !d.finished && d.err.is_none() && !d.paused).collect();
+        let eng_active: Vec<&crate::engine::Dl> = self.eng_dls.iter().filter(|d| !d.finished && d.failed.is_none()).collect();
+        if !eng_active.is_empty() && active.is_empty() {
+            // bytes and tuning work do not add up: count downloads while any is still arriving
+            let arriving = eng_active.iter().any(|d| !d.tuning);
+            let (done, total): (u64, u64) = eng_active.iter().filter(|d| d.tuning != arriving).fold((0, 0), |(a, b), d| (a + d.done, b + d.total));
+            let speed: f32 = eng_active.iter().map(|d| d.speed as f32).sum();
+            let label = if eng_active.len() == 1 { self.eng_recs.iter().find(|r| r.id == eng_active[0].model).map(|r| format!("{} {}", r.name, r.variant)).unwrap_or_else(|| "Model".into()) } else { format!("{} downloads", eng_active.len()) };
+            return (label, if total > 0 { done as f32 / total as f32 } else { 0.0 }, speed, true, false);
+        }
+        let paused = self.downloads.iter().filter(|d| d.paused).count() + self.eng_paused.len();
+        let errs = self.downloads.iter().any(|d| d.err.as_deref().map(|e| e != "Cancelled").unwrap_or(false)) || matches!(&self.rt, RtState::Failed(e) if e != "Cancelled");
+        if let RtState::Installing(_) = &self.rt { if active.is_empty() { return ("Setting up runtime".into(), self.rt_progress, 0.0, true, errs); } }
+        if !active.is_empty() {
+            let (done, total): (u64, u64) = active.iter().fold((0, 0), |(a, b), d| (a + d.done, b + d.total));
+            let speed: f32 = active.iter().map(|d| d.speed).sum();
+            let label = if active.len() == 1 { let (n, q) = crate::hf::pretty(&active[0].repo); if q.is_empty() { format!("{} {}", n, active[0].quant) } else { n } } else { format!("{} downloads", active.len()) };
+            return (label, if total > 0 { done as f32 / total as f32 } else { 0.0 }, speed, true, errs);
+        }
+        if paused > 0 { return (format!("{paused} paused"), 0.0, 0.0, false, errs); }
+        (if errs { "Download problem".into() } else { "Downloads complete".into() }, 1.0, 0.0, false, errs)
+    }
+
+    /// Slim progress indicator pinned above the sidebar entries; hidden when there is no download history.
+    fn dl_indicator(&self) -> Option<El<'_>> {
+        if !self.has_dl_history() { return None; }
+        let (label, frac, speed, active, errs) = self.dl_summary();
+        let col = if errs { RED } else if active { PRIMARY } else { TEAL };
+        let right: El<'_> = if active { txt(format!("{:.0}%", frac * 100.0), 11.5, MUTED).wrapping(iced::widget::text::Wrapping::None).into() } else { icon(if errs { "x" } else { "check" }, 13.0, col) };
+        let name = container(txt(short(&label, 18), 12.5, TEXT).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true);
+        let mut body = column![row![icon("download", 14.0, col), name, right].spacing(8).align_y(Alignment::Center), self.bar(if active { self.anims.get("dlbar").max(0.0) } else { frac }, col, 3.0)].spacing(8);
+        if active && speed > 0.0 { body = body.push(txt(format!("{}/s", crate::hf::human(speed as u64)), 11.0, FAINT)); }
+        Some(self.tap("dlind", body, Some(Msg::ToggleDlPanel), Look { base: alpha(SURFACE3, if self.dl_panel { 0.7 } else { 0.35 }), hover: alpha(SURFACE3, 0.7), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 14.0, pad: pad(10.0, 12.0), width: Length::Fill }))
+    }
+
+    /// One flat entry of the downloads panel: title and actions, thin bar, status.
+    fn dl_row<'a>(&self, title: String, status: String, status_col: Color, frac: f32, bar_col: Color, acts: Vec<El<'a>>) -> El<'a> {
+        let name = container(txt(short(&title, 34), 13.5, TEXT).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true);
+        let mut top = row![name].spacing(2).align_y(Alignment::Center).height(28);
+        for a in acts { top = top.push(a); }
+        column![top, self.bar(frac, bar_col, 3.0), txt(short(&status, 64), 11.5, status_col)].spacing(6).into()
+    }
+
+    fn dl_act<'a>(&self, key: &str, ic: &'static str, msg: Msg) -> El<'a> {
+        self.tap(key, icon(ic, 13.0, MUTED), Some(msg), Look { pad: pad(7.0, 7.0), ..Look::icon_btn() })
+    }
+
+    /// Detail panel that pops out beside the sidebar.
+    fn dl_panel_layer(&self) -> El<'_> {
+        use iced::alignment::{Horizontal, Vertical};
+        let a = self.anims.get("dlpop").clamp(0.0, 1.0);
+        theme::set_fade(a);
+        let mut rows: Column<'_, Msg> = column![].spacing(16);
+        let clear = self.tap("dl-clear", txt("Clear", 12.0, MUTED), Some(Msg::ClearDlHistory), Look { pad: pad(4.0, 10.0), ..Look::icon_btn() });
+        let head = row![bold("Downloads", 14.0, TEXT), fill(), clear].align_y(Alignment::Center);
+        // the runtime only needs a row while it is being set up or has failed
+        match &self.rt {
+            RtState::Installing(st) => rows = rows.push(self.dl_row("Model runtime".into(), st.clone(), MUTED, self.anims.get("rt"), PRIMARY, vec![self.dl_act("rt-cancel", "x", Msg::RtCancel)])),
+            RtState::Failed(e) => rows = rows.push(self.dl_row("Model runtime".into(), e.clone(), RED, self.anims.get("rt"), RED, vec![self.dl_act("rt-retry", "refresh", Msg::RtRetry)])),
+            _ => {}
+        }
+        for d in self.downloads.iter().rev() {
+            let (n, _) = crate::hf::pretty(&d.repo);
+            let title = if d.quant.is_empty() { n } else { format!("{n} · {}", d.quant) };
+            let frac = if d.total > 0 { d.done as f32 / d.total as f32 } else { 0.0 };
+            let eta = if d.speed > 1.0 { let s = ((d.total.saturating_sub(d.done)) as f32 / d.speed) as u64; if s >= 60 { format!(" · {}m {}s left", s / 60, s % 60) } else { format!(" · {s}s left") } } else { String::new() };
+            let (status, col): (String, Color) = if let Some(e) = &d.err { (e.clone(), if e == "Cancelled" { FAINT } else { RED }) } else if d.finished { (format!("Done · {}", crate::hf::human(d.total)), FAINT) } else if d.paused { (format!("Paused · {} of {}", crate::hf::human(d.done), crate::hf::human(d.total)), AMBER) } else { (format!("{} of {}{}{}", crate::hf::human(d.done), crate::hf::human(d.total), if d.speed > 0.0 { format!(" · {}/s", crate::hf::human(d.speed as u64)) } else { String::new() }, eta), MUTED) };
+            let mut acts = vec![];
+            if !d.finished && d.err.is_none() {
+                acts.push(if d.paused { self.dl_act(&format!("dlr{}", d.key), "play", Msg::DlResume(d.key.clone())) } else { self.dl_act(&format!("dlp{}", d.key), "pause", Msg::DlPause(d.key.clone())) });
+                acts.push(self.dl_act(&format!("dlx{}", d.key), "x", Msg::DlCancel(d.key.clone())));
+            }
+            let barcol = if d.err.is_some() { if d.err.as_deref() == Some("Cancelled") { SURFACE3 } else { RED } } else if d.finished { TEAL } else if d.paused { AMBER } else { PRIMARY };
+            rows = rows.push(ctx(Target::Download(d.key.clone()), self.dl_row(title, status, col, if d.finished { 1.0 } else { frac }, barcol, acts)));
+        }
+        for p in &self.eng_paused {
+            let frac = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
+            let acts = vec![self.dl_act(&format!("epr{}", p.model), "play", Msg::EngDlResume(p.model.clone())), self.dl_act(&format!("epx{}", p.model), "x", Msg::EngDlDiscard(p.model.clone()))];
+            rows = rows.push(ctx(Target::EngPaused(p.model.clone()), self.dl_row(p.name.clone(), format!("Paused · {} of {}", crate::hf::human(p.done), crate::hf::human(p.total)), AMBER, frac, AMBER, acts)));
+        }
+        for d in self.eng_dls.iter().rev() {
+            let name = self.eng_recs.iter().find(|r| r.id == d.model).map(|r| format!("{} {}", r.name, r.variant)).unwrap_or_else(|| "Model".into());
+            let frac = if d.total > 0 { d.done as f32 / d.total as f32 } else { 0.0 };
+            let (status, col): (String, Color) = if d.tuning && !d.finished { (if d.total > 0 { format!("{} · {:.0}%", d.stage, frac * 100.0) } else { d.stage.clone() }, MUTED) } else if let Some(e) = &d.failed { (e.clone(), RED) } else if d.finished { (if d.total > 0 { format!("Done · {}", crate::hf::human(d.total)) } else { "Done".into() }, FAINT) } else { (format!("{} of {}{}", crate::hf::human(d.done), crate::hf::human(d.total), if d.speed > 0 { format!(" · {}/s", crate::hf::human(d.speed)) } else { String::new() }), MUTED) };
+            let mut acts = vec![];
+            if !d.finished && d.failed.is_none() {
+                if !d.tuning { acts.push(self.dl_act(&format!("edp{}", d.id), "pause", Msg::EngDlPause(d.id.clone()))); }
+                acts.push(self.dl_act(&format!("edx{}", d.id), "x", Msg::EngDlCancel(d.id.clone())));
+            }
+            let bc = if d.failed.is_some() { RED } else if d.finished { TEAL } else { PRIMARY };
+            rows = rows.push(ctx(Target::EngDownload(d.id.clone()), self.dl_row(name, status, col, if d.finished { 1.0 } else { frac }, bc, acts)));
+        }
+        let card = container(column![head, scrollable(container(rows).padding(Padding { right: 6.0, ..Padding::ZERO })).style(theme::scroll_style).height(Length::Shrink)].spacing(14))
+            .padding(16).width(Length::Fixed(330.0)).max_height(460).style(theme::floating(hex(0x1D2127), 18.0));
+        theme::set_fade(1.0);
+        let placed = container(card).width(Length::Fill).height(Length::Fill).align_x(Horizontal::Left).align_y(Vertical::Bottom)
+            .padding(Padding { left: 224.0 + 8.0 + (1.0 - a) * -8.0, bottom: 206.0, top: 0.0, right: 0.0 });
+        let scrim = mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(Msg::ToggleDlPanel);
+        stack![scrim, placed].into()
+    }
+
+    fn side_label<'a>(&self, s: &str) -> El<'a> { container(txt(s.to_uppercase(), 10.5, FAINT)).padding(pad(8.0, 12.0)).into() }
+
+    fn sidebar(&self) -> El<'_> {
+        let f = 1.0;
+        let top = row![self.icon_btn("sb-toggle", "panel", Some(Msg::ToggleSidebar), MUTED), fill(), bold("Nightperch", 15.0, hex(0xC9D1E4)), fill(), self.icon_btn("sb-new", "pencil", Some(Msg::NewBlank), MUTED)].align_y(Alignment::Center);
+        let mut list: Column<'_, Msg> = column![].spacing(2);
+        let pinned: Vec<&Conversation> = self.convs.iter().filter(|c| c.pinned).collect();
+        if !pinned.is_empty() {
+            list = list.push(self.side_label("Pinned"));
+            for c in &pinned { list = list.push(ctx(Target::Chat(c.id.clone()), self.side_item(&format!("sc{}", c.id), Some("pin"), &short(&c.title, 21), self.cur.as_deref() == Some(&c.id) && matches!(self.screen, Screen::Chat | Screen::Board), false, 0.0, Msg::OpenConv(c.id.clone())))); }
+            list = list.push(gap(0.0, 10.0));
+        }
+        list = list.push(self.side_label("Projects"));
+        list = list.push(self.side_item("sb-newproj", Some("plus"), "New Project", false, false, 0.0, Msg::NewWorkspace));
+        for w in &self.workspaces {
+            let open = !self.collapsed.contains(&w.id);
+            let chats: Vec<&Conversation> = self.convs.iter().filter(|c| !c.pinned && c.ws_id.as_deref() == Some(&w.id)).collect();
+            let chev = self.tap(&format!("sv{}", w.id), icon(if open { "down" } else { "right" }, 12.0, FAINT), Some(Msg::ToggleProj(w.id.clone())), Look { pad: pad(7.0, 5.0), radius: 8.0, ..Look::icon_btn() });
+            let name = self.tap(&format!("sp{}", w.id), row![icon("folder", 15.0, TEXT), bold(short(&w.name, 17), 13.5, TEXT)].spacing(9).align_y(Alignment::Center), Some(Msg::ToggleProj(w.id.clone())), Look { pad: pad(7.0, 6.0), radius: 10.0, ..Look::ghost() });
+            list = list.push(ctx(Target::Project(w.id.clone()), row![chev, name, self.icon_btn(&format!("spn{}", w.id), "plus", Some(Msg::NewChat(Some(w.id.clone()))), FAINT)].spacing(1).align_y(Alignment::Center)));
+            if !open { continue; }
+            let n = chats.len();
+            if n == 0 { list = list.push(row![self.branch(true), container(txt("No chats yet", 12.5, FAINT)).padding(pad(6.0, 8.0))].height(30).align_y(Alignment::Center)); }
+            for (i, c) in chats.into_iter().enumerate() { list = list.push(self.leaf(c, i + 1 == n)); }
+        }
+        list = list.push(gap(0.0, 10.0)).push(self.side_label("Chats"));
+        list = list.push(self.side_item("sb-newchat", Some("pencil"), "New Chat", false, false, 0.0, Msg::NewBlank));
+        let free: Vec<&Conversation> = self.convs.iter().filter(|c| !c.pinned && c.ws_id.is_none()).collect();
+        if free.is_empty() { list = list.push(container(txt("No chats yet", 13.0, FAINT)).padding(pad(7.0, 12.0))); }
+        for c in free { list = list.push(ctx(Target::Chat(c.id.clone()), self.side_item(&format!("sc{}", c.id), None, &short(&c.title, 24), self.cur.as_deref() == Some(&c.id) && matches!(self.screen, Screen::Chat | Screen::Board), false, 6.0, Msg::OpenConv(c.id.clone())))); }
+        let mut bottom: Column<'_, Msg> = column![].spacing(2);
+        for s in [Screen::Models, Screen::Skills, Screen::Connect, Screen::Memory, Screen::Settings] {
+            bottom = bottom.push(self.side_item(&format!("nav{}", s.index()), Some(s.icon()), s.label(), self.screen == s, false, 0.0, Msg::Go(s)));
+        }
+        let mut col = column![top, gap(0.0, 8.0), scrollable(list).style(theme::scroll_style).height(Length::Fill)].spacing(8);
+        if let Some(ind) = self.dl_indicator() { col = col.push(ind); }
+        let col = col.push(bottom).padding(pad(12.0, 12.0)).width(Length::Fixed(224.0)).height(Length::Fill);
+        container(col).style(move |_| container::Style { background: Some(Background::Color(alpha(hex(0x0B0D11), 0.35))), ..Default::default() }).into()
+    }
+
+    fn topbar(&self, show_toggle: bool) -> El<'_> {
+        let chat = matches!(self.screen, Screen::Chat | Screen::Board);
+        let mut crumbs = row![].spacing(8).align_y(Alignment::Center);
+        if chat {
+            if let Some(w) = self.cur_ws() { crumbs = crumbs.push(icon("folder", 14.0, MUTED)).push(txt(short(&w.name, 22), 13.5, MUTED)).push(txt("/", 13.5, FAINT)); }
+            crumbs = crumbs.push(bold(short(&self.cur_conv().map(|c| c.title.clone()).unwrap_or_else(|| "New chat".into()), 44), 13.5, TEXT));
+        } else {
+            crumbs = crumbs.push(icon(self.screen.icon(), 15.0, MUTED)).push(bold(self.screen.label(), 13.5, TEXT));
+        }
+        let mut r = row![].spacing(8).align_y(Alignment::Center);
+        if show_toggle { r = r.push(self.icon_btn("tb-toggle", "panel", Some(Msg::ToggleSidebar), MUTED)); }
+        r = r.push(crumbs).push(fill());
+        let ctl = |key: &str, ic: &'static str, msg: Msg, danger: bool| {
+            let glyph = container(icon(ic, 10.0, hex(0xC3CAD9))).width(46).height(34).center_x(46).center_y(34);
+            self.tap(key, glyph, Some(msg), Look { base: alpha(Color::WHITE, 0.0), hover: if danger { hex(0xE81123) } else { alpha(Color::WHITE, 0.09) }, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 0.0, pad: pad(0.0, 0.0), width: Length::Shrink })
+        };
+        let ctls = row![ctl("w-min", "win-min", Msg::WinMin, false), ctl("w-max", if self.maximized { "win-restore" } else { "win-max" }, Msg::WinMax, false), ctl("w-close", "win-close", Msg::CloseRequested, true)];
+        // same inset and height as the sidebar's header row, so the two line up
+        let left = mouse_area(container(container(r).center_y(33).width(Length::Fill)).padding(Padding { top: 12.0, right: 8.0, bottom: 0.0, left: 12.0 }).width(Length::Fill).height(45)).on_press(Msg::WinDrag).on_double_click(Msg::WinMax);
+        row![left, ctls].align_y(Alignment::Start).width(Length::Fill).into()
+    }
+
+    // ------------------------------------------------------------------ chat
+    /// Shown above the composer while a model is being loaded.
+    fn model_loading_strip(&self) -> Option<El<'_>> {
+        let name = match &self.server { Server::Starting(m) => Some(crate::hf::pretty(m).0), _ => self.eng_loading.as_ref().map(|m| self.eng_name(m)) }?;
+        Some(container(row![self.spinner(26.0), column![txt(format!("Loading {}{}", short(&name, 40), self.dots()), 13.5, TEXT), txt("Moving the model onto your GPU. Your message sends as soon as it is ready.", 12.0, FAINT)].spacing(2)].spacing(12).align_y(Alignment::Center)).padding(pad(8.0, 18.0)).width(Length::Fill).center_x(Length::Fill).into())
+    }
+
+    pub fn chat(&self) -> El<'_> {
+        let empty = self.messages.is_empty() && self.live.is_none();
+        let main: El<'_> = if empty { self.hero() } else { { let mut c: Column<'_, Msg> = column![stack![self.thread(), self.scrubber()].width(Length::Fill).height(Length::Fill)]; if let Some(l) = self.model_loading_strip() { c = c.push(l); } c.push(self.composer_block()).width(Length::Fill).height(Length::Fill).into() } };
+        let base = container(main).width(Length::Fill).height(Length::Fill);
+        // Always the same two layers: changing the shape of the tree would reset the composer and drop its focus.
+        let over: El<'_> = match self.pop {
+            Some(p) => responsive(move |size| self.pop_layer(p, size)).into(),
+            None if !self.slash_items().is_empty() => responsive(move |size| self.slash_layer(size)).into(),
+            None => space().into(),
+        };
+        stack![base, over].into()
+    }
+
+    fn slash_layer(&self, size: iced::Size) -> El<'_> {
+        let w = size.width;
+        let cardw = (w - 48.0).clamp(300.0, COMPOSER_W);
+        let bottom = (size.height - self.composer_top(size.height) + 8.0).max(4.0);
+        container(container(self.slash_panel(self.slash_items())).width(Length::Fixed(cardw)))
+            .width(Length::Fill).height(Length::Fill).center_x(Length::Fill).align_y(iced::alignment::Vertical::Bottom)
+            .padding(Padding { bottom, ..Padding::ZERO }).into()
+    }
+
+    /// Where the composer (with whatever is docked on it) begins, measured from the top of the chat pane.
+    fn composer_top(&self, h: f32) -> f32 {
+        let empty = self.messages.is_empty() && self.live.is_none();
+        let lines = self.composer.line_count().max(1) as f32;
+        let card_h = 10.0 + (lines * 22.0 + 16.0).clamp(34.0, 200.0) + 8.0 + 38.0 + 10.0 + (self.attachments.len() as f32 / 9.0).ceil() * 84.0;
+        let todo = if self.todos.is_empty() || self.todos_hidden { 0.0 } else if self.todos_folded { 58.0 } else { (58.0 + 22.0 * self.todos.len() as f32).min(238.0) };
+        let dock = todo + if self.pending.is_some() { 66.0 } else { 0.0 };
+        if empty { h / 2.0 + 184.6 } else { h - 10.0 - card_h - dock }
+    }
+
+    /// Popover anchored directly above the composer button that opened it.
+    fn pop_layer(&self, p: Pop, size: iced::Size) -> El<'_> {
+        use iced::alignment::{Horizontal, Vertical};
+        let a = self.anims.get("pop").clamp(0.0, 1.0);
+        theme::set_fade(a);
+        let (w, h) = (size.width, size.height);
+        let cardw = (w - 48.0).clamp(300.0, COMPOSER_W);
+        let left = ((w - cardw) / 2.0).max(0.0);
+        let card_top = self.composer_top(h);
+        let bottom = (h - card_top + 8.0 - (1.0 - a) * 8.0).max(4.0);
+        let maxh = (card_top - 28.0).clamp(160.0, 560.0);
+        let (body, width, from_left, x): (El<'_>, f32, bool, f32) = match p {
+            Pop::Attach => (self.attach_menu(), 260.0, true, left + 16.0),
+            Pop::Shield => (self.inspector(), 340.0, true, left + 52.0),
+            Pop::Project => (self.proj_menu_body(), 290.0, true, left + 94.0),
+            Pop::Model => (self.model_panel(), 340.0, false, left + 56.0),
+            Pop::Context => (self.context_panel(), 360.0, false, left + 56.0 + 204.0 + 8.0),
+        };
+        let panel = container(body).width(Length::Fixed(width)).max_height(maxh).padding(8).style(theme::floating(hex(0x1D2127), 20.0));
+        let placed = container(panel).width(Length::Fill).height(Length::Fill)
+            .align_y(Vertical::Bottom).align_x(if from_left { Horizontal::Left } else { Horizontal::Right })
+            .padding(Padding { bottom, left: if from_left { (x - 8.0).max(8.0) } else { 0.0 }, right: if from_left { 0.0 } else { x }, top: 0.0 });
+        theme::set_fade(1.0);
+        let scrim = mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePop);
+        stack![scrim, placed].into()
+    }
+
+    fn pop_label<'a>(&self, t: &str) -> El<'a> { container(txt(t.to_uppercase(), 10.5, FAINT)).padding(pad(6.0, 8.0)).into() }
+
+    fn model_panel(&self) -> El<'_> {
+        let active = self.cfg_key();
+        let mut list: Column<'_, Msg> = column![].spacing(2);
+        if self.installed.is_empty() && self.eng_models.is_empty() && self.settings.endpoints.iter().all(|e| e.models.is_empty()) {
+            list = list.push(container(txt("No models yet — download one, or connect an API endpoint.", 13.0, MUTED)).padding(pad(8.0, 10.0)));
+        }
+        for (name, path, size) in &self.installed {
+            let pstr = path.to_string_lossy().to_string();
+            let is_active = self.is_selected(&pstr);
+            let on_perch = self.engine_for(&pstr) == "nightperch";
+            let eng_id = self.eng_local.get(&crate::app::path_key(&pstr));
+            let loaded = is_active && matches!(self.server, Server::On { .. }) && (!on_perch || eng_id == self.eng_loaded.as_ref());
+            let loading = is_active && (matches!(self.server, Server::Starting(_)) || (self.eng_loading.is_some() && eng_id == self.eng_loading.as_ref()));
+            let (disp, quant) = crate::hf::pretty(name);
+            let st: El<'_> = if loaded { icon("check", 15.0, TEAL) } else if loading { txt(format!("loading{}", self.dots()), 12.0, AMBER).into() } else { space().into() };
+            let row_ = row![icon("cpu", 15.0, if is_active { PRIMARY } else { MUTED }), column![bold(short(&disp, 30), 13.5, TEXT), txt(format!("{}{}{}", if quant.is_empty() { String::new() } else { format!("{quant} · ") }, crate::hf::human(*size), if on_perch { " · Nightperch Engine" } else { "" }), 11.5, MUTED)].spacing(1).width(Length::Fill), st].spacing(10).align_y(Alignment::Center);
+            list = list.push(self.tap(&format!("pm{pstr}"), row_, if loaded { None } else { Some(Msg::SelectModel(path.clone())) }, Look { pad: pad(8.0, 10.0), radius: 12.0, ..Look::chip(is_active) }.w(Length::Fill)));
+        }
+        for m in self.eng_models.iter().filter(|m| m.problem.is_none()) {
+            let on = self.settings.active_remote.as_ref().map(|(e, id)| e == crate::engine::ENGINE_ID && *id == m.id).unwrap_or(false);
+            let loaded = on && self.eng_loaded.as_deref() == Some(m.id.as_str());
+            let row_ = row![icon("cpu", 15.0, if on { PRIMARY } else { MUTED }), column![bold(short(&m.name, 30), 13.5, TEXT), txt(format!("{} · Nightperch Engine", crate::hf::human(m.size)), 11.5, MUTED)].spacing(1).width(Length::Fill), if loaded { icon("check", 15.0, TEAL) } else { space().into() }].spacing(10).align_y(Alignment::Center);
+            list = list.push(self.tap(&format!("pe{}", m.id), row_, Some(Msg::SelectEng(m.id.clone())), Look { pad: pad(8.0, 10.0), radius: 12.0, ..Look::chip(on) }.w(Length::Fill)));
+        }
+        for ep in &self.settings.endpoints {
+            if ep.models.is_empty() { continue; }
+            list = list.push(container(txt(format!("{} · {}", ep.name, if ep.kind == "anthropic" { "Anthropic API" } else { "API" }), 11.0, FAINT)).padding(Padding { top: 10.0, left: 10.0, bottom: 2.0, right: 0.0 }));
+            for m in &ep.models {
+                let on = self.settings.active_remote.as_ref().map(|(e, mm)| *e == ep.id && mm == m).unwrap_or(false);
+                let row_ = row![icon("globe", 15.0, if on { PRIMARY } else { MUTED }), bold(short(m, 32), 13.5, TEXT).width(Length::Fill), if on { icon("check", 15.0, TEAL) } else { space().into() }].spacing(10).align_y(Alignment::Center);
+                list = list.push(self.tap(&format!("pr{}{m}", ep.id), row_, if on { None } else { Some(Msg::UseRemote(ep.id.clone(), m.clone())) }, Look { pad: pad(8.0, 10.0), radius: 12.0, ..Look::chip(on) }.w(Length::Fill)));
+            }
+        }
+        let mut c: Column<'_, Msg> = column![self.pop_label("Model"), scrollable(list).style(theme::scroll_style).height(Length::Shrink)].spacing(2);
+        // reasoning: only the choices the selected model supports, nothing at all otherwise
+        let remote_on = self.settings.active_remote.is_some();
+        let choices = self.reasoning_choices();
+        if !choices.is_empty() {
+            let chosen = self.reasoning_selected(&choices);
+            c = c.push(gap(0.0, 6.0)).push(self.pop_label("Reasoning"));
+            let mut r = row![].spacing(4);
+            for (k, l) in choices {
+                let sel = chosen == k;
+                r = r.push(self.tap(&format!("rs{k}"), txt(l, 12.5, if sel { TEXT } else { MUTED }), Some(Msg::SetReasoning(k)), Look::chip(sel).p(pad(5.0, 10.0))));
+            }
+            c = c.push(container(column![r, txt("How long the model thinks before it answers.", 11.5, FAINT)].spacing(8)).padding(pad(2.0, 8.0)));
+        }
+        c = c.push(gap(0.0, 6.0));
+        let mut foot = row![self.btn("pm-browse", Some("download"), "Browse models", Some(Msg::Go(Screen::Models)), Look::ghost().w(Length::Shrink).p(pad(7.0, 10.0)), MUTED), self.btn("pm-api", Some("globe"), "API", Some(Msg::OpenEndpoints), Look::ghost().w(Length::Shrink).p(pad(7.0, 10.0)), MUTED)].spacing(4);
+        if self.selected_eng().is_some() || (active.is_some() && !remote_on) { foot = foot.push(self.btn("pm-cfg", Some("sliders"), "Settings", Some(Msg::ModelSettings), Look::ghost().w(Length::Shrink).p(pad(7.0, 10.0)), MUTED)); }
+        if matches!(self.server, Server::On { .. }) { foot = foot.push(fill()).push(self.btn("pm-unload", None, "Unload", Some(Msg::Unload), Look::ghost().w(Length::Shrink).p(pad(7.0, 10.0)), MUTED)); }
+        c.push(foot).into()
+    }
+
+    fn thread(&self) -> El<'_> {
+        let mut col: Column<'_, Msg> = column![].spacing(16).width(Length::Fill);
+        if self.messages.is_empty() && self.live.is_none() { return self.hero(); }
+        let vis_msgs: Vec<&crate::store::Msg> = self.messages.iter().filter(|m| self.msg_visible(m)).collect();
+        let skip = if self.show_all || vis_msgs.len() <= 120 { 0 } else { vis_msgs.len() - 90 };
+        if skip > 0 {
+            col = col.push(container(self.btn("showearlier", Some("up"), &format!("Show {skip} earlier messages"), Some(Msg::ShowEarlier), Look::tonal().w(Length::Shrink).p(pad(7.0, 16.0)), MUTED)).center_x(Length::Fill));
+        }
+        for m in vis_msgs.into_iter().skip(skip) { col = col.push(self.message(m)); }
+        if let Some(l) = &self.live {
+            let (t2, vis) = crate::llm::split_think(&l.text);
+            let think_all = if l.think.is_empty() { t2 } else if t2.is_empty() { l.think.clone() } else { format!("{}\n{}", l.think, t2) };
+            let mut b: Column<'_, Msg> = column![].spacing(8);
+            if !think_all.is_empty() {
+                let answering = !vis.is_empty();
+                let flipped = self.expanded.contains(&-1);
+                let open = if answering { flipped } else { !flipped };
+                let secs = l.think_t0.map(|t| (l.think_end.unwrap_or_else(Instant::now) - t).as_secs_f32()).unwrap_or(0.0);
+                let label = if answering { format!("Thought for {}", fmt_secs(secs)) } else { format!("Thinking{}", self.dots()) };
+                b = b.push(self.think_header("think-live", -1, open, &label));
+                if open { let n = think_all.chars().count(); let tail: String = if n > 8000 { format!("…{}", think_all.chars().skip(n - 8000).collect::<String>()) } else { think_all.clone() }; b = b.push(self.think_body(tail, true)); }
+            }
+            if !l.items.is_empty() {
+                b = b.push(iced::widget::markdown::view(&l.items, iced::widget::markdown::Settings::with_text_size(16.0, &theme::theme())).map(Msg::Link));
+            } else if think_all.is_empty() && l.calls.is_empty() {
+                let status = match self.prefill { Some((d, t, c)) if t > 0 && d < t => { let skipped = if c > 0 { format!(" · {} cached", fmt_n(c as usize)) } else { String::new() }; format!("Reading prompt {:.0}%{skipped}{}", (d as f32 / t as f32 * 100.0).min(100.0), self.dots()) } _ => format!("Working{}", self.dots()) };
+                b = b.push(txt(status, 14.0, MUTED));
+            }
+            let mut counts = self.in_flight.iter();
+            for (i, c) in l.calls.iter().enumerate() {
+                let changes = matches!(c.name.as_str(), "write_file" | "edit_file").then(|| counts.next()).flatten().map(|d| self.diff_chip(d.0, d.1, 12.5));
+                b = b.push(crate::livecall::card(c, changes, (i + 1 == l.calls.len() && !c.closed).then(|| self.spinner(13.0))));
+            }
+            if let Some((p, c)) = self.cache_last.filter(|(p, _)| *p > 0 && l.first.is_some()) { b = b.push(txt(cache_line(p, c), 12.0, FAINT)); }
+            col = col.push(b);
+        }
+        // the call stays in view while it waits for approval and while it runs
+        let waiting = self.pending.as_ref().map(|c| (c, false)).or_else(|| self.running.as_ref().filter(|_| self.busy_tool.is_some()).map(|c| (c, true)));
+        if let Some((c, running)) = waiting {
+            let changes = matches!(c.name.as_str(), "write_file" | "edit_file").then(|| self.in_flight.first()).flatten().map(|d| self.diff_chip(d.0, d.1, 12.5));
+            col = col.push(crate::livecall::card(&crate::livecall::LiveCall { name: c.name.clone(), args: c.args.clone(), closed: true }, changes, running.then(|| self.spinner(13.0))));
+        }
+        let inner = container(col.padding(pad(8.0, 8.0))).max_width(THREAD_W).width(Length::Fill);
+        scrollable(container(inner).center_x(Length::Fill).padding(pad(10.0, 24.0))).id(SCROLL).on_scroll(Msg::Scrolled).style(theme::scroll_style).height(Length::Fill).into()
+    }
+    fn msg_visible(&self, m: &crate::store::Msg) -> bool {
+        match m.role.as_str() { "assistant" => self.rendered.get(&m.id).map(|r| !r.think.is_empty() || !r.items.is_empty()).unwrap_or(true), _ => true }
+    }
+    fn think_header<'a>(&self, key: &str, id: i64, open: bool, label: &str) -> El<'a> {
+        self.tap(key, row![icon("brain", 13.0, FAINT), txt(label.to_string(), 12.5, MUTED), icon(if open { "down" } else { "right" }, 11.0, FAINT)].spacing(7).align_y(Alignment::Center), Some(Msg::ToggleThink(id)), Look::ghost().w(Length::Shrink).p(pad(4.0, 8.0)).r(10.0))
+    }
+    fn think_body<'a>(&self, t: String, live: bool) -> El<'a> {
+        let text = container(txt(t, 13.0, MUTED)).padding(pad(2.0, 14.0)).width(Length::Fill);
+        let mut s = scrollable(text).style(theme::scroll_style).height(Length::Shrink);
+        if live { s = s.id(crate::chat::THINK).on_scroll(Msg::ThinkScrolled); }
+        container(s).max_height(260).width(Length::Fill).into()
+    }
+    /// Small text+icon action shown under a message on hover.
+    fn act<'a>(&self, key: String, ic: &'static str, label: &str, msg: Msg) -> El<'a> {
+        self.tap(&key, row![icon(ic, 13.0, MUTED), txt(label.to_string(), 12.0, MUTED)].spacing(6).align_y(Alignment::Center), Some(msg), Look { base: alpha(SURFACE3, 0.0), hover: alpha(SURFACE3, 0.9), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 9.0, pad: pad(5.0, 9.0), width: Length::Shrink })
+    }
+    /// The app's loading indicator: the Nightperch mark, small.
+    pub fn spinner(&self, px: f32) -> El<'_> { crate::art::Art::mini(self.t0.elapsed().as_secs_f32(), px).view() }
+    /// True while anything the user is waiting on is loading.
+    pub fn loading_any(&self) -> bool { matches!(self.server, Server::Starting(_)) || self.eng_loading.is_some() || matches!(self.eng_state, EngState::Starting) || (self.eng_tab && self.eng_recs.is_empty() && self.eng.is_some()) || matches!(self.rt, RtState::Installing(_)) }
+    pub fn dots(&self) -> String { let n = ((self.t0.elapsed().as_secs_f32() * 2.5) as usize) % 4; ".".repeat(n) }
+    fn message<'a>(&'a self, m: &'a crate::store::Msg) -> El<'a> {
+        let hov = self.hmsg == Some(m.id) && self.live.is_none() && self.busy_tool.is_none();
+        let hover_wrap = |c: El<'a>| -> El<'a> { mouse_area(c).on_enter(Msg::HoverMsg(m.id)).on_exit(Msg::UnhoverMsg(m.id)).into() };
+        match m.role.as_str() {
+            "user" => {
+                let bubble = container(txt(crate::slash::visible(&m.content).to_string(), 16.0, TEXT).width(Length::Shrink)).padding(pad(13.0, 20.0)).max_width(1000).style(|_| {
+                    // manga speech bubble: round everywhere except the sharp corner pointing back at the speaker
+                    let f = theme::cur_fade();
+                    let radius = iced::border::Radius { top_left: 22.0, top_right: 22.0, bottom_right: 2.0, bottom_left: 22.0 };
+                    container::Style { background: Some(Background::Color(fa(f, hex(0x262A33)))), border: Border { color: fa(f, alpha(Color::WHITE, 0.09)), width: 1.0, radius }, ..Default::default() }
+                });
+                let acts: El<'a> = if hov { row![fill(), self.act(format!("cp{}", m.id), "copy", "Copy", Msg::CopyText(crate::slash::visible(&m.content).to_string())), self.act(format!("rw{}", m.id), "undo", "Rewind", Msg::Rewind(m.id))].spacing(2).height(30).align_y(Alignment::Center).into() } else { space().height(30).into() };
+                // what was sent with the message sits on top of it
+                let mut sent: Column<'a, Msg> = column![].spacing(6);
+                let files = crate::attach::heads(&m.content);
+                if !files.is_empty() { sent = sent.push(container(self.attach_cards(&files, false)).align_right(Length::Fill)); }
+                if !crate::slash::visible(&m.content).is_empty() { sent = sent.push(row![space().width(Length::FillPortion(1)), bubble]); }
+                ctx(Target::Message(m.id), hover_wrap(container(column![sent, acts].spacing(2)).id(crate::chat::mark_id(m.id)).into()))
+            }
+            "tool" => {
+                let first = m.content.lines().next().unwrap_or("");
+                let ok = !first.contains("status=\"error\"") && !first.contains("status=\"denied\"");
+                let name = m.content.split("name=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("tool").to_string();
+                // only the start is ever shown: do not copy a whole file every frame
+                let body: String = m.content.lines().skip(1).flat_map(|l| l.chars().chain([' '])).take(2000).collect::<String>().replace("</tool_result>", "");
+                let open = self.expanded.contains(&m.id);
+                let shown = if open { body.chars().take(1800).collect::<String>() } else { short(body.trim(), 100) };
+                let mut head = row![icon(if ok { "check" } else { "x" }, 12.0, if ok { TEAL } else { RED }), txt(name.replace('_', " "), 12.5, TEXT)].spacing(9).align_y(Alignment::Center);
+                if let Some((a, r)) = tools::parse_diff(&m.content) { head = head.push(self.diff_chip(a, r, 12.0)); }
+                let head = head.push(txt(shown, 12.0, FAINT).width(Length::Fill));
+                ctx(Target::Message(m.id), self.tap(&format!("tool{}", m.id), head, Some(Msg::ToggleThink(m.id)), Look { base: alpha(SURFACE, 0.0), hover: alpha(SURFACE, 0.9), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 10.0, pad: pad(5.0, 10.0), width: Length::Fill }))
+            }
+            _ => {
+                let mut b: Column<'a, Msg> = column![].spacing(8);
+                if let Some(r) = self.rendered.get(&m.id) {
+                    if !r.think.is_empty() {
+                        let open = self.expanded.contains(&m.id);
+                        let secs = self.stats.get(&m.id).map(|s| s.think_secs).unwrap_or(0.0);
+                        let label = if secs >= 0.5 { format!("Thought for {}", fmt_secs(secs)) } else { "Thought process".to_string() };
+                        b = b.push(self.think_header(&format!("think{}", m.id), m.id, open, &label));
+                        if open { b = b.push(self.think_body(r.think.clone(), false)); }
+                    }
+                    if !r.items.is_empty() { b = b.push(iced::widget::markdown::view(&r.items, iced::widget::markdown::Settings::with_text_size(16.0, &theme::theme())).map(Msg::Link)); }
+                }
+                let mut foot = row![].spacing(2).align_y(Alignment::Center).height(30);
+                if hov { let plain = self.rendered.get(&m.id).map(|r| r.plain.clone()).unwrap_or_default(); foot = foot.push(self.act(format!("cp{}", m.id), "copy", "Copy", Msg::CopyText(plain))).push(self.act(format!("rg{}", m.id), "refresh", "Regenerate", Msg::Regen(m.id))).push(gap(8.0, 0.0)); }
+                if let Some(line) = self.stats.get(&m.id).map(stat_line).filter(|l| !l.is_empty()) { foot = foot.push(txt(line, 12.0, FAINT)); }
+                let acts: El<'a> = foot.into();
+                ctx(Target::Message(m.id), hover_wrap(column![b, acts].spacing(2).into()))
+            }
+        }
+    }
+
+    /// Approval prompt docked directly above the composer.
+    fn approval_dock(&self, c: &crate::tools::ToolCall) -> El<'_> {
+        let a = self.anims.get("approve").clamp(0.0, 1.0);
+        let args = { let s = c.args.to_string(); short(&s, 96) };
+        let info = column![bold(format!("Allow {}?", c.name.replace('_', " ")), 13.5, TEXT), txt(args, 12.0, MUTED).font(Font::MONOSPACE)].spacing(3).width(Length::Fill);
+        let btns = row![self.btn("ap3", None, "Deny", Some(Msg::Deny), Look::danger().p(pad(7.0, 14.0)), RED), self.btn("ap2", None, "Allow for chat", Some(Msg::Approve(true)), Look::tonal().p(pad(7.0, 14.0)), TEXT), self.btn("ap1", Some("check"), "Allow once", Some(Msg::Approve(false)), Look::primary().p(pad(7.0, 16.0)), ON_PRIMARY)].spacing(6).align_y(Alignment::Center);
+        container(row![icon("shield", 17.0, AMBER), info, btns].spacing(12).align_y(Alignment::Center))
+            .padding(Padding { top: 11.0 + (1.0 - a) * 10.0, right: 14.0, bottom: 11.0, left: 14.0 }).width(Length::Fill)
+            .style(move |_| container::Style { background: Some(Background::Color(fa(a, hex(0x1B1E25)))), border: Border { color: fa(a, alpha(AMBER, 0.32)), width: 1.0, radius: 20.0.into() }, ..Default::default() }).into()
+    }
+
+    fn hero(&self) -> El<'_> {
+        // the artwork + title sit at the exact centre of the pane; the composer hangs below them
+        let art = crate::art::Art::hero(self.t0.elapsed().as_secs_f32());
+        let block_h = art.size() + 42.0; // composer anchor (unchanged); the title + art block is centred on its own
+        let mark = container(column![bold("Nightperch", 20.0, hex(0xC9D1E4)), gap(0.0, 2.0), txt("Local intelligence, on your machine.", 13.0, FAINT), gap(0.0, 46.0), art.view()].align_x(Alignment::Center)).center_x(Length::Fill).center_y(Length::Fill).padding(Padding { bottom: 130.0, ..Padding::ZERO });
+        let lower = column![space().height(Length::FillPortion(1)), container(self.composer_block()).padding(Padding { top: block_h / 2.0 + 26.0, ..Padding::ZERO }).height(Length::FillPortion(1)).width(Length::Fill)];
+        stack![mark, lower].width(Length::Fill).height(Length::Fill).into()
+    }
+
+    /// Compact project chip that lives inside the composer's action row.
+    fn proj_chip(&self) -> El<'_> {
+        let cur = self.cur_ws().map(|w| w.name.clone());
+        let label = cur.clone().unwrap_or_else(|| "No project".into());
+        let col = if cur.is_some() { TEXT } else { MUTED };
+        self.tap("projpill", row![icon("folder", 14.0, if cur.is_some() { PRIMARY } else { MUTED }), txt(short(&label, 20), 13.0, col), icon("down", 10.0, FAINT)].spacing(7).align_y(Alignment::Center), Some(Msg::OpenPop(Pop::Project)), Look { base: alpha(SURFACE3, if self.pop == Some(Pop::Project) { 0.9 } else { 0.0 }), hover: alpha(SURFACE3, 0.8), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(7.0, 12.0), width: Length::Shrink })
+    }
+
+    fn proj_menu_body(&self) -> El<'_> {
+        let cur = self.cur_ws().map(|w| w.name.clone());
+        let mut m: Column<'_, Msg> = column![].spacing(2);
+        m = m.push(self.side_item("pp-none", Some("chat"), "No project (free chat)", cur.is_none(), false, 0.0, Msg::PickProject(None)));
+        for w in &self.workspaces { m = m.push(self.side_item(&format!("pp{}", w.id), Some("folder"), &short(&w.name, 28), cur.as_deref() == Some(w.name.as_str()), false, 0.0, Msg::PickProject(Some(w.id.clone())))); }
+        m = m.push(self.side_item("pp-new", Some("plus"), "Open a folder as project…", false, false, 0.0, Msg::NewWorkspace));
+        m.into()
+    }
+
+    /// The model's task list, above the composer while there is work on it.
+    fn todo_card(&self) -> Option<El<'_>> {
+        let total = self.todos.len();
+        let done = self.todos.iter().filter(|t| t.status == "done").count();
+        if total == 0 || self.todos_hidden || (done == total && !self.working()) { return None; }
+        let now = self.todos.iter().find(|t| t.status == "in_progress").or_else(|| self.todos.iter().find(|t| t.status != "done"));
+        let title = if done == total { "All tasks done".to_string() } else { now.map(|t| t.task.clone()).unwrap_or_default() };
+        let head = row![
+            self.tap("todo-fold", row![icon(if self.todos_folded { "right" } else { "down" }, 11.0, FAINT), bold(short(&title, 90), 13.0, TEXT)].spacing(9).align_y(Alignment::Center), Some(Msg::FoldTodos), Look { pad: pad(4.0, 6.0), radius: 8.0, ..Look::ghost() }),
+            txt(format!("{done} of {total}"), 12.0, MUTED),
+            self.icon_btn("todo-x", "x", Some(Msg::HideTodos), FAINT)].spacing(10).align_y(Alignment::Center);
+        let mut body: Column<'_, Msg> = column![head, self.bar(done as f32 / total as f32, if done == total { TEAL } else { PRIMARY }, 3.0)].spacing(8);
+        if !self.todos_folded {
+            let mut items: Column<'_, Msg> = column![].spacing(7);
+            for t in &self.todos {
+                let mark: El<'_> = match t.status.as_str() {
+                    "done" => icon("check", 13.0, TEAL),
+                    "in_progress" if self.working() => self.spinner(13.0),
+                    s => { let f = theme::cur_fade(); let c = if s == "in_progress" { PRIMARY } else { FAINT }; container(space()).width(9).height(9).style(move |_| container::Style { border: Border { color: fa(f, c), width: 1.5, radius: 5.0.into() }, ..Default::default() }).into() }
+                };
+                let col = match t.status.as_str() { "done" => FAINT, "in_progress" => TEXT, _ => MUTED };
+                items = items.push(row![container(mark).center_x(Length::Fixed(16.0)), txt(short(&t.task, 140), 13.0, col)].spacing(9).align_y(Alignment::Center));
+            }
+            body = body.push(scrollable(container(items).padding(pad(2.0, 6.0))).style(theme::scroll_style).height(Length::Shrink));
+        }
+        Some(container(body).max_height(230).padding(pad(10.0, 14.0)).width(Length::Fill).style(theme::card_plain(hex(0x171B21), 18.0)).into())
+    }
+
+    /// GPU, VRAM, CPU and memory while a reply is being written.
+    fn monitor_strip(&self) -> Option<El<'_>> {
+        if !self.settings.monitor || !(self.live.is_some() || self.busy_tool.is_some()) { return None; }
+        let u = self.usage?;
+        let gb = |b: u64| b as f64 / 1_073_741_824.0;
+        let cell = |label: &str, value: String, frac: f32| -> El<'_> {
+            row![txt(label.to_string(), 11.0, FAINT), container(self.bar(frac, if frac > 0.93 { AMBER } else { alpha(PRIMARY, 0.75) }, 3.0)).width(46), txt(value, 11.5, MUTED)].spacing(7).align_y(Alignment::Center).into()
+        };
+        let mut r = row![].spacing(22).align_y(Alignment::Center);
+        if let Some((busy, used, total)) = u.gpu {
+            r = r.push(cell("GPU", format!("{busy:.0}%"), busy / 100.0)).push(cell("VRAM", format!("{:.1} / {:.0} GB", gb(used), gb(total)), used as f32 / total.max(1) as f32));
+        }
+        r = r.push(cell("CPU", format!("{:.0}%", u.cpu), u.cpu / 100.0)).push(cell("RAM", format!("{:.1} / {:.0} GB", gb(u.ram_used), gb(u.ram_total)), u.ram_used as f32 / u.ram_total.max(1) as f32));
+        Some(container(r).center_x(Length::Fill).into())
+    }
+
+    fn composer_block(&self) -> El<'_> {
+        let listing = !self.slash_items().is_empty();
+        let editor = text_editor(&self.composer)
+            .id(COMPOSER).placeholder("Ask Nightperch to do something").on_action(Msg::Composer).padding(pad(8.0, 10.0)).min_height(34.0).max_height(200.0).size(15).font(sans()).style(theme::editor_style)
+            .key_binding(move |kp| {
+                use iced::keyboard::{key::Named, Key};
+                if listing && matches!(kp.status, EdStatus::Focused { .. }) && !kp.modifiers.shift() {
+                    match kp.key {
+                        Key::Named(Named::ArrowUp) => return Some(Binding::Custom(Msg::SlashMove(-1))),
+                        Key::Named(Named::ArrowDown) => return Some(Binding::Custom(Msg::SlashMove(1))),
+                        Key::Named(Named::Enter) | Key::Named(Named::Tab) => return Some(Binding::Custom(Msg::SlashPick(None))),
+                        Key::Named(Named::Escape) => return Some(Binding::Custom(Msg::SlashClose)),
+                        _ => {}
+                    }
+                }
+                if matches!(kp.key, Key::Named(Named::Enter)) && !kp.modifiers.shift() && matches!(kp.status, EdStatus::Focused { .. }) { Some(Binding::Custom(Msg::Send)) } else { Binding::from_key_press(kp) }
+            });
+        let circle = |key: &str, ic: &'static str, col: Color, msg: Option<Msg>| self.tap(key, icon(ic, 16.0, col), msg, Look { base: alpha(SURFACE3, if key == "gate" && self.pop == Some(Pop::Shield) { 0.9 } else { 0.0 }), hover: SURFACE3, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(9.0, 9.0), width: Length::Shrink });
+        let p = self.perms();
+        let (on, mname) = match &self.server {
+            Server::On { model, .. } => (Some(true), if self.settings.active_remote.is_some() { model.clone() } else { crate::hf::pretty(model).0 }),
+            Server::Starting(m) => (None, format!("Loading {}", crate::hf::pretty(m).0)),
+            _ => (Some(false), match (&self.settings.active_model, &self.settings.active_remote) { (_, Some((e, id))) if e == crate::engine::ENGINE_ID => self.eng_name(id), (Some(path), _) => crate::hf::pretty(path).0, _ => "Choose model".into() }),
+        };
+        let state = match on { Some(true) => txt("On", 13.0, TEAL), None => txt("…", 13.0, AMBER), Some(false) => txt("Off", 13.0, MUTED) };
+        let model = self.tap("mchip", container(row![icon("cpu", 15.0, MUTED), bold(short(&mname, 15), 13.0, TEXT), state, icon("up", 11.0, FAINT)].spacing(8).align_y(Alignment::Center)).width(Length::Fixed(176.0)), Some(Msg::OpenPop(Pop::Model)), Look { base: alpha(SURFACE3, if self.pop == Some(Pop::Model) { 0.9 } else { 0.0 }), hover: alpha(SURFACE3, 0.8), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(7.0, 14.0), width: Length::Shrink });
+        let busy = self.working();
+        let has_text = !self.composer.text().trim().is_empty() || !self.attachments.is_empty();
+                let send = if busy { self.tap("stop", icon("stop", 16.0, TEXT), Some(Msg::Stop), Look { base: hex(0x7A2F3C), hover: hex(0x94384A), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(10.0, 10.0), width: Length::Shrink }) }
+            else { self.tap("send", icon("send", 17.0, if has_text { ON_PRIMARY } else { FAINT }), if has_text { Some(Msg::Send) } else { None }, Look { base: if has_text { PRIMARY } else { SURFACE3 }, hover: if has_text { hex(0xB6C4FF) } else { SURFACE3 }, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(10.0, 10.0), width: Length::Shrink }) };
+        let shield_col = MUTED; // same quiet tone as the other composer controls
+        let bottom = row![circle("attach", "plus", MUTED, Some(Msg::OpenPop(Pop::Attach))), circle("gate", "shield", shield_col, Some(Msg::OpenPop(Pop::Shield))), self.proj_chip(), fill(), self.composer_extras(), model, send].spacing(8).align_y(Alignment::Center);
+        let mut inside: Column<'_, Msg> = column![];
+        if !self.attachments.is_empty() { inside = inside.push(container(self.attach_cards(&self.attachments, true)).padding(Padding { top: 2.0, left: 4.0, right: 4.0, bottom: 4.0 })); }
+        let card = container(inside.push(ctx(Target::Editor(Editor::Composer), editor)).push(gap(0.0, 8.0)).push(bottom)).padding(pad(10.0, 10.0)).style(theme::floating(hex(0x181C23), 26.0));
+        let mut stacked: Column<'_, Msg> = column![].spacing(8).max_width(COMPOSER_W);
+        if let Some(t) = self.todo_card() { stacked = stacked.push(t); }
+        if let Some(m) = self.monitor_strip() { stacked = stacked.push(m); }
+        if let Some(c) = &self.pending { stacked = stacked.push(self.approval_dock(c)); }
+        container(stacked.push(card)).padding(pad(10.0, 24.0)).center_x(Length::Fill).into()
+    }
+
+    /// Green +added / red -removed line counts.
+    /// Lines changed in this chat, including file calls still being written or run.
+    pub fn diff_live(&self) -> (u32, u32) { self.in_flight.iter().fold(self.diff_tot, |(a, r), d| (a + d.0, r + d.1)) }
+    pub fn diff_chip<'a>(&self, a: u32, r: u32, size: f32) -> El<'a> {
+        let mut c = row![].spacing(7).align_y(Alignment::Center);
+        if a > 0 { c = c.push(bold(format!("+{a}"), size, hex(0x5BD68A))); }
+        if r > 0 { c = c.push(bold(format!("-{r}"), size, hex(0xF0707E))); }
+        c.into()
+    }
+
+    /// Diff counters and the context gauge: each appears only when it has something real to show.
+    fn composer_extras(&self) -> El<'_> {
+        let mut r = row![].spacing(8).align_y(Alignment::Center);
+        let (add, del) = self.diff_live();
+        if add > 0 || del > 0 { r = r.push(container(self.diff_chip(add, del, 13.0)).padding(pad(0.0, 6.0))); }
+        if matches!(self.server, Server::On { .. }) { r = r.push(self.ctx_chip()); }
+        r.into()
+    }
+
+    fn ctx_color(&self, pct: f32) -> Color { if pct >= 0.9 { hex(0xF0707E) } else if pct >= 0.72 { AMBER } else { PRIMARY } }
+
+    /// Live context gauge in the composer; opens the detailed context panel.
+    fn ctx_chip(&self) -> El<'_> {
+        let win = self.ctx_window().max(1);
+        let used = self.ctx_used();
+        let pct = (used as f32 / win as f32).clamp(0.0, 1.0);
+        let col = self.ctx_color(pct);
+        let track = container(container(space()).width(Length::Fixed(34.0 * pct.max(0.03))).height(4).style(move |_| container::Style { background: Some(Background::Color(col)), border: Border { radius: 2.0.into(), ..Default::default() }, ..Default::default() }))
+            .width(34).height(4).style(theme::card_plain(SURFACE3, 2.0));
+        let body = row![track, txt(format!("{} / {}", fmt_k(used), fmt_k(win)), 12.5, if pct >= 0.72 { col } else { MUTED })].spacing(8).align_y(Alignment::Center);
+        self.tap("ctxchip", container(body).width(Length::Fixed(118.0)).align_x(Alignment::End), Some(Msg::OpenPop(Pop::Context)), Look { base: alpha(SURFACE3, if self.pop == Some(Pop::Context) { 0.9 } else { 0.0 }), hover: alpha(SURFACE3, 0.8), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(7.0, 12.0), width: Length::Shrink })
+    }
+
+    fn kv<'a>(&self, k: &str, v: String) -> El<'a> { row![txt(k.to_string(), 12.5, MUTED), fill(), txt(v, 12.5, TEXT)].spacing(8).align_y(Alignment::Center).into() }
+
+    fn context_panel(&self) -> El<'_> {
+        let cfg = self.active_cfg();
+        let win = self.ctx_window().max(1);
+        let used = self.ctx_used();
+        let pct = used as f32 / win as f32;
+        let col = self.ctx_color(pct.min(1.0));
+        let mut stats: Column<'_, Msg> = column![].spacing(8);
+        stats = stats.push(row![bold(format!("{} / {} tokens", fmt_n(used), fmt_n(win)), 14.0, TEXT), fill(), bold(format!("{:.0}%", pct * 100.0), 13.0, col)].align_y(Alignment::Center));
+        let (sys, facts, sum, recent, recalled, total_msgs, nfacts, nsnips, nrecent) = match &self.report { Some(r) => (r.sys_tok, r.facts_tok, r.summary_tok, r.recent_tok, r.retrieved_tok, r.total_msgs, r.facts.len(), r.retrieved.len(), r.recent_count), None => (0, 0, 0, self.messages.iter().map(|m| crate::memory::tok(&m.content)).sum(), 0, self.messages.len(), 0, 0, self.messages.len()) };
+        let fresh = used.saturating_sub(sys + facts + sum + recent + recalled);
+        let free = win.saturating_sub(used);
+        stats = stats.push(self.bar(pct.min(1.0), col, 5.0));
+        stats = stats.push(self.kv("System + tools", fmt_n(sys))).push(self.kv("Durable facts", format!("{nfacts} · {}", fmt_n(facts)))).push(self.kv("Rolling summary", fmt_n(sum)))
+            .push(self.kv("Recent turns", format!("{nrecent} msgs · {}", fmt_n(recent)))).push(self.kv("Recalled memory", format!("{nsnips} · {}", fmt_n(recalled)))).push(self.kv("Added since / streaming", fmt_n(fresh)));
+        if let Some((p, c)) = self.cache_last.filter(|(p, _)| *p > 0) {
+            let pct = c as f32 / p as f32 * 100.0;
+            stats = stats.push(self.kv("Prompt cache", format!("{:.0}% hit · {} of {} reused", pct, fmt_n(c as usize), fmt_n(p as usize))));
+            if self.cache_total.0 > 0 && self.cache_total.0 != p as u64 { stats = stats.push(self.kv("Cache this session", format!("{:.0}% of {} tokens", self.cache_total.1 as f32 / self.cache_total.0 as f32 * 100.0, fmt_n(self.cache_total.0 as usize)))); }
+        }
+        if let Some(r) = &self.report {
+            // how much history the window really holds: the live window before squeezing, plus what the summary stands for
+            let eff = r.window_orig_tok + r.summary_tok * 4;
+            let held = (r.recent_tok + r.summary_tok).max(1);
+            if r.squeeze > 0 || r.summary_tok > 0 { stats = stats.push(self.kv("Compaction", format!("{:.1}× effective", eff as f32 / held as f32))); }
+        }
+        stats = stats.push(self.kv("Free in window", fmt_n(free))).push(self.kv("Kept free for the reply", fmt_n(cfg.max_tokens as usize)));
+        stats = stats.push(txt("Room held back so the answer always fits. Change it with Reply Budget in the model settings.", 11.5, FAINT));
+
+        // generation
+        let gen: String = if let Some(l) = &self.live {
+            match l.first { Some(f) => { let secs = (l.last.saturating_duration_since(f)).as_secs_f32().max(0.05); format!("{} tok · {:.1} tok/s", l.ntok, l.ntok as f32 / secs) } None => match self.prefill { Some((d, t, c)) if t > 0 => format!("Reading prompt {:.0}%{}", (d as f32 / t as f32 * 100.0).min(100.0), if c > 0 { format!(" · {} cached", fmt_n(c as usize)) } else { String::new() }), _ => format!("Preparing context{}", self.dots()) } }
+        } else if let Some(st) = self.last_stat.as_ref().or_else(|| self.messages.iter().rev().find(|m| m.role == "assistant").and_then(|m| self.stats.get(&m.id))) { if st.tok_s > 0.0 { format!("last: {} tok · {:.1} tok/s", st.tokens, st.tok_s) } else { "idle".into() } } else { "idle".into() };
+        let (ok, bad) = self.messages.iter().filter(|m| m.role == "tool").fold((0, 0), |(o, b), m| if m.content.contains("status=\"ok\"") { (o + 1, b) } else { (o, b + 1) });
+        let tool_status: El<'_> = if let Some(t) = &self.busy_tool { txt(format!("Running · {}", short(t, 34)), 12.5, AMBER).into() } else if let Some(c) = &self.pending { txt(format!("Waiting for approval · {}", c.name), 12.5, AMBER).into() } else { txt("Idle", 12.5, TEXT).into() };
+        let act = column![self.kv("Generation", gen), row![txt("Tool status", 12.5, MUTED), fill(), tool_status].align_y(Alignment::Center), self.kv("Tool calls", format!("{ok} ok · {bad} failed")),
+            row![txt("Changes", 12.5, MUTED), fill(), if self.diff_live() == (0, 0) { txt("none yet", 12.5, FAINT).into() } else { let (a, r) = self.diff_live(); self.diff_chip(a, r, 12.5) }].align_y(Alignment::Center)].spacing(8);
+
+        // memory + model
+        let mem = column![self.kv("Messages stored", fmt_n(total_msgs.max(self.messages.len()))), self.kv("Summarised up to", self.cur_conv().map(|c| if c.summarized_upto > 0 { format!("message #{}", c.summarized_upto) } else { "nothing yet".into() }).unwrap_or_else(|| "—".into())),
+            self.kv("Compaction", if self.compaction.is_some() { "queued after this turn".into() } else { "up to date".to_string() }), self.kv("Semantic index", crate::neural::status())].spacing(8);
+        let model = if let Some(r) = self.remote() {
+            let ours = r.ep.id == crate::engine::ENGINE_ID;
+            let name = if ours { self.eng_name(&r.model) } else { r.model.clone() };
+            let via = if ours { "Nightperch Engine".to_string() } else { r.ep.name.clone() };
+            column![self.kv("Name", short(&name, 34)), self.kv("Running on", via), self.kv("Window", fmt_n(win))].spacing(8) } else { column![self.kv("Model", match &self.server { Server::On { model, .. } => { let (n, q) = crate::hf::pretty(model); if q.is_empty() { n } else { format!("{n} · {q}") } } _ => "not loaded".into() }), self.kv("Window", fmt_n(win)), self.kv("KV cache", format!("K {} · V {}", cfg.kv_k, cfg.kv_v)), self.kv("Flash attention", cfg.flash_attn.clone()),
+            self.kv("GPU layers", if cfg.gpu_layers < 0 { "all".to_string() } else { cfg.gpu_layers.to_string() })].spacing(8) };
+        let c: Column<'_, Msg> = column![section("Context window", stats.into()), rule(), section("Activity", act.into()), rule(), section("Memory", mem.into()), rule(), section("Model", model.into())].spacing(12).width(Length::Fill).padding(pad(8.0, 8.0));
+        scrollable(container(c).padding(Padding { right: 8.0, ..Padding::ZERO })).style(theme::scroll_style).into()
+    }
+
+    fn inspector(&self) -> El<'_> {
+        let mut c: Column<'_, Msg> = column![].spacing(12).width(Length::Fill).padding(pad(8.0, 8.0));
+        // tools
+        let p = self.perms();
+        let has_ws = self.cur_ws().is_some();
+        let mut t: Column<'_, Msg> = column![].spacing(8);
+        for (k, label, ic, on, needs_ws) in [("read", "Read files", "file", p.read, true), ("write", "Write files", "pencil", p.write, true), ("shell", "Run commands", "terminal", p.shell, true), ("browser", "Browser control", "globe", p.browser, false), ("computer", "PC control", "monitor", p.computer, false), ("mcp", "MCP tools", "plug", p.mcp, false)] {
+            let dis = needs_ws && !has_ws;
+            t = t.push(row![icon(ic, 15.0, if dis { FAINT } else { MUTED }), txt(label, 13.5, if dis { FAINT } else { TEXT }), fill(), if dis { txt("needs a space", 11.5, FAINT).into() } else { self.switch(k, on, Some(Msg::TogglePerm(k))) }].spacing(10).align_y(Alignment::Center));
+        }
+        t = t.push(row![icon("shield", 15.0, MUTED), txt("Ask before acting", 13.5, TEXT), fill(), self.switch("approval", p.approval == Approval::Ask, Some(Msg::ToggleApproval))].spacing(10).align_y(Alignment::Center));
+        let scope = match self.cur_ws() { Some(w) => format!("Applies to every chat in “{}”. File and shell access is confined to its folder.", w.name), None => "Free chats have no folder — file and shell tools stay off.".into() };
+        t = t.push(txt(scope, 12.0, FAINT));
+        c = c.push(section("Tools", t.into()));
+        // group
+        let cur_ws = self.cur_conv().and_then(|c| c.ws_id.clone());
+        let mut grp = row![self.tap("g-free", txt("Free", 13.0, if cur_ws.is_none() { TEXT } else { MUTED }), Some(Msg::MoveConv(None)), Look::chip(cur_ws.is_none()).p(pad(5.0, 12.0)))].spacing(6);
+        let mut grp_rows = column![].spacing(6);
+        let mut n = 1;
+        for w in &self.workspaces {
+            let act = cur_ws.as_deref() == Some(&w.id);
+            grp = grp.push(self.tap(&format!("g{}", w.id), txt(short(&w.name, 14), 13.0, if act { TEXT } else { MUTED }), Some(Msg::MoveConv(Some(w.id.clone()))), Look::chip(act).p(pad(5.0, 12.0))));
+            n += 1;
+            if n % 3 == 0 { grp_rows = grp_rows.push(grp); grp = row![].spacing(6); }
+        }
+        grp_rows = grp_rows.push(grp);
+        c = c.push(rule()).push(section("Move this chat to", grp_rows.into()));
+        if self.cur.is_some() { c = c.push(rule()).push(self.btn("delconv", Some("trash"), "Delete conversation", self.cur.clone().map(Msg::DeleteConv), Look::danger().w(Length::Fill), RED)); }
+        scrollable(container(c).padding(Padding { right: 8.0, ..Padding::ZERO })).style(theme::scroll_style).into()
+    }
+    pub fn panel<'a>(&self, title: &str, body: El<'a>) -> El<'a> {
+        container(column![bold(title.to_string(), 12.5, MUTED), body].spacing(10)).padding(14).width(Length::Fill).style(theme::card(SURFACE, 18.0)).into()
+    }
+}
+
+/// A titled block inside a popover: the popover is the only frame.
+fn section<'a>(title: &str, body: El<'a>) -> El<'a> { column![txt(title.to_string(), 11.5, FAINT), body].spacing(10).width(Length::Fill).into() }
+fn rule<'a>() -> El<'a> { container(space()).width(Length::Fill).height(1).style(|_| container::Style { background: Some(Background::Color(fa(theme::cur_fade(), alpha(Color::WHITE, 0.06)))), ..Default::default() }).into() }
+
+pub fn cache_line(prompt: u32, cached: u32) -> String {
+    format!("Prompt cache {:.0}% · {} of {} tokens reused", cached as f32 / prompt.max(1) as f32 * 100.0, fmt_n(cached as usize), fmt_n(prompt as usize))
+}
+fn stat_line(s: &Stat) -> String {
+    let mut parts = vec![];
+    if s.tok_s > 0.0 { parts.push(format!("{:.1} tok/s · {} tokens", s.tok_s, s.tokens)); }
+    if s.prompt > 0 { parts.push(cache_line(s.prompt, s.cached)); }
+    parts.join("  ·  ")
+}
+pub fn short(s: &str, n: usize) -> String { if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>().trim_end()) } }
+pub fn ago(ts: i64) -> String {
+    let d = (crate::data::now() - ts).max(0);
+    if d < 60 { "now".into() } else if d < 3600 { format!("{}m", d / 60) } else if d < 86400 { format!("{}h", d / 3600) } else { format!("{}d", d / 86400) }
+}
+
+pub fn fmt_secs(s: f32) -> String { if s < 1.0 { "<1s".into() } else if s < 60.0 { format!("{:.0}s", s) } else { format!("{}m {}s", (s / 60.0) as u32, (s % 60.0) as u32) } }
+
+pub fn fmt_k(n: usize) -> String { if n >= 10_000 { format!("{:.0}k", n as f32 / 1000.0) } else if n >= 1000 { format!("{:.1}k", n as f32 / 1000.0) } else { n.to_string() } }
+pub fn fmt_n(n: usize) -> String { let s = n.to_string(); let mut o = String::new(); for (i, c) in s.chars().enumerate() { if i > 0 && (s.len() - i) % 3 == 0 { o.push(','); } o.push(c); } o }

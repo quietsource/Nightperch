@@ -1,0 +1,16 @@
+[package]
+name = "perchcore-family-contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-artifacts = { path = "../../artifacts" }
+serde.workspace = true
+sha2 = "=0.11.0"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

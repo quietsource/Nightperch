@@ -1,0 +1,25 @@
+1 ICON "nightperch.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "quietsource\0"
+      VALUE "FileDescription", "Nightperch - local AI\0"
+      VALUE "ProductName", "Nightperch\0"
+      VALUE "InternalName", "nightperch\0"
+      VALUE "OriginalFilename", "Nightperch.exe\0"
+      VALUE "LegalCopyright", "Copyright (c) quietsource\0"
+      VALUE "FileVersion", "0.1.0\0"
+      VALUE "ProductVersion", "0.1.0\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 0x04B0
+  END
+END

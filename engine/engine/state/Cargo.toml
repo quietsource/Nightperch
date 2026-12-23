@@ -1,0 +1,18 @@
+[package]
+name = "perchcore-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-family-contracts = { path = "../families/contracts" }
+# The KV codecs' geometry, which the kernels define (`constants`).
+perchcore-kernels = { path = "../kernels" }
+seismic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+seismic = { workspace = true, features = ["fixtures"] }
+
+[lints]
+workspace = true

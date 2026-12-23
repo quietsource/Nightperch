@@ -1,0 +1,17 @@
+[package]
+name = "perchcore-family-glm5next"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-artifacts = { path = "../../artifacts" }
+perchcore-family-common = { path = "../common" }
+perchcore-family-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+perchcore-family-common = { path = "../common", features = ["catalog-headers"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

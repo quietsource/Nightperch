@@ -1,0 +1,18 @@
+[package]
+name = "perchcore-generation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-artifacts = { path = "../artifacts" }
+perchcore-cost-model = { path = "../cost-model" }
+perchcore-executor = { path = "../executor" }
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+seismic-measure = { path = "../../seismic/measure" }
+
+[lints]
+workspace = true

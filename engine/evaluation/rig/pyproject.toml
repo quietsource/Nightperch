@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "perchcore-rig"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["perchcore-fixtures", "perchcore-bench"]
+
+[project.scripts]
+mrig = "perchcore_rig.cli:main"
+
+[tool.uv.sources]
+perchcore-fixtures = { workspace = true }
+perchcore-bench = { workspace = true }
+
+[tool.ruff]
+extend = "../pyproject.toml"
+
+[tool.ruff.lint.per-file-ignores]
+# Runs on hosts with their system Python (3.9 on macOS): no newer syntax.
+"src/perchcore_rig/host/*" = ["UP"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/perchcore_rig"]

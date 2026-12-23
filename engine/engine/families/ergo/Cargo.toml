@@ -1,0 +1,13 @@
+[package]
+name = "perchcore-family-ergo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-artifacts = { path = "../../artifacts" }
+perchcore-family-common = { path = "../common" }
+perchcore-family-contracts = { path = "../contracts" }
+
+[lints]
+workspace = true

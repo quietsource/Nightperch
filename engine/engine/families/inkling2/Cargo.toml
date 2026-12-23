@@ -1,0 +1,16 @@
+[package]
+name = "perchcore-family-inkling2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-artifacts = { path = "../../artifacts" }
+perchcore-family-common = { path = "../common" }
+perchcore-family-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+perchcore-family-dflash = { path = "../dflash" }
+
+[lints]
+workspace = true

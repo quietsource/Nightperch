@@ -1,0 +1,22 @@
+[package]
+name = "perchcore-family-dflash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-artifacts = { path = "../../artifacts" }
+perchcore-family-common = { path = "../common" }
+perchcore-family-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+perchcore-family-common = { path = "../common", features = ["catalog-headers"] }
+perchcore-family-qwen35 = { path = "../qwen35" }
+perchcore-family-llama = { path = "../llama" }
+perchcore-family-lfm2 = { path = "../lfm2" }
+perchcore-family-muse-glimmer = { path = "../muse_glimmer" }
+perchcore-family-nemotron-h = { path = "../nemotron_h" }
+perchcore-family-deepseek41 = { path = "../deepseek41" }
+
+[lints]
+workspace = true

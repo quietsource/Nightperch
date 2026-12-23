@@ -1,0 +1,411 @@
+//! A streamed layer's map (`streaming_words.seismic`'s map): for each of
+//! its experts the bank record holding it and the steps it holds it for,
+//! `[FROM, UNTIL)`. It has one writer ([`StampedMap`], not `Clone`): beside
+//! a host tier the bank's records (`experts::records`), where the host
+//! places the one store's landing map ([`LandingMap::Bank`]); every reader
+//! holds a [`MapView`]. An entry stored from or until the first step not yet
+//! begun is stored under the lock every step begins under
+//! ([`Steps::unbegun`]): a step it names as not yet begun begins only after
+//! its stores, so the device reads them for every step at or past it.
+//!
+//! - Map: RECORD, then FROM, then UNTIL all ones, each a release store; the
+//!   device reads UNTIL, then FROM, then RECORD, each an acquire load
+//!   (`streaming_held`). A step that reads the new UNTIL reads the new FROM
+//!   and RECORD; one that reads the old UNTIL either is past it (an
+//!   unmapped entry's old record is reused only once every step it was
+//!   mapped for is past its layer) or reads a record that holds the
+//!   expert, old or new. So a mapping may take effect from a step already
+//!   begun that has not resolved the layer yet.
+//! - Unmap: UNTIL alone. The record is reused only once every step of its
+//!   `[FROM, UNTIL)` has passed the map's layer in the device's order or
+//!   ended (`Steps::served`): a step before FROM never resolves the entry
+//!   to it, and one from UNTIL on reads the unmapping, stored before it
+//!   begins or before it resolves the layer; or, where the device itself
+//!   writes the record (a prompt group's seeds and the conveyor's claims),
+//!   once the device is past those steps in its order.
+//!
+//! A step is one u64 at an even word, stored and loaded as one 64-bit
+//! access, so no reader assembles a step the host never held.
+
+use super::Words;
+use super::directory::Point;
+use super::mirror::{MapMirror, MapRowSnapshot};
+use super::watcher::{MapStep, Step, Steps, Unbegun, UnmapStep};
+use perchcore_kernels::constants::{MAP_FROM, MAP_RECORD, MAP_STAGE, MAP_UNTIL, MAP_WORDS};
+use std::sync::Mutex;
+
+/// Encode an opportunistic DMA staging publication for `(step, record)` into
+/// the 32-bit `MAP_STAGE` word: high 16 bits = `step & 0xFFFF`, low 16 bits =
+/// `record + 1` (so `0` is always unstaged).
+pub(in crate::experts) fn stage_word(step: Step, record: usize) -> i32 {
+    assert!(record < u16::MAX as usize, "staged bank record {record} exceeds 16-bit MAP_STAGE slot");
+    ((((step as u32) & 0xFFFF) << 16) | ((record as u32) + 1)) as i32
+}
+
+/// UNTIL while mapped: every step.
+const ALWAYS: Step = Step::MAX;
+
+/// A layer's map, `[E, MAP_WORDS]` words, entry `e` its expert `e`'s, as
+/// its readers read it: what a step's pass resolves, which the host's hits
+/// and telemetry read too. Only its writer ([`StampedMap`]) stores it.
+#[derive(Clone)]
+pub(in crate::experts) struct MapView {
+    words: Words,
+    signal_tensor: Option<seismic::Tensor>,
+}
+
+impl MapView {
+    /// Its experts.
+    pub fn experts(&self) -> usize {
+        self.words.len() / MAP_WORDS as usize
+    }
+
+    /// The underlying host-shared map tensor.
+    pub fn tensor(&self) -> &seismic::Tensor {
+        self.words.tensor()
+    }
+
+    /// The tensor `LinkMover`'s Copy-Engine `TransferItem::Signal` writes
+    /// `MAP_STAGE` (word 5) into: the device-VRAM mirror slice when active,
+    /// else the host-shared map tensor.
+    pub fn signal_tensor(&self) -> &seismic::Tensor {
+        self.signal_tensor.as_ref().unwrap_or_else(|| self.words.tensor())
+    }
+
+    fn word(expert: usize, word: u64) -> usize {
+        expert * MAP_WORDS as usize + word as usize
+    }
+
+    fn load(&self, expert: usize, word: u64) -> i32 {
+        self.words.load(Self::word(expert, word))
+    }
+
+    fn load_step(&self, expert: usize, word: u64) -> Step {
+        self.words.load_u64(Self::word(expert, word))
+    }
+
+    /// The step `expert`'s entry is mapped from: no step before it
+    /// resolves the entry to its record.
+    pub fn from(&self, expert: usize) -> Step {
+        self.load_step(expert, MAP_FROM)
+    }
+
+    /// The step `expert`'s entry is unmapped from: no step from it on
+    /// resolves the entry to its record.
+    pub fn until(&self, expert: usize) -> Step {
+        self.load_step(expert, MAP_UNTIL)
+    }
+
+    /// The record the map holds `expert` in while mapped, none unmapped.
+    pub fn held(&self, expert: usize) -> Option<usize> {
+        let record = usize::try_from(self.load(expert, MAP_RECORD)).ok()?;
+        (self.load_step(expert, MAP_UNTIL) == ALWAYS).then_some(record)
+    }
+
+    /// The record step `step` holds `expert` in, as the device resolves it
+    /// (`streaming_held`): none outside its entry's `[FROM, UNTIL)`. What
+    /// the host decides a step's hits by, so it reads no record the
+    /// device's step does not, and leaves none unfilled that it reads.
+    pub fn resolve(&self, expert: usize, step: Step) -> Option<usize> {
+        let until = self.load_step(expert, MAP_UNTIL);
+        let from = self.load_step(expert, MAP_FROM);
+        (from <= step && step < until)
+            .then(|| usize::try_from(self.load(expert, MAP_RECORD)).expect("a mapped entry names a record"))
+    }
+}
+
+/// A layer's map's one writer. It is not `Clone`: whoever holds it is the
+/// one writer of the map, beside a host tier the bank's records
+/// (`experts::records`), where the host places the one store's landing map
+/// ([`LandingMap::Bank`]); every reader holds a [`MapView`].
+pub(in crate::experts) struct StampedMap {
+    view: MapView,
+    mirror: Option<MapMirror>,
+    write_lock: Mutex<()>,
+}
+
+impl StampedMap {
+    /// The map over `words`, every entry unmapped (no record, held for no
+    /// step), before any step reads it.
+    pub fn new(words: Words) -> Self {
+        let map = Self { view: MapView { words, signal_tensor: None }, mirror: None, write_lock: Mutex::new(()) };
+        for expert in 0..map.view.experts() {
+            map.store(expert, MAP_RECORD, -1);
+            map.store(expert, MAP_STAGE, 0);
+            map.store_step(expert, MAP_FROM, 0);
+            map.store_step(expert, MAP_UNTIL, 0);
+        }
+        map
+    }
+
+    /// [`Self::new`] backed by a device-VRAM mirror (`MapMirror`) for GPU reads
+    /// and Copy-Engine `MAP_STAGE` signals.
+    pub fn new_mirrored(words: Words, mirror: MapMirror, layer_rep: usize) -> Self {
+        let signal_tensor = Some(mirror.signal_tensor(layer_rep));
+        let map = Self { view: MapView { words, signal_tensor }, mirror: Some(mirror), write_lock: Mutex::new(()) };
+        for expert in 0..map.view.experts() {
+            map.store(expert, MAP_RECORD, -1);
+            map.store(expert, MAP_STAGE, 0);
+            map.store_step(expert, MAP_FROM, 0);
+            map.store_step(expert, MAP_UNTIL, 0);
+        }
+        map
+    }
+
+    /// Whether GPU consumers read a step-boundary-synced device mirror of this map.
+    pub fn has_device_mirror(&self) -> bool {
+        self.mirror.is_some()
+    }
+
+    /// What its readers read.
+    pub fn view(&self) -> &MapView {
+        &self.view
+    }
+
+    fn store(&self, expert: usize, word: u64, value: i32) {
+        self.view.words.store(MapView::word(expert, word), value);
+    }
+
+    fn store_step(&self, expert: usize, word: u64, step: Step) {
+        self.view.words.store_u64(MapView::word(expert, word), step);
+    }
+
+    /// Map `expert` to `record` for every step from `from` on.
+    pub fn map(&self, expert: usize, record: usize, from: MapStep) {
+        self.store_map(expert, record, from.step());
+    }
+
+    /// Store `expert`'s entry naming `record` from step `from` on: RECORD,
+    /// FROM, then UNTIL all ones.
+    fn store_map(&self, expert: usize, record: usize, from: Step) {
+        let _guard = self.write_lock.lock().expect("stamped map write");
+        self.store_map_locked(expert, record, from);
+    }
+
+    fn store_map_locked(&self, expert: usize, record: usize, from: Step) {
+        let record = i32::try_from(record).expect("bank records fit i32");
+        self.store(expert, MAP_RECORD, record);
+        self.store_step(expert, MAP_FROM, from);
+        self.store_step(expert, MAP_UNTIL, ALWAYS);
+        if let Some(mirror) = &self.mirror {
+            mirror.mark_dirty(expert, MapRowSnapshot { from, until: ALWAYS, record });
+        }
+    }
+
+    /// Map `expert` to `record`, which holds it whole, from `from` on, or
+    /// from its entry's FROM where its entry covers an earlier step: a step
+    /// its old mapping covers may yet resolve the layer (a prompt step whose
+    /// hit the host planned at its request reads no scratch slot), and it
+    /// reads the expert in its new record, as does a step between the old
+    /// UNTIL and `from` that resolves the layer after this. The entry's
+    /// FROM, which its release reads, so covers every step that may read
+    /// the record.
+    pub fn map_covering(&self, expert: usize, record: usize, from: MapStep) {
+        let _guard = self.write_lock.lock().expect("stamped map write");
+        let (covered, until, from) = (self.view.from(expert), self.view.until(expert), from.step());
+        self.store_map_locked(expert, record, if covered < until { from.min(covered) } else { from });
+    }
+
+    /// Unmap `expert` for every step from `until` on.
+    pub fn unmap(&self, expert: usize, until: UnmapStep) {
+        let _guard = self.write_lock.lock().expect("stamped map write");
+        self.unmap_locked(expert, until);
+    }
+
+    fn unmap_locked(&self, expert: usize, until: UnmapStep) {
+        let until = until.step();
+        self.store_step(expert, MAP_UNTIL, until);
+        if let Some(mirror) = &self.mirror {
+            let from = self.view.from(expert);
+            let record = self.view.load(expert, MAP_RECORD);
+            mirror.mark_dirty(expert, MapRowSnapshot { from, until, record });
+        }
+    }
+
+    /// Unmap `expert` from `until` on where its entry names `record` for a
+    /// later step: an unmapping only ever ends an entry earlier, and never
+    /// one that names another record (its expert mapped since, whose old
+    /// record no resolution after that store names).
+    pub fn unmap_record(&self, expert: usize, record: usize, until: UnmapStep) {
+        let _guard = self.write_lock.lock().expect("stamped map write");
+        let names = usize::try_from(self.view.load(expert, MAP_RECORD)).is_ok_and(|named| named == record);
+        if names && until.step() < self.view.load_step(expert, MAP_UNTIL) {
+            self.unmap_locked(expert, until);
+        }
+    }
+}
+
+/// Where a layer's landings map the records they land in: across a link
+/// its tier map (`tier[e]`, a record of its group's host tier, or -1); on
+/// unified memory its map, which names the bank records the host lands
+/// into, each mapped from the first step not yet begun.
+#[derive(Clone)]
+pub(in crate::experts) enum LandingMap {
+    Tier {
+        id: u64,
+        words: Words,
+        steps: Option<std::sync::Arc<Steps>>,
+    },
+    Bank { map: std::sync::Arc<StampedMap>, steps: std::sync::Arc<Steps> },
+}
+
+impl LandingMap {
+    /// A host-tier landing map bound to `steps` so boundary-parked backends
+    /// (Vulkan) enforce `SeqCst` WC drain and defer publishing recycled
+    /// `HostTier` records until all earlier compute batches (`< unbegun`) end.
+    pub fn tier(words: Words, steps: std::sync::Arc<Steps>) -> Self {
+        let id = steps.next_tier_map_id();
+        Self::Tier { id, words, steps: Some(steps) }
+    }
+
+    /// Map `expert` to `record`, or unmap it (none), from the first step
+    /// not yet begun.
+    pub fn store(&self, expert: usize, record: Option<u32>) {
+        match self {
+            Self::Tier { id, words, steps } => match (steps, record) {
+                (Some(steps), Some(record)) => steps.publish_tier(*id, words, expert, record, None),
+                (Some(steps), None) => steps.unmap_tier(*id, words, expert, None),
+                (None, record) => words.store(expert, record.map_or(-1, |record| record as i32)),
+            },
+            Self::Bank { steps, .. } => steps.unbegun(|at| self.store_unbegun(expert, record, Some(at))),
+        }
+    }
+
+    /// [`Self::store`] where the caller holds the lock every step begins
+    /// under, `at` the first step not yet begun (a stamped map's, which a
+    /// plain word needs none of on non-boundary-parked backends).
+    pub fn store_unbegun(&self, expert: usize, record: Option<u32>, at: Option<&Unbegun>) {
+        match self {
+            Self::Tier { id, words, steps } => match (steps, record) {
+                (Some(steps), Some(record)) => steps.publish_tier(*id, words, expert, record, at),
+                (Some(steps), None) => steps.unmap_tier(*id, words, expert, None),
+                (None, record) => words.store(expert, record.map_or(-1, |record| record as i32)),
+            },
+            Self::Bank { map, steps } => {
+                let at = at.expect("a stamped map is stored from the first step not yet begun");
+                match record {
+                    Some(record) => {
+                        if steps.boundary_parked() {
+                            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                        }
+                        map.map(expert, record as usize, at.into());
+                    }
+                    None => map.unmap(expert, at.into()),
+                }
+            }
+        }
+    }
+
+    /// Map `expert` to `record`, its bytes whole, from the first step that
+    /// has yet to resolve the map's layer, `layer`, the device known at
+    /// `reached` (`Unresolved::from`, under the lock every step begins
+    /// under), so a step begun that reaches the layer after it hits it.
+    ///
+    /// On boundary-parked backends (`steps.boundary_parked()`, Vulkan), host
+    /// writes to non-protocol `Contract::Upload` bank records and `HostTier`
+    /// records are only visible to non-coherent GPU weight loads after a
+    /// submission-boundary `HOST_WRITE -> COMPUTE_SHADER` barrier
+    /// (`DirectBatch::open`), so already-submitted steps (`< unbegun`) must
+    /// not resolve the newly written record; drain WC store buffers (`SeqCst`)
+    /// and publish strictly from `unbegun`.
+    pub fn map_reached(&self, expert: usize, record: u32, reached: Point, layer: usize) {
+        match self {
+            Self::Tier { id, words, steps } => match steps {
+                Some(steps) => steps.publish_tier(*id, words, expert, record, None),
+                None => words.store(expert, record as i32),
+            },
+            Self::Bank { map, steps } => {
+                if steps.boundary_parked() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    steps.unbegun(|at| map.map(expert, record as usize, at.into()));
+                } else {
+                    steps.unresolved(reached, |unresolved| map.map(expert, record as usize, unresolved.from(layer).into()));
+                }
+            }
+        }
+    }
+
+    /// Map `expert` to `record`, its bytes whole, from step `from` on (a
+    /// park's, the first step of the parked step's group or a later one
+    /// whose resolution of the map's layer the device has not reached,
+    /// `Park::unresolved`, so a step begun that has yet to resolve the
+    /// layer hits it; or the step an entry taken back was mapped from), or
+    /// from the first step not yet begun where that is earlier.
+    ///
+    /// On boundary-parked backends (`steps.boundary_parked()`, Vulkan), clamp
+    /// publication to `unbegun` after a `SeqCst` fence so already-submitted
+    /// GPU batches whose leading `HOST_WRITE -> COMPUTE_SHADER` barrier has
+    /// already run cannot read stale or WC-buffered cache lines via
+    /// non-coherent weight loads.
+    pub fn map_from(&self, expert: usize, record: u32, from: MapStep) {
+        match self {
+            Self::Tier { id, words, steps } => match steps {
+                Some(steps) => steps.publish_tier(*id, words, expert, record, None),
+                None => words.store(expert, record as i32),
+            },
+            Self::Bank { map, steps } => {
+                if steps.boundary_parked() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    steps.unbegun(|at| map.map(expert, record as usize, at.into()));
+                } else {
+                    steps.unbegun(|at| map.map(expert, record as usize, from.min(at.into())));
+                }
+            }
+        }
+    }
+
+    /// Map `expert` to `record`, its bytes whole, from `from` on or from its
+    /// entry's existing `FROM` where its entry already covers an earlier step
+    /// ([`StampedMap::map_covering`]): relocating an expert out of a lent
+    /// record must not shrink the step range already covered before the
+    /// scratch group.
+    ///
+    /// On boundary-parked backends (`steps.boundary_parked()`, Vulkan), clamp
+    /// strictly to `unbegun` via `StampedMap::map` (never pulling `MAP_FROM`
+    /// back below `unbegun`) after a `SeqCst` fence so already-submitted GPU
+    /// batches cannot read stale cache lines of a newly written record.
+    pub fn map_covering(&self, expert: usize, record: u32, from: MapStep) {
+        match self {
+            Self::Tier { id, words, steps } => match steps {
+                Some(steps) => steps.publish_tier(*id, words, expert, record, None),
+                None => words.store(expert, record as i32),
+            },
+            Self::Bank { map, steps } => {
+                if steps.boundary_parked() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    steps.unbegun(|at| map.map(expert, record as usize, at.into()));
+                } else {
+                    steps.unbegun(|at| map.map_covering(expert, record as usize, from.min(at.into())));
+                }
+            }
+        }
+    }
+
+    /// Unmap `expert` from its record `record` from step `from` on where
+    /// given (a park's, the first step whose resolution of the map's layer
+    /// the device has not reached, `Park::unresolved`, so the record is
+    /// free at once; or a prompt group's first, which runs after every step
+    /// before it), or from the first step not yet begun where that is
+    /// earlier or none is given, where the entry still names `record`
+    /// ([`StampedMap::unmap_record`], under the lock a landing's mapping
+    /// takes too: a graced record's expert may have been mapped anew
+    /// since). A plain word, for every resolution from now: it is unmapped
+    /// only from a kept record, which it names (an unmapping of it is read
+    /// by every later resolution, so a grace needs no restamp).
+    pub fn unmap_from(&self, expert: usize, record: u32, from: Option<UnmapStep>) {
+        match self {
+            Self::Tier { id, words, steps } => match steps {
+                Some(steps) => steps.unmap_tier(*id, words, expert, Some(record)),
+                None => words.store(expert, -1),
+            },
+            Self::Bank { map, steps } => steps.unbegun(|at| {
+                let until = if map.has_device_mirror() {
+                    at.into()
+                } else {
+                    from.map_or(at.into(), |from| from.min(at.into()))
+                };
+                map.unmap_record(expert, record as usize, until)
+            }),
+        }
+    }
+}

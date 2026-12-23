@@ -1,0 +1,69 @@
+[package]
+name = "perchcore-service-server"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "perchcore-inference"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+perchcore-artifacts = { path = "../../engine/artifacts" }
+perchcore-engine = { path = "../../engine" }
+perchcore-executor = { path = "../../engine/executor" }
+perchcore-service-api = { path = "../api" }
+perchcore-service-contracts.workspace = true
+perchcore-service-models.workspace = true
+perchcore-service-utils.workspace = true
+perchcore-serving = { path = "../../engine/serving" }
+opentelemetry.workspace = true
+opentelemetry-appender-tracing.workspace = true
+opentelemetry-http.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+seismic.workspace = true
+seismic-threads.workspace = true
+seismic-threads-tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "process", "time"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+hf-hub.workspace = true
+# The catalog's headers (`headers`), for the header-cache skeleton test.
+perchcore-family-common = { path = "../../engine/families/common", features = ["catalog-headers"] }
+http-body-util.workspace = true
+seismic = { workspace = true, features = ["fixtures"] }
+tempfile = "3.24.0"
+tower = { workspace = true, features = ["util"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

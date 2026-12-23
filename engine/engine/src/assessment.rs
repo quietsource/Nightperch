@@ -1,0 +1,4504 @@
+//! Metadata-only model assessment from a package path.
+//!
+//! Opens only the GGUF headers of the target, its optional projector and
+//! drafter. Independent header checks (weight encodings, the family's
+//! interpretation, the tokenizer and the chat templates) each run and their
+//! refusals are reported together. An admitted target is planned through
+//! [`crate::planning::plan_resident`] (the production planning inputs)
+//! with its drafter, each way of holding its experts outlined once at its
+//! floor (`ExecutionPlanDraft::floor_forms`), and the target's plan alone
+//! is charged beside it from its headers; every served tier's fit, bank and
+//! verdict is arithmetic over those outlines. A drafter that does not
+//! bind or plan is `Rejected` without affecting the target, which is then
+//! planned alone. A projector the family cannot bind is `Rejected`
+//! the same way: the target is interpreted and planned without it, taking
+//! text input only. The selected plan is assessed against stable memory
+//! capacity and, once the measurement job has stored them, the selected
+//! executor's measured costs. No device is opened, no weight payload is
+//! read, nothing is decoded and nothing is measured.
+
+use crate::error::{
+    classify_catalog, classify_graph, classify_plan, classify_plan_on, PlanOutcome, UnsupportedModel,
+    UnsupportedReason, WeightTypeCount,
+};
+use crate::fingerprint::ModelFingerprint;
+use crate::host::{bind_draft, interpret_target, vocabulary_mismatch, InterpretedTarget};
+use crate::options::{ExecutionManifest, ModelMethod, ModelPolicy, ResolvedMethod};
+use crate::planning::{plan_backend, plan_resident, ExecutionPlanningError};
+use perchcore_artifacts::{
+    gguf::{Directory, FileHeaders, HeaderSource, TensorDescriptor},
+    ArtifactIdentity, PackageHeaders, PackageIdentity, PackageManifest, TemplatePayload,
+    TokenizerPayload,
+};
+use perchcore_chat::{
+    artifacts::{gguf_templates, gguf_tokenizer_vocabulary},
+    TemplateBundle, TemplateInspection, TokenizerError,
+};
+use perchcore_executor::{
+    assessment::{
+        assess_execution_fit_with_priced_bank, estimate_execution, lookahead, performance_depths,
+        pool, streamed_layers, stage_timer, AssessmentError, PricedBankContext,
+        SizingScope, StructuralCharge, AssessmentRequest,
+        ExecutionAssessment, ExecutionFit, ExecutionShortfall,
+        ExecutorCosts, ExpertShares, PerformanceEstimate, PreparedDemands, PreparedExecutionAssessment,
+        PointRequests, Priced, StoredCosts, StreamedFigures,
+    },
+    platform::{self, DeviceRequest, GraphPricing, ReleaseRate, PlatformError, SelectedDevice},
+    held_storage, resident_layout, scaled_source_element, stored_weights,
+    ExpertBankPlan, ExecutionPath, ExecutionPlanDraft, FloorForms, HeldForm, KernelCache, UndraftedBounds,
+};
+use perchcore_family_contracts::{
+    DraftVariant, ModelDefinition, ModelFamily, Operator, ScaledActivations,
+};
+use perchcore_scheduler::ServiceLimits;
+use seismic::{DType, DeviceTopology, Devices, Layout, Status};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The package components to assess and the generation method the bundle
+/// declares (`Auto` for a standalone package). Only their headers are read.
+/// `target_shards` holds the target GGUF file(s) in shard order: one file for
+/// an unsplit GGUF or the first shard of a standard-named split GGUF, or every
+/// shard explicitly when shards have non-standard names or live across
+/// directories; `draft` is a separate drafter (DFlash, DSpark, DFlash2,
+/// LiLiCorr, a Gemma assistant or a prediction head). A drafter the method
+/// cannot draft with is `Rejected` and the target is assessed without it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelPackagePaths {
+    pub target_shards: Vec<PathBuf>,
+    pub projector: Option<PathBuf>,
+    pub draft: Option<PathBuf>,
+    pub method: ModelMethod,
+}
+
+impl ModelPackagePaths {
+    pub fn single(
+        target: PathBuf,
+        projector: Option<PathBuf>,
+        draft: Option<PathBuf>,
+        method: ModelMethod,
+    ) -> Self {
+        Self {
+            target_shards: vec![target],
+            projector,
+            draft,
+            method,
+        }
+    }
+
+    pub fn target(&self) -> &Path {
+        self.target_shards
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| Path::new(""))
+    }
+}
+
+/// The structural part of the configuration every model is assessed on:
+/// the device a native load selects, the topology, one status sample and
+/// the serving policy. Discovery establishes it measuring nothing, so the
+/// service has it at once; what of it the measurement job records (its
+/// graphs' cost) is read again as the records land ([`Self::stored`]).
+pub struct AssessmentStructure {
+    pub topology: Arc<DeviceTopology>,
+    pub status: Status,
+    pub device: DeviceRequest,
+    pub device_selection: crate::options::DeviceSelection,
+    pub selected: SelectedDevice,
+    /// All active devices in rank order (`[selected]` for single-device, all
+    /// participating GPUs for multi-device assessment).
+    pub devices: Vec<SelectedDevice>,
+    pub release: ReleaseRate,
+    pub policy: ModelPolicy,
+    pub service: ServiceLimits,
+    /// The one context every model is planned at, as a load serving it at
+    /// that context holds it (`host::resolve_served_context`): when none,
+    /// each is planned at its served tiers ([`served_contexts`]) from its
+    /// declared limit down.
+    pub served_context: Option<usize>,
+}
+
+impl AssessmentStructure {
+    /// Select the device a native load would select, its graphs priced as
+    /// a load prices them from the kernel cache at `kernels`
+    /// (`platform::select_recorded`), and take one status sample. Opens no
+    /// device and measures nothing.
+    pub fn discover(
+        catalog: &Devices,
+        device: DeviceRequest,
+        kernels: Option<&Path>,
+        release: ReleaseRate,
+        policy: ModelPolicy,
+        service: ServiceLimits,
+    ) -> Result<Self, ModelAssessmentError> {
+        Self::discover_selection(
+            catalog,
+            crate::options::DeviceSelection::Single(device),
+            kernels,
+            release,
+            policy,
+            service,
+        )
+    }
+
+    /// Discover an assessment structure for a single- or multi-device [`crate::options::DeviceSelection`].
+    pub fn discover_selection(
+        catalog: &Devices,
+        device_selection: crate::options::DeviceSelection,
+        kernels: Option<&Path>,
+        release: ReleaseRate,
+        policy: ModelPolicy,
+        service: ServiceLimits,
+    ) -> Result<Self, ModelAssessmentError> {
+        let fallback_request = match &device_selection {
+            crate::options::DeviceSelection::Single(req) => *req,
+            _ => DeviceRequest::Automatic,
+        };
+        let devices = crate::planning::select_mesh_devices_for(
+            catalog,
+            ExecutionPath::Native,
+            &device_selection,
+            fallback_request,
+            &release,
+            kernels,
+        )
+        .map_err(ModelAssessmentError::Platform)?;
+        let selected = devices[0].clone();
+        let device = DeviceRequest::Selector(selected.info.selector());
+        let topology = catalog.topology();
+        Ok(Self {
+            status: catalog.status(&topology, selected.info.id()),
+            topology,
+            device,
+            device_selection,
+            selected,
+            devices,
+            release,
+            policy,
+            service,
+            served_context: None,
+        })
+    }
+
+    /// What this machine's stored records give assessment now: this
+    /// structure with what it reads of the records priced from them as they
+    /// stand (its graphs, [`platform::graph_pricing`]; itself while they
+    /// price them as it does), under its measurements
+    /// ([`Self::stored_measurements`]). A record the job stores after
+    /// discovery so revises every input of assessment it enters.
+    pub fn stored(self: &Arc<Self>, kernels: &Path, storage: &Path) -> AssessmentSetup {
+        let mut updated_devices = self.devices.clone();
+        let mut changed = false;
+        for dev in &mut updated_devices {
+            match platform::graph_pricing(&self.topology, &dev.info, Some(kernels)) {
+                Ok(pricing) => {
+                    if pricing != dev.graph_cost {
+                        dev.graph_cost = pricing;
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    return AssessmentSetup {
+                        structure: Arc::clone(self),
+                        measurements: Measurements::Unavailable {
+                            reason: format!("the graph memory records: {error}"),
+                        },
+                    };
+                }
+            }
+        }
+        let mut updated_selected = self.selected.clone();
+        if let Some(first) = updated_devices.first() {
+            if first.graph_cost != updated_selected.graph_cost {
+                updated_selected.graph_cost = first.graph_cost;
+                changed = true;
+            }
+        } else {
+            match platform::graph_pricing(&self.topology, &updated_selected.info, Some(kernels)) {
+                Ok(pricing) => {
+                    if pricing != updated_selected.graph_cost {
+                        updated_selected.graph_cost = pricing;
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    return AssessmentSetup {
+                        structure: Arc::clone(self),
+                        measurements: Measurements::Unavailable {
+                            reason: format!("the graph memory records: {error}"),
+                        },
+                    };
+                }
+            }
+        }
+        let structure = if changed {
+            Arc::new(Self {
+                topology: Arc::clone(&self.topology),
+                status: self.status.clone(),
+                device: self.device,
+                device_selection: self.device_selection.clone(),
+                selected: updated_selected,
+                devices: updated_devices,
+                release: self.release,
+                policy: self.policy.clone(),
+                service: self.service.clone(),
+                served_context: self.served_context,
+            })
+        } else {
+            Arc::clone(self)
+        };
+        let mut measurements = structure.stored_measurements(kernels, storage);
+        if let Measurements::Measured {
+            ref mut pending,
+            ref mut records,
+            ..
+        } = measurements
+        {
+            let mut extra_records = Vec::new();
+            for dev in structure.devices.iter().skip(1) {
+                match stored_measurements(&structure.topology, &dev.info, kernels, storage) {
+                    Measurements::Measured {
+                        records: dev_records,
+                        pending: dev_pending,
+                        ..
+                    } => {
+                        if dev_pending {
+                            *pending = true;
+                        }
+                        for entry in dev_records.iter() {
+                            if !records.iter().any(|(k, _)| k == &entry.0)
+                                && !extra_records.iter().any(|(k, _)| k == &entry.0)
+                            {
+                                extra_records.push(entry.clone());
+                            }
+                        }
+                    }
+                    Measurements::Pending(_) => {
+                        *pending = true;
+                    }
+                    Measurements::Unavailable { .. } => {}
+                }
+            }
+            if !extra_records.is_empty() {
+                let mut combined = (**records).clone();
+                combined.extend(extra_records);
+                *records = Arc::new(combined);
+            }
+        }
+        AssessmentSetup {
+            structure,
+            measurements,
+        }
+    }
+
+    /// The next active serving device that needs a measurement job:
+    /// 1. The first device in `self.devices` still `Pending` (missing required
+    ///    baseline measurements, measuring primary rank 0 first and unmeasured
+    ///    distinct-model secondary GPUs ahead of optional refinement).
+    /// 2. Otherwise, the first device in `self.devices` still refining
+    ///    (`Measured { pending: true }`).
+    /// 3. Otherwise, `self.selected` (rank 0).
+    pub fn next_measurement_device(&self, kernels: &Path, storage: &Path) -> &SelectedDevice {
+        if self.devices.len() <= 1 {
+            return &self.selected;
+        }
+        let mut refining = None;
+        for dev in &self.devices {
+            match stored_measurements(&self.topology, &dev.info, kernels, storage) {
+                Measurements::Pending(_) => return dev,
+                Measurements::Measured { pending: true, .. } if refining.is_none() => {
+                    refining = Some(dev);
+                }
+                _ => {}
+            }
+        }
+        refining.unwrap_or(&self.selected)
+    }
+
+    /// What this machine's stored records give assessment now: the selected
+    /// executor's costs, derived from the records of its cost points in the
+    /// kernel cache at `kernels`, and the streamed figures of the model store
+    /// at `storage` ([`StreamedFigures`]), opening no device and measuring
+    /// nothing.
+    /// The costs are `Measured` once the probe and the figures no other
+    /// prices are stored (`Required`), pending while a
+    /// point request is outstanding (`PointRequests`: a load's, or a later
+    /// point of the costs with no record yet, whose figure is priced from
+    /// those read until the job takes it); before then they are `Pending`. Costs that
+    /// cannot be derived from what is stored (a record store that cannot be
+    /// read, or a required figure recorded unobtainable) are `Unavailable`.
+    pub fn stored_measurements(&self, kernels: &Path, storage: &Path) -> Measurements {
+        stored_measurements(&self.topology, &self.selected.info, kernels, storage)
+    }
+
+    /// The room a measurement job on the selected executor takes of its
+    /// device's storage at most, its worker's own bytes among it
+    /// (`ExecutorCosts::room`): what a job beside a resident model claims of
+    /// it first.
+    pub fn measurement_room(&self) -> Result<u64, String> {
+        self.measurement_room_for(&self.selected)
+    }
+
+    /// The room a measurement job on `device` takes of its device's storage at
+    /// most (`ExecutorCosts::room`).
+    pub fn measurement_room_for(&self, device: &SelectedDevice) -> Result<u64, String> {
+        ExecutorCosts::room(&self.topology, &device.info).map_err(|error| error.to_string())
+    }
+}
+
+/// Walk `info`'s stored [`ExecutorCosts`] in `records`, falling back on
+/// homogeneous multi-GPU hosts to an identical peer executor (`same_device_model`
+/// and matching unified/discrete memory tier) that already has
+/// `StoredCosts::Complete`.
+///
+/// Single owner of peer-shared executor-cost lookup across assessment,
+/// planning, preview, and runtime load pricing (`execution::load_measures`).
+pub(crate) fn stored_executor_costs_or_peer<'a>(
+    topology: &'a DeviceTopology,
+    info: &'a seismic::Executor,
+    records: &dyn seismic::measure::RecordStore<seismic::PointKey>,
+) -> (
+    &'a seismic::Executor,
+    Result<StoredCosts, perchcore_executor::assessment::ExecutorCostsError>,
+) {
+    let walked = ExecutorCosts::stored(topology, info, records);
+    match walked {
+        Ok(StoredCosts::Missing(_)) => {
+            let unified = topology.shared_ranges_lie_in_device_memory(info);
+            let peer_match = topology.executors().iter().find_map(|peer| {
+                if peer.id() == info.id()
+                    || !crate::planning::same_device_model(info, peer)
+                    || topology.shared_ranges_lie_in_device_memory(peer) != unified
+                {
+                    return None;
+                }
+                match ExecutorCosts::stored(topology, peer, records) {
+                    Ok(complete @ StoredCosts::Complete { .. }) => Some((peer, Ok(complete))),
+                    _ => None,
+                }
+            });
+            match peer_match {
+                Some(matched) => matched,
+                None => (info, walked),
+            }
+        }
+        other => (info, other),
+    }
+}
+
+/// What the stored records give `info` of `topology` now
+/// ([`AssessmentStructure::stored_measurements`]): its costs from the
+/// kernel cache at `kernels`, the streamed figures of the model store at
+/// `storage`, and whether any backend device-property probes remain unrun in
+/// the user's program store, opening no device and measuring nothing.
+pub fn stored_measurements(topology: &DeviceTopology, info: &seismic::Executor, kernels: &Path, storage: &Path) -> Measurements {
+    stored_measurements_in(topology, info, kernels, storage, &*seismic::ProgramStore::user())
+}
+
+/// [`stored_measurements`] reading stored probe results from `probes`.
+pub fn stored_measurements_in(
+    topology: &DeviceTopology,
+    info: &seismic::Executor,
+    kernels: &Path,
+    storage: &Path,
+    probes: &dyn seismic::ArtifactStore,
+) -> Measurements {
+    if let Some(reason) = seismic::probe_floor_failure(topology, info, probes) {
+        return Measurements::Unavailable { reason };
+    }
+    let records = KernelCache::measurement_records(kernels);
+    let (source_info, walked) = stored_executor_costs_or_peer(topology, info, &records);
+    let costs_outstanding = StoredCosts::outstanding_of(&walked);
+    let outstanding = match PointRequests::new(kernels).outstanding(topology, source_info, storage, &records, costs_outstanding) {
+        Ok(outstanding) => outstanding,
+        Err(error) => {
+            return Measurements::Unavailable {
+                reason: format!("the point requests: {error}"),
+            };
+        }
+    };
+    let probes_pending = seismic::has_unrun_probes(topology, info, probes);
+    match walked {
+        Ok(StoredCosts::Complete {
+            costs,
+            records: mut cost_records,
+            pending,
+        }) => {
+            let (mut streamed, mut streamed_records) =
+                StreamedFigures::stored(topology, info, storage, &records);
+            if source_info.id() != info.id() && matches!(streamed, Priced::Pending(_)) {
+                (streamed, streamed_records) =
+                    StreamedFigures::stored(topology, source_info, storage, &records);
+            }
+            cost_records.extend(streamed_records);
+            // The job has work left: a later point of the standing requests,
+            // a load's runtime request, or an unrun device-property probe
+            // (e.g. after a probe-revision upgrade on an already-measured host).
+            let pending = pending || !outstanding.is_empty() || probes_pending;
+            Measurements::Measured {
+                costs: Arc::new(costs),
+                records: Arc::new(cost_records),
+                pending,
+                streamed,
+            }
+        }
+        Ok(StoredCosts::Missing(_)) => Measurements::Pending(
+            perchcore_executor::assessment::PendingPrices::new(outstanding)
+                .expect("missing executor costs must have outstanding requests"),
+        ),
+        Err(error) => Measurements::Unavailable {
+            reason: error.to_string(),
+        },
+    }
+}
+
+/// What this machine's measurements give assessment. Only the measurement
+/// job takes them (device topology spec §2.15); assessment reads what it
+/// stored.
+#[derive(Clone)]
+pub enum Measurements {
+    /// The job has not stored the probe or a figure no other prices yet:
+    /// fit is assessed and speed is pending, carrying the non-empty
+    /// outstanding requests.
+    Pending(perchcore_executor::assessment::PendingPrices),
+    /// The stored records give no costs, and why: the probe is recorded
+    /// unobtainable (the executor cannot stream its own weights), the
+    /// records cannot be read, or the measurement job could not open the
+    /// device in two jobs in a row this service's run (it keeps retrying),
+    /// and every fitting model's speed is unavailable.
+    Unavailable { reason: String },
+    /// The selected executor's costs and the streamed figures, and the
+    /// stored records they were derived from, which identify them. Every
+    /// model's speed is estimated from them; while `pending`, the job has a
+    /// later point to measure, whose figure is priced until it is.
+    Measured {
+        costs: Arc<ExecutorCosts>,
+        records: Arc<Vec<(seismic::PointKey, seismic::measure::Record)>>,
+        pending: bool,
+        streamed: Priced<StreamedFigures>,
+    },
+}
+
+/// The configuration every model is assessed on: its structure, and what
+/// is measured of this machine.
+#[derive(Clone)]
+pub struct AssessmentSetup {
+    pub structure: Arc<AssessmentStructure>,
+    pub measurements: Measurements,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReasoningCapabilities {
+    /// Normalized reasoning efforts the template distinguishes, `none`
+    /// included when reasoning can be disabled.
+    pub efforts: Vec<String>,
+    /// The effort an omitted control renders as, when it is unambiguous.
+    pub default_effort: Option<String>,
+}
+
+impl ReasoningCapabilities {
+    /// Reasoning is controllable when some effort other than `none` exists.
+    pub fn supported(&self) -> bool {
+        self.efforts.iter().any(|effort| effort != "none")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub vision: bool,
+    pub tools: bool,
+    pub structured_output: bool,
+    pub reasoning: ReasoningCapabilities,
+}
+
+/// The speculative method a bound drafter runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeculativeMethod {
+    Mtp,
+    DFlash,
+    DSpark,
+    DFlash2,
+    LiLiCorr,
+}
+
+/// Whether the engine binds the package's drafter: none was declared or
+/// present (`None`), it binds and plans with the target (`Bound`, with the
+/// device memory it adds to the target served alone), or it does not
+/// (`Rejected`, with every reason; the target is assessed and loads without
+/// it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrafterVerdict {
+    None,
+    Bound {
+        method: SpeculativeMethod,
+        memory_bytes: u64,
+    },
+    Rejected(UnsupportedModel),
+}
+
+/// Whether the engine binds the package's projector: none was present
+/// (`None`), it binds and the model takes image input (`Bound`), or it does
+/// not (`Rejected`, with every reason; the target is assessed and loads
+/// without it, taking text input only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectorVerdict {
+    None,
+    Bound,
+    Rejected(UnsupportedModel),
+}
+
+/// Multi-GPU placement summary derived by the placement solver when the
+/// assessment environment offers `P >= 2` active GPUs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshAssessmentSummary {
+    /// Active GPU count chosen by the placement solver (`1` when single-GPU wins).
+    pub gpu_count: usize,
+    /// Ordered selectors of the active GPUs chosen by the solver.
+    pub devices: Vec<seismic::ExecutorSelector>,
+    /// Per-GPU weight share percentages summing to 100 when `gpu_count > 1`; empty when `gpu_count <= 1`.
+    pub split_percents: Vec<u8>,
+    /// Per-GPU resident weight bytes when `gpu_count > 1`; empty when `gpu_count <= 1`.
+    pub gpu_split_bytes: Vec<u64>,
+    /// Physical interconnect across the candidate GPUs.
+    pub interconnect: Option<seismic::InterconnectKind>,
+    /// Short explanation when multiple GPUs were available yet single-GPU won.
+    pub single_gpu_reason: Option<String>,
+}
+
+/// Host-side model facts established from headers, with the drafter's
+/// verdict as `D`: a prepared model's drafter ([`PreparedDrafter`]) until
+/// its assessment is finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelFacts<D = DrafterVerdict> {
+    pub capabilities: ModelCapabilities,
+    /// [`perchcore_chat::TemplateInspection::fingerprint`] of the package's
+    /// chat templates and reasoning profile.
+    pub template_fingerprint: String,
+    /// The model's supported context, or the one the structure fixes
+    /// ([`AssessmentStructure::served_context`]): the largest it is served
+    /// at ([`served_contexts`]).
+    pub context_limit: u32,
+    pub fingerprint: Option<ModelFingerprint>,
+    pub projector: ProjectorVerdict,
+    pub drafter: D,
+    /// Present when assessed on a multi-GPU environment (`structure.devices.len() >= 2`).
+    pub mesh: Option<MeshAssessmentSummary>,
+}
+
+impl<D> ModelFacts<D> {
+    /// These facts with `drafter`'s verdict.
+    fn with_drafter<E>(&self, drafter: E) -> ModelFacts<E> {
+        ModelFacts {
+            capabilities: self.capabilities.clone(),
+            template_fingerprint: self.template_fingerprint.clone(),
+            context_limit: self.context_limit,
+            fingerprint: self.fingerprint.clone(),
+            projector: self.projector.clone(),
+            drafter,
+            mesh: self.mesh.clone(),
+        }
+    }
+
+    /// These facts with a multi-GPU [`MeshAssessmentSummary`].
+    fn with_mesh(mut self, mesh: Option<MeshAssessmentSummary>) -> Self {
+        self.mesh = mesh;
+        self
+    }
+}
+
+/// A prepared model's drafter: what [`DrafterVerdict`] its finished
+/// assessment reports, a bound drafter's memory charged at the served tier
+/// on the machine's graph pricing ([`finish_model_assessment`]).
+pub enum PreparedDrafter {
+    None,
+    /// It binds and plans with the target: the target's plan alone at the
+    /// drafted plan's holding of experts, which its memory is the drafted
+    /// plan's charge less of.
+    Bound {
+        method: SpeculativeMethod,
+        alone: Box<TargetAlone>,
+    },
+    Rejected(UnsupportedModel),
+}
+
+/// The target's plan alone at a drafted plan's holding of experts
+/// (`ExecutionPlanDraft::holding_as`) and its charge's structure, whose
+/// target and vision families are the drafted plan's without its drafter's
+/// writes (`StructuralCharge::undrafted`). Boxed where it is made
+/// ([`target_alone`]): it carries a whole definition, plan draft and charge
+/// structure, and a preparation is moved by value through deep frames.
+pub struct TargetAlone {
+    draft: ExecutionPlanDraft,
+    structure: StructuralCharge,
+}
+
+impl PreparedDrafter {
+    /// The drafter's verdict at `context` tokens of the served context, its
+    /// graphs priced at `pricing`: a bound drafter's memory is the drafted
+    /// plan's serving and host charge (`execution`'s primary form of its
+    /// definition) less the target's alone at the same holding of experts.
+    fn verdict(
+        &self,
+        execution: &PreparedExecutionAssessment,
+        context: u32,
+        pricing: GraphPricing,
+    ) -> Result<DrafterVerdict, ModelAssessmentError> {
+        let (method, alone) = match self {
+            Self::None => return Ok(DrafterVerdict::None),
+            Self::Rejected(unsupported) => return Ok(DrafterVerdict::Rejected(unsupported.clone())),
+            Self::Bound { method, alone } => (*method, alone),
+        };
+        let context = u64::from(context);
+        let held = |draft: &ExecutionPlanDraft, structure: &StructuralCharge| {
+            let charge = structure
+                .charge_at_context_with_pricing(execution.definition(), context, draft, pricing)
+                .map_err(ModelAssessmentError::Assessment)?;
+            charge
+                .host_bytes()
+                .and_then(|host| charge.serving_bytes.checked_add(host).ok_or_else(|| "held charge overflows".to_owned()))
+                .map_err(ModelAssessmentError::Planning)
+        };
+        let primary = execution.primary();
+        let with = held(&primary.draft, &primary.structure)?;
+        let without = held(&alone.draft, &alone.structure)?;
+        assert!(
+            with >= without,
+            "a drafted plan holds {with} bytes, less than its target's plan alone ({without}) at the same holding of experts"
+        );
+        Ok(DrafterVerdict::Bound { method, memory_bytes: with - without })
+    }
+}
+
+/// A complete assessment of one package on one execution environment.
+/// `Assessed` assesses the drafted plan when the drafter is `Bound`, the
+/// plain one otherwise. `Unsupported` is a target the engine cannot execute,
+/// with every reason its header checks found, or the planner's or a kernel
+/// domain's first refusal of an admitted definition, and the target's
+/// fingerprint when its header has one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelAssessment {
+    Assessed {
+        facts: ModelFacts,
+        execution: ModelExecution,
+    },
+    Unsupported {
+        unsupported: UnsupportedModel,
+        fingerprint: Option<ModelFingerprint>,
+    },
+}
+
+/// How a package executes on the setup's selected device: a fitting one
+/// with how it holds its weights and its decode speed held so, its plan's
+/// expert bank among them, or why it does not fit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelExecution {
+    /// It fits at the served context `fit.fit_context_tokens`, the largest
+    /// of its served tiers ([`served_contexts`]) that fits, with what it
+    /// requires there and its plan's expert bank, whole or streamed.
+    Fits {
+        fit: ExecutionFit,
+        residency: ModelResidency,
+    },
+    /// It fits at none of its served tiers: the shortfall at the smallest.
+    DoesNotFit(ExecutionShortfall),
+}
+
+/// How a fitting package holds its weights, and its decode speed held so.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelResidency {
+    /// Every weight in memory.
+    Resident { performance: Performance },
+    /// The routed experts streamed through an expert bank of `shares`:
+    /// `performance` at its share, `floor_performance` at its floor.
+    Streamed {
+        shares: ExpertShares,
+        performance: Performance,
+        floor_performance: Performance,
+    },
+}
+
+/// A fitting model's decode speed, resident or streamed, as this machine's
+/// measurements give it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Performance {
+    /// The measurements it is estimated from are not stored yet.
+    Pending,
+    /// A measurement it is estimated from cannot be taken on this machine.
+    Unavailable { reason: String },
+    /// One estimate per requested depth, ascending.
+    Estimated(Vec<PerformanceEstimate>),
+}
+
+/// An operational failure: no result is produced for the package. A
+/// truncated or invalid GGUF is not one (it is `Unsupported` with
+/// [`UnsupportedReason::Unreadable`]); a file that cannot be opened is.
+#[derive(Debug)]
+pub enum ModelAssessmentError {
+    Artifact(perchcore_artifacts::Error),
+    ContextLimit(u64),
+    Configuration(String),
+    /// The weight cap is below the load's least weights.
+    WeightBound(crate::error::WeightBoundBelowWeights),
+    Planning(String),
+    Platform(PlatformError),
+    Assessment(AssessmentError),
+}
+
+impl fmt::Display for ModelAssessmentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Artifact(error) => write!(formatter, "artifact header: {error}"),
+            Self::ContextLimit(limit) => {
+                write!(
+                    formatter,
+                    "model context limit {limit} exceeds the assessment domain"
+                )
+            }
+            Self::Configuration(error) => write!(formatter, "engine configuration: {error}"),
+            Self::WeightBound(error) => error.fmt(formatter),
+            Self::Planning(error) => write!(formatter, "execution planning: {error}"),
+            Self::Platform(error) => write!(formatter, "platform: {error}"),
+            Self::Assessment(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for ModelAssessmentError {}
+
+/// Evidence from the exact package and selected execution configuration.
+pub enum PreparedModelAssessment {
+    Unsupported {
+        unsupported: UnsupportedModel,
+        fingerprint: Option<ModelFingerprint>,
+    },
+    /// The package planned at its largest served tier, `facts.context_limit`
+    /// (`execution` with the definition it plans, its drafter in `facts`):
+    /// every served tier's fit and its drafter's memory are arithmetic over
+    /// it ([`finish_model_assessment`]).
+    ///
+    /// Its facts and execution are boxed: each carries whole definitions and
+    /// plan drafts, and a preparation is returned by value through deep
+    /// frames, whose stacks hold every by-value copy
+    /// (`seismic_threads::STACK_BYTES`).
+    Planned {
+        facts: Box<ModelFacts<PreparedDrafter>>,
+        execution: Box<PreparedExecutionAssessment>,
+        /// The package's served tiers, largest first: every one of
+        /// [`served_contexts`], or the one
+        /// [`AssessmentStructure::served_context`] fixes.
+        tiers: Vec<u32>,
+    },
+}
+
+/// The smallest context a model is served at automatically when its trained
+/// limit allows more: a coding harness's prompt and tools alone fill much of 16K.
+pub const SERVED_CONTEXT_FLOOR: u32 = 32_768;
+
+/// The smallest context `Auto` will shrink down to in order to keep a model
+/// fully resident rather than choosing a larger streamed context rung.
+pub const RESIDENT_AUTO_CONTEXT_FLOOR: u32 = 65_536;
+
+/// The smallest user-selectable context rung when a model's trained limit allows
+/// more: matches the service's minimum external serving context.
+pub const MINIMUM_CONTEXT_TOKENS: u32 = 4_096;
+
+/// All selectable context rungs for a model trained for `context_limit` tokens,
+/// largest first: `context_limit`, then every power of two (`2^k`) and half-step
+/// (`3 * 2^(k-1)`, from `12K` upward) strictly below it down to
+/// [`MINIMUM_CONTEXT_TOKENS`]. A model trained for at most
+/// [`MINIMUM_CONTEXT_TOKENS`] has only its limit.
+pub fn context_rungs(context_limit: u32) -> Vec<u32> {
+    let mut contexts = vec![context_limit];
+    let mut tier = MINIMUM_CONTEXT_TOKENS;
+    let mut below = Vec::new();
+    while tier < context_limit {
+        below.push(tier);
+        if tier >= 8_192 {
+            if let Some(half) = tier.checked_add(tier / 2) {
+                if half < context_limit {
+                    below.push(half);
+                }
+            }
+        }
+        match tier.checked_mul(2) {
+            Some(next) => tier = next,
+            None => break,
+        }
+    }
+    contexts.extend(below.into_iter().rev());
+    contexts
+}
+
+/// The contexts a model trained for `context_limit` tokens may be served at
+/// automatically, largest first: every rung of [`context_rungs`] at or above
+/// [`SERVED_CONTEXT_FLOOR`]. A model trained for less than the floor is served
+/// only at its limit.
+pub fn served_contexts(context_limit: u32) -> Vec<u32> {
+    let mut contexts: Vec<u32> = context_rungs(context_limit)
+        .into_iter()
+        .filter(|&tier| tier >= SERVED_CONTEXT_FLOOR)
+        .collect();
+    if contexts.is_empty() {
+        contexts.push(context_limit);
+    }
+    contexts
+}
+
+/// Assessment outcome for one candidate context rung on a prepared package.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextRungAssessment {
+    pub tokens: u32,
+    pub execution: ModelExecution,
+    pub drafter: DrafterVerdict,
+    pub mesh: Option<MeshAssessmentSummary>,
+}
+
+/// Select the `Auto` context rung from an ordered (largest-first) slice of
+/// [`ContextRungAssessment`]s:
+/// 1. Prefer the largest wholly `Resident` rung at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`] (avoids elastic-bank overhead, oversized
+///    streamed prefill arenas, and inflated `workload_state_bytes` when a high
+///    context rung >= 64K already fits wholly resident);
+/// 2. Otherwise prefer the largest elastic `Streamed` bank rung at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`] that runs at full `RunStage::Resident`
+///    speed at short contexts (`fit.runs_resident_at_short_context()`);
+/// 3. Otherwise fall back to the largest fitting rung at or above
+///    `native_limit.min(SERVED_CONTEXT_FLOOR)`.
+pub fn select_auto_context_rung(
+    native_limit: u32,
+    rungs: &[ContextRungAssessment],
+) -> Option<&ContextRungAssessment> {
+    let floor = native_limit.min(SERVED_CONTEXT_FLOOR);
+    rungs
+        .iter()
+        .find(|r| {
+            r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
+                && matches!(
+                    &r.execution,
+                    ModelExecution::Fits {
+                        residency: ModelResidency::Resident { .. },
+                        ..
+                    }
+                )
+        })
+        .or_else(|| {
+            rungs.iter().find(|r| {
+                r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
+                    && matches!(
+                        &r.execution,
+                        ModelExecution::Fits { fit, .. } if fit.runs_resident_at_short_context()
+                    )
+            })
+        })
+        .or_else(|| {
+            rungs
+                .iter()
+                .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
+        })
+}
+
+/// Complete a prepared model against stable capacity at the largest of its
+/// served tiers it fits ([`served_contexts`], [`served_tier`]), and, when it
+/// fits, estimate its decode speed at the requested depths within that
+/// context with `sequences` conversations decoding at once from the setup's
+/// measurements: arithmetic over the prepared structure and demand. A
+/// smaller tier's charge is the prepared structure with its state planned
+/// at that context; the graphs outlined at the largest tier bound every
+/// smaller one's. A streamed model's tier does not trade its bank for
+/// context: the bank is sized against the room the tier's state leaves.
+pub fn finish_model_assessment(
+    prepared: &PreparedModelAssessment,
+    setup: &AssessmentSetup,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Result<ModelAssessment, ModelAssessmentError> {
+    finish_model_assessment_at_tiers(prepared, setup, None, performance_depths, sequences)
+}
+
+/// Complete a prepared model against stable capacity over an explicit tier list
+/// (`tiers_override`, largest first) without invalidating or re-preparing the
+/// cached [`PreparedModelAssessment`]. When `tiers_override` is `None`, uses
+/// the preparation's default automatic tiers.
+pub fn finish_model_assessment_at_tiers(
+    prepared: &PreparedModelAssessment,
+    setup: &AssessmentSetup,
+    tiers_override: Option<&[u32]>,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Result<ModelAssessment, ModelAssessmentError> {
+    let (facts, execution, prepared_tiers) = match prepared {
+        PreparedModelAssessment::Unsupported {
+            unsupported,
+            fingerprint,
+        } => {
+            return Ok(ModelAssessment::Unsupported {
+                unsupported: unsupported.clone(),
+                fingerprint: fingerprint.clone(),
+            });
+        }
+        PreparedModelAssessment::Planned {
+            facts,
+            execution,
+            tiers,
+        } => (&**facts, &**execution, tiers),
+    };
+    let tiers = tiers_override.unwrap_or(prepared_tiers.as_slice());
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = perchcore_executor::assessment::ContextBoundsCacheScope::enter();
+    let _scope = SizingScope::enter();
+    let structure = &setup.structure;
+    let pricing = structure.selected.graph_cost;
+    let priced_bank = match &setup.measurements {
+        Measurements::Measured {
+            costs,
+            streamed: Priced::Measured(figures),
+            ..
+        } => PricedBankContext::new(execution, costs, figures)
+            .map_err(ModelAssessmentError::Assessment)?,
+        _ => None,
+    };
+    let (drafter, mesh, model_execution) = finish_tiers(
+        facts,
+        execution,
+        setup,
+        tiers,
+        performance_depths,
+        sequences,
+        pricing,
+        priced_bank.as_ref(),
+    )?;
+    Ok(ModelAssessment::Assessed {
+        facts: facts.with_drafter(drafter).with_mesh(mesh),
+        execution: model_execution,
+    })
+}
+
+/// Evaluate every selectable context rung in [`context_rungs`] for a prepared
+/// model in one pass, reusing the prepared outlines and [`PricedBankContext`].
+/// Returns `None` if the prepared package is `Unsupported`.
+pub fn assess_context_rungs(
+    prepared: &PreparedModelAssessment,
+    setup: &AssessmentSetup,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Result<Option<Vec<ContextRungAssessment>>, ModelAssessmentError> {
+    let (facts, execution) = match prepared {
+        PreparedModelAssessment::Unsupported { .. } => return Ok(None),
+        PreparedModelAssessment::Planned {
+            facts, execution, ..
+        } => (&**facts, &**execution),
+    };
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = perchcore_executor::assessment::ContextBoundsCacheScope::enter();
+    let _scope = SizingScope::enter();
+    let structure = &setup.structure;
+    let pricing = structure.selected.graph_cost;
+    let priced_bank = match &setup.measurements {
+        Measurements::Measured {
+            costs,
+            streamed: Priced::Measured(figures),
+            ..
+        } => PricedBankContext::new(execution, costs, figures)
+            .map_err(ModelAssessmentError::Assessment)?,
+        _ => None,
+    };
+    let rungs = context_rungs(facts.context_limit);
+    let mut results = Vec::with_capacity(rungs.len());
+    for tokens in rungs {
+        let single = [tokens];
+        let (drafter, mesh, model_execution) = finish_tiers(
+            facts,
+            execution,
+            setup,
+            &single,
+            performance_depths,
+            sequences,
+            pricing,
+            priced_bank.as_ref(),
+        )?;
+        results.push(ContextRungAssessment {
+            tokens,
+            execution: model_execution,
+            drafter,
+            mesh,
+        });
+    }
+    Ok(Some(results))
+}
+
+/// Find the largest context rung strictly below [`SERVED_CONTEXT_FLOOR`] that
+/// fits on `setup`, for hinting rescue options when automatic assessment
+/// returns `DoesNotFit`. Returns `None` if the model is unsupported, has no
+/// rungs below the floor, or does not fit even at the smallest rung.
+pub fn assess_tight_fit_context(
+    prepared: &PreparedModelAssessment,
+    setup: &AssessmentSetup,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Result<Option<ModelExecution>, ModelAssessmentError> {
+    let (facts, execution) = match prepared {
+        PreparedModelAssessment::Unsupported { .. } => return Ok(None),
+        PreparedModelAssessment::Planned {
+            facts, execution, ..
+        } => (&**facts, &**execution),
+    };
+    let below_floor: Vec<u32> = context_rungs(facts.context_limit)
+        .into_iter()
+        .filter(|&tier| tier < SERVED_CONTEXT_FLOOR)
+        .collect();
+    if below_floor.is_empty() {
+        return Ok(None);
+    }
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = perchcore_executor::assessment::ContextBoundsCacheScope::enter();
+    let _scope = SizingScope::enter();
+    let structure = &setup.structure;
+    let pricing = structure.selected.graph_cost;
+    let priced_bank = match &setup.measurements {
+        Measurements::Measured {
+            costs,
+            streamed: Priced::Measured(figures),
+            ..
+        } => PricedBankContext::new(execution, costs, figures)
+            .map_err(ModelAssessmentError::Assessment)?,
+        _ => None,
+    };
+    let (_, _, model_execution) = finish_tiers(
+        facts,
+        execution,
+        setup,
+        &below_floor,
+        performance_depths,
+        sequences,
+        pricing,
+        priced_bank.as_ref(),
+    )?;
+    match model_execution {
+        fits @ ModelExecution::Fits { .. } => Ok(Some(fits)),
+        ModelExecution::DoesNotFit(_) => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_tiers(
+    facts: &ModelFacts<PreparedDrafter>,
+    execution: &PreparedExecutionAssessment,
+    setup: &AssessmentSetup,
+    tiers: &[u32],
+    performance_depths: &[u32],
+    sequences: u32,
+    pricing: GraphPricing,
+    priced_bank: Option<&PricedBankContext>,
+) -> Result<(DrafterVerdict, Option<MeshAssessmentSummary>, ModelExecution), ModelAssessmentError> {
+    let definition = execution.definition();
+    let structure = &setup.structure;
+    let resident_cutoff = tiers
+        .iter()
+        .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR)
+        .count();
+    let served = select_served_tier_ranked(
+        tiers,
+        |fit: &ExecutionFit| fit.streamed_bank().is_none(),
+        |fit: &ExecutionFit| fit.runs_resident_at_short_context(),
+        |index| {
+            let tier = tiers[index];
+            let fit = assess_execution_fit_with_priced_bank(
+                u64::from(tier),
+                execution,
+                pricing,
+                &structure.topology,
+                &structure.status,
+                priced_bank,
+            )
+            .map_err(ModelAssessmentError::Assessment)?;
+            Ok::<_, ModelAssessmentError>(match fit {
+                ExecutionAssessment::Fits(fit) => Ok(fit),
+                ExecutionAssessment::DoesNotFit(shortfall) => Err(shortfall),
+            })
+        },
+    )?;
+    let (tier, mut fit) = match served {
+        Ok((pos, fit)) => (tiers[pos], fit),
+        Err((pos, shortfall)) => {
+            let tier = tiers[pos];
+            if structure.devices.len() >= 2 {
+                if resident_cutoff > 0 {
+                    if let Some((mesh_fit, mesh_residency, mesh_summary)) = assess_mesh_pooled_fit(
+                        execution,
+                        &tiers[..resident_cutoff],
+                        structure,
+                        &setup.measurements,
+                        performance_depths,
+                        sequences,
+                        false,
+                        priced_bank,
+                    ) {
+                        let drafter =
+                            facts.drafter.verdict(execution, mesh_fit.fit_context_tokens, pricing)?;
+                        return Ok((
+                            drafter,
+                            Some(mesh_summary),
+                            ModelExecution::Fits {
+                                fit: mesh_fit,
+                                residency: mesh_residency,
+                            },
+                        ));
+                    }
+                }
+                if let Some((mesh_fit, mesh_residency, mesh_summary)) = assess_mesh_pooled_fit(
+                    execution,
+                    tiers,
+                    structure,
+                    &setup.measurements,
+                    performance_depths,
+                    sequences,
+                    true,
+                    priced_bank,
+                ) {
+                    let drafter = facts.drafter.verdict(execution, mesh_fit.fit_context_tokens, pricing)?;
+                    return Ok((
+                        drafter,
+                        Some(mesh_summary),
+                        ModelExecution::Fits {
+                            fit: mesh_fit,
+                            residency: mesh_residency,
+                        },
+                    ));
+                }
+            }
+            let drafter = facts.drafter.verdict(execution, tier, pricing)?;
+            return Ok((drafter, None, ModelExecution::DoesNotFit(shortfall)));
+        }
+    };
+    // When multiple GPUs are available, check if pooling VRAM upgrades either:
+    // 1. A 1-GPU Streamed MoE fit into a pooled multi-GPU Resident fit at or
+    //    above RESIDENT_AUTO_CONTEXT_FLOOR (or at `tier` if already smaller),
+    // 2. A 1-GPU Resident fit that had to shrink below the largest context tier
+    //    into a pooled multi-GPU Resident fit at a strictly larger context tier, or
+    // 3. A 1-GPU Streamed MoE fit that had to shrink below the largest context
+    //    tier into a pooled multi-GPU Streamed fit at a strictly larger context tier.
+    if structure.devices.len() >= 2 {
+        let pooled_tiers: &[u32] = if !fit.runs_resident_at_short_context() {
+            let upgrade_cutoff = tiers
+                .iter()
+                .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR.min(tier))
+                .count();
+            &tiers[..upgrade_cutoff]
+        } else if let Some(pos) = tiers.iter().position(|&t| t == tier) {
+            &tiers[..pos]
+        } else {
+            &[]
+        };
+        if !pooled_tiers.is_empty() {
+            if let Some((mesh_fit, mesh_residency, mesh_summary)) = assess_mesh_pooled_fit(
+                execution,
+                pooled_tiers,
+                structure,
+                &setup.measurements,
+                performance_depths,
+                sequences,
+                false,
+                priced_bank,
+            ) {
+                let drafter =
+                    facts.drafter.verdict(execution, mesh_fit.fit_context_tokens, pricing)?;
+                return Ok((
+                    drafter,
+                    Some(mesh_summary),
+                    ModelExecution::Fits {
+                        fit: mesh_fit,
+                        residency: mesh_residency,
+                    },
+                ));
+            }
+        }
+        if !fit.runs_resident_at_short_context() {
+            if let Some(pos) = tiers.iter().position(|&t| t == tier) {
+                let larger_tiers = &tiers[..pos];
+                if !larger_tiers.is_empty() {
+                    if let Some((mesh_fit, mesh_residency, mesh_summary)) = assess_mesh_pooled_fit(
+                        execution,
+                        larger_tiers,
+                        structure,
+                        &setup.measurements,
+                        performance_depths,
+                        sequences,
+                        true,
+                        priced_bank,
+                    ) {
+                        let drafter =
+                            facts.drafter.verdict(execution, mesh_fit.fit_context_tokens, pricing)?;
+                        return Ok((
+                            drafter,
+                            Some(mesh_summary),
+                            ModelExecution::Fits {
+                                fit: mesh_fit,
+                                residency: mesh_residency,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let request = AssessmentRequest {
+        context_limit: fit.fit_context_tokens,
+        performance_depths: performance_depths.to_vec(),
+        release: structure.release,
+        sequences,
+    };
+    let compute_residency = || -> Result<ModelResidency, AssessmentError> {
+        Ok(match fit.streamed_bank() {
+            Some(bank) => {
+                let shares = ExpertShares::of(bank);
+                let floor_held = bank.held_slots_runtime(bank.floor(), bank.host_slots);
+                let (performance, floor_performance) = streamed_performance_pair(
+                    &setup.measurements,
+                    execution,
+                    bank,
+                    &request,
+                    |depth| {
+                        let Some(held) = fit.performance_held_slots_at_depth(
+                            execution,
+                            u64::from(depth),
+                            request.sequences,
+                            pricing,
+                            &structure.topology,
+                            &structure.status,
+                        )? else {
+                            return Ok(None);
+                        };
+                        Ok(Some([held, floor_held.clone()]))
+                    },
+                    priced_bank,
+                )?;
+                ModelResidency::Streamed {
+                    performance,
+                    floor_performance,
+                    shares,
+                }
+            }
+            None => ModelResidency::Resident {
+                performance: resident_performance(&setup.measurements, execution, &request)?,
+            },
+        })
+    };
+    let (drafter, mut residency) = if matches!(facts.drafter, PreparedDrafter::Bound { .. })
+        && u64::from(tier) != definition.decoder.context_limit
+    {
+        let (residency, drafter) = pool::join(compute_residency, || {
+            facts.drafter.verdict(execution, tier, pricing)
+        });
+        (drafter?, residency.map_err(ModelAssessmentError::Assessment)?)
+    } else {
+        let drafter = facts.drafter.verdict(execution, tier, pricing)?;
+        let residency = compute_residency().map_err(ModelAssessmentError::Assessment)?;
+        (drafter, residency)
+    };
+    let mesh = if structure.devices.len() >= 2 {
+        if fit.streamed_bank().is_some()
+            && crate::planning::sharded_mesh_unsupported_output_form(execution.definition())
+                .is_none()
+        {
+            upgrade_streamed_fit_to_mesh(
+                execution,
+                &mut fit,
+                &mut residency,
+                structure,
+                &setup.measurements,
+                &request,
+                priced_bank,
+            )
+        } else {
+            let (summary, speedup) =
+                evaluate_mesh_summary_for_fit(execution, &fit, structure, &setup.measurements);
+            if let Some(factor) = speedup {
+                scale_residency_speed(&mut residency, factor);
+            }
+            summary
+        }
+    } else {
+        None
+    };
+    Ok((drafter, mesh, ModelExecution::Fits { fit, residency }))
+}
+
+fn scale_performance_speed(perf: &mut Performance, factor: f64) {
+    if !factor.is_finite() || factor <= 0.0 {
+        return;
+    }
+    if let Performance::Estimated(samples) = perf {
+        for sample in samples {
+            sample.tokens_per_second *= factor;
+        }
+    }
+}
+
+fn scale_residency_speed(residency: &mut ModelResidency, factor: f64) {
+    match residency {
+        ModelResidency::Resident { performance } => scale_performance_speed(performance, factor),
+        ModelResidency::Streamed { performance, .. } => {
+            // Never scale `floor_performance` by a steady-state multi-GPU factor.
+            scale_performance_speed(performance, factor);
+        }
+    }
+}
+
+/// Single-owner decode speed pricing for pooled multi-GPU streamed MoE fits
+/// (shared by [`upgrade_streamed_fit_to_mesh`] and [`build_pooled_streamed_mesh_fit`]).
+///
+/// Prices `performance` directly from `pooled_bank` (`pooled_slots` across all
+/// active GPUs + `host_slots`) and `floor_performance` at `floor` + `host_slots`
+/// via [`streamed_performance_pair`], without multiplying again by
+/// `break_even.single_gpu_decode_seconds / multi_gpu_decode_seconds` (which
+/// already includes the pooled-VRAM hit-rate speedup and would double-count it
+/// and corrupt `floor_performance`).
+#[allow(clippy::too_many_arguments)]
+fn price_pooled_streamed_mesh_performance(
+    measurements: &Measurements,
+    execution: &PreparedExecutionAssessment,
+    pooled_bank: &ExpertBankPlan,
+    request: &AssessmentRequest,
+    pooled_slots: u64,
+    floor: u64,
+    host_slots: u64,
+    priced_bank: Option<&PricedBankContext>,
+) -> Result<(Performance, Performance), AssessmentError> {
+    let held_steady = pooled_bank.held_slots_runtime(pooled_slots, host_slots);
+    let held_floor = pooled_bank.held_slots_runtime(floor, host_slots);
+    streamed_performance_pair(
+        measurements,
+        execution,
+        pooled_bank,
+        request,
+        |_depth| Ok(Some([held_steady.clone(), held_floor.clone()])),
+        priced_bank,
+    )
+}
+
+struct SliceRecords<'a>(&'a [(seismic::PointKey, seismic::measure::Record)]);
+
+impl seismic::measure::RecordStore<seismic::PointKey> for SliceRecords<'_> {
+    fn load(
+        &self,
+        key: &seismic::PointKey,
+    ) -> Result<Option<seismic::measure::Record>, seismic::measure::StoreError> {
+        Ok(self.0.iter().find(|(k, _)| k == key).map(|(_, r)| r.clone()))
+    }
+
+    fn store(
+        &self,
+        _key: &seismic::PointKey,
+        _record: &seismic::measure::Record,
+    ) -> Result<(), seismic::measure::StoreError> {
+        unreachable!("SliceRecords is read-only")
+    }
+}
+
+fn mesh_placement_context(
+    structure: &AssessmentStructure,
+    measurements: &Measurements,
+) -> Option<(
+    perchcore_executor::MeshBudget,
+    Vec<Option<Arc<ExecutorCosts>>>,
+    std::collections::BTreeMap<Vec<usize>, perchcore_cost_model::LinkCurve>,
+    Option<seismic::InterconnectKind>,
+)> {
+    let per_rank: Vec<perchcore_executor::MemoryBudget> = structure
+        .devices
+        .iter()
+        .map(perchcore_executor::MemoryBudget::of_selected_stable)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let budget = perchcore_executor::MeshBudget::from_budgets(per_rank).ok()?;
+    let per_rank_costs: Vec<Option<Arc<ExecutorCosts>>> = match measurements {
+        Measurements::Measured { costs, records, .. } => {
+            let store = SliceRecords(records.as_slice());
+            structure
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(idx, dev)| {
+                    if idx == 0 {
+                        return Some(Arc::clone(costs));
+                    }
+                    match stored_executor_costs_or_peer(&structure.topology, &dev.info, &store) {
+                        (_, Ok(StoredCosts::Complete { costs: dev_costs, .. })) => {
+                            Some(Arc::new(dev_costs))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        }
+        _ => vec![None; structure.devices.len()],
+    };
+    let auto_mesh = matches!(
+        structure.device_selection,
+        crate::options::DeviceSelection::AutoMesh { .. }
+    );
+    let interconnect =
+        crate::planning::topology_interconnect(&structure.topology, &structure.devices);
+    let links = crate::planning::topology_group_links_for(
+        &structure.topology,
+        &structure.devices,
+        auto_mesh,
+    );
+    Some((budget, per_rank_costs, links, interconnect))
+}
+
+/// Derive per-rank streamed-expert partition weights matching
+/// `MeshShardPlan::apply_streamed_bank` (`ffn.residency` exclusive len, or
+/// `vocab.ranges` len for pure-MoE models).
+fn streamed_rank_weights(placement: &perchcore_cost_model::PlacementPlan) -> Vec<u64> {
+    let p = placement.active_devices.len();
+    let has_ffn = placement
+        .sublayers
+        .ffn
+        .residency
+        .iter()
+        .any(|s| !s.exclusive.is_empty());
+    if has_ffn && placement.sublayers.ffn.residency.len() == p {
+        placement
+            .sublayers
+            .ffn
+            .residency
+            .iter()
+            .map(|s| s.exclusive.len().max(1))
+            .collect()
+    } else if placement.sublayers.vocab.ranges.len() == p {
+        placement
+            .sublayers
+            .vocab
+            .ranges
+            .iter()
+            .map(|r| r.len().max(1))
+            .collect()
+    } else {
+        vec![1u64; p]
+    }
+}
+
+struct PooledStreamedRanks {
+    gpu_domains: Vec<perchcore_executor::assessment::DomainFit>,
+    rank_weights: Vec<u64>,
+    seen_stores: Vec<seismic::StoreId>,
+    sum_gpu_weights: u64,
+    sum_kv: u64,
+    sum_pooled_slots: u64,
+    slot_bytes: u64,
+    experts: u64,
+}
+
+/// Unified `P >= 1` multi-GPU VRAM pooling calculation for streamed MoEs:
+/// - partitions `experts` across active ranks using weighted
+///   [`perchcore_cost_model::partition_experts`] matching `MeshShardPlan`;
+/// - sizes each rank's elastic bank slots against `rank_budget.for_elastic_bank()`
+///   (respecting WDDM / TTM / UMA elastic reserves) while admitting the
+///   mandatory `min_rank_bank_bytes` floor against full `rank_budget.device.available`.
+#[allow(clippy::too_many_arguments)]
+fn pool_streamed_mesh_ranks(
+    bank: &ExpertBankPlan,
+    model: &perchcore_cost_model::ModelGeometry,
+    placement: &perchcore_cost_model::PlacementPlan,
+    budget: &perchcore_executor::MeshBudget,
+    structure: &AssessmentStructure,
+    per_rank_overhead: u64,
+    total_stored: u64,
+    min_rank_bank_bytes: u64,
+) -> Option<PooledStreamedRanks> {
+    let p = placement.active_devices.len();
+    if p == 0 {
+        return None;
+    }
+    let experts = bank.max_slots().max(1);
+    let total_routed_bytes = model.moe.as_ref().map_or(0, |moe| {
+        model
+            .moe_routed_weight_layers()
+            .saturating_mul(moe.routed_experts)
+            .saturating_mul(moe.expert_bytes)
+    });
+    let slot_bytes = if total_routed_bytes > 0 {
+        total_routed_bytes.div_ceil(experts).max(1)
+    } else {
+        total_stored.div_ceil(experts).max(1)
+    };
+    let ep_weights = streamed_rank_weights(placement);
+    let owned_experts_per_rank: Vec<u64> = if p == 1 {
+        vec![experts]
+    } else if let Some(ranges) = perchcore_cost_model::partition_experts(experts, &ep_weights) {
+        ranges.into_iter().map(|r| r.len()).collect()
+    } else {
+        (0..p).map(|r| u64::from((r as u64) < experts)).collect()
+    };
+
+    let mut gpu_domains = Vec::with_capacity(p);
+    let mut rank_weights = Vec::with_capacity(p);
+    let mut seen_stores = Vec::with_capacity(p + 1);
+    let mut sum_gpu_weights = 0u64;
+    let mut sum_kv = 0u64;
+    let mut sum_pooled_slots = 0u64;
+
+    for (rank, &dev_idx) in placement.active_devices.iter().enumerate() {
+        let store = rank_allocation_store(structure, budget, dev_idx)?;
+        if seen_stores.contains(&store) {
+            return None;
+        }
+        seen_stores.push(store);
+
+        let w_nonbank = placement.device_weight_bytes.get(rank).copied().unwrap_or(0);
+        let kv = placement.device_kv_bytes.get(rank).copied().unwrap_or(0);
+        let rank_budget = budget.rank_budget(dev_idx)?;
+        let cap = rank_budget.device.available;
+        let elastic_cap = rank_budget.for_elastic_bank().device.available;
+        let base_req = w_nonbank
+            .checked_add(kv)?
+            .checked_add(per_rank_overhead)?;
+        let resident_spare = cap.checked_sub(base_req)?;
+        if resident_spare < min_rank_bank_bytes {
+            return None;
+        }
+        let elastic_spare = elastic_cap
+            .saturating_sub(base_req)
+            .max(min_rank_bank_bytes.min(resident_spare));
+
+        let owned_experts = owned_experts_per_rank[rank];
+        let floor_slots = bank.floor().min(owned_experts);
+        let extra_slots = (elastic_spare.saturating_sub(min_rank_bank_bytes) / slot_bytes)
+            .min(owned_experts.saturating_sub(floor_slots));
+        let rank_slots = floor_slots.saturating_add(extra_slots);
+        let rank_bank_bytes = min_rank_bank_bytes
+            .saturating_add(extra_slots.saturating_mul(slot_bytes))
+            .min(resident_spare);
+        let rank_w = w_nonbank.checked_add(rank_bank_bytes)?;
+        let req = base_req.checked_add(rank_bank_bytes)?;
+        if req > cap {
+            return None;
+        }
+
+        rank_weights.push(rank_w);
+        sum_gpu_weights = sum_gpu_weights.checked_add(rank_w)?;
+        sum_kv = sum_kv.checked_add(kv)?;
+        sum_pooled_slots = sum_pooled_slots.saturating_add(rank_slots);
+        gpu_domains.push(perchcore_executor::assessment::DomainFit {
+            role: perchcore_executor::platform::DomainRole::Allocation,
+            domain: store,
+            capacity_bytes: cap,
+            required_bytes: req,
+            remaining_bytes: i64::try_from(cap - req).ok()?,
+        });
+    }
+
+    Some(PooledStreamedRanks {
+        gpu_domains,
+        rank_weights,
+        seen_stores,
+        sum_gpu_weights,
+        sum_kv,
+        sum_pooled_slots,
+        slot_bytes,
+        experts,
+    })
+}
+
+/// Build per-rank [`DomainFit`] entries and the matching [`MemoryBreakdown`]
+/// for a multi-device [`PlacementPlan`] so all memory evidence invariants hold
+/// by construction:
+///
+/// - Every active rank maps to a distinct [`seismic::StoreId`].
+/// - Every rank's required bytes equal
+///   `(device_weight_bytes[r] + device_overlap_bytes[r]) + device_kv_bytes[r] + per_rank_overhead_bytes`
+///   and fit within its capacity (`remaining_bytes == capacity - required >= 0`).
+/// - `breakdown.weights_bytes + breakdown.context_bytes + breakdown.overhead_bytes`
+///   equals `sum(domains[r].required_bytes)` to the single byte.
+fn build_mesh_domains_and_breakdown(
+    placement: &perchcore_cost_model::PlacementPlan,
+    per_rank_overhead_bytes: u64,
+    rank_domains: &[(seismic::StoreId, u64)],
+) -> Option<(
+    Vec<perchcore_executor::assessment::DomainFit>,
+    perchcore_executor::assessment::MemoryBreakdown,
+)> {
+    let p = placement.active_devices.len();
+    if p == 0 || rank_domains.len() != p {
+        return None;
+    }
+    let mut domains = Vec::with_capacity(p);
+    let mut seen_stores = Vec::with_capacity(p);
+    let mut total_weights = 0u64;
+    let mut total_context = 0u64;
+    for (rank, &(store, cap)) in rank_domains.iter().enumerate() {
+        if seen_stores.contains(&store) {
+            return None;
+        }
+        seen_stores.push(store);
+        let base_w = placement.device_weight_bytes.get(rank).copied().unwrap_or(0);
+        let overlap_w = placement.device_overlap_bytes.get(rank).copied().unwrap_or(0);
+        let w = base_w.checked_add(overlap_w)?;
+        let kv = placement.device_kv_bytes.get(rank).copied().unwrap_or(0);
+        let req = w.checked_add(kv)?.checked_add(per_rank_overhead_bytes)?;
+        if req > cap {
+            return None;
+        }
+        let remaining_bytes = i64::try_from(cap - req).ok()?;
+        total_weights = total_weights.checked_add(w)?;
+        total_context = total_context.checked_add(kv)?;
+        domains.push(perchcore_executor::assessment::DomainFit {
+            role: perchcore_executor::platform::DomainRole::Allocation,
+            domain: store,
+            capacity_bytes: cap,
+            required_bytes: req,
+            remaining_bytes,
+        });
+    }
+    let breakdown = perchcore_executor::assessment::MemoryBreakdown::from_domains(
+        &domains,
+        total_weights,
+        total_context,
+    )
+    .ok()?;
+    Some((domains, breakdown))
+}
+
+fn rank_allocation_store(
+    structure: &AssessmentStructure,
+    budget: &perchcore_executor::MeshBudget,
+    dev_idx: usize,
+) -> Option<seismic::StoreId> {
+    budget.devices[dev_idx].store.or_else(|| {
+        structure.devices[dev_idx]
+            .info
+            .paths(seismic::Contract::DeviceOnly)
+            .first()
+            .and_then(|&path_id| structure.topology.access_path(path_id))
+            .map(seismic::AccessPath::store)
+    })
+}
+
+fn build_mesh_summary_with_weights(
+    structure: &AssessmentStructure,
+    placement: &perchcore_cost_model::PlacementPlan,
+    rank_weight_bytes: &[u64],
+    interconnect: Option<seismic::InterconnectKind>,
+    unsupported_output_form: Option<&'static str>,
+) -> MeshAssessmentSummary {
+    let devices: Vec<seismic::ExecutorSelector> = placement
+        .active_devices
+        .iter()
+        .map(|&idx| structure.devices[idx].info.selector())
+        .collect();
+    let split_percents = crate::planning::split_percents_from_bytes(rank_weight_bytes);
+    let gpu_split_bytes = if placement.is_single_device() {
+        Vec::new()
+    } else {
+        rank_weight_bytes.to_vec()
+    };
+    let single_gpu_reason = crate::planning::single_gpu_fallback_reason_for(
+        structure.devices.len(),
+        placement,
+        interconnect,
+        unsupported_output_form,
+    );
+    MeshAssessmentSummary {
+        gpu_count: devices.len(),
+        devices,
+        split_percents,
+        gpu_split_bytes,
+        interconnect,
+        single_gpu_reason,
+    }
+}
+
+fn build_mesh_summary(
+    structure: &AssessmentStructure,
+    placement: &perchcore_cost_model::PlacementPlan,
+    interconnect: Option<seismic::InterconnectKind>,
+    unsupported_output_form: Option<&'static str>,
+) -> MeshAssessmentSummary {
+    build_mesh_summary_with_weights(
+        structure,
+        placement,
+        &placement.device_weight_bytes,
+        interconnect,
+        unsupported_output_form,
+    )
+}
+
+fn per_rank_device_overhead(
+    execution: &PreparedExecutionAssessment,
+    context_tokens: u32,
+    structure: &AssessmentStructure,
+) -> u64 {
+    let primary = execution.primary();
+    primary
+        .structure
+        .charge_at_context_with_pricing(
+            execution.definition(),
+            u64::from(context_tokens),
+            &primary.draft,
+            structure.selected.graph_cost,
+        )
+        .ok()
+        .and_then(|charge| {
+            charge
+                .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+fn evaluate_mesh_summary_for_fit(
+    execution: &PreparedExecutionAssessment,
+    fit: &ExecutionFit,
+    structure: &AssessmentStructure,
+    measurements: &Measurements,
+) -> (Option<MeshAssessmentSummary>, Option<f64>) {
+    let Some((budget, per_rank_costs, mut links, interconnect)) =
+        mesh_placement_context(structure, measurements)
+    else {
+        return (None, None);
+    };
+    let unsupported = crate::planning::sharded_mesh_unsupported_output_form(execution.definition());
+    if unsupported.is_some() {
+        links.clear();
+    }
+    let per_rank_overhead =
+        per_rank_device_overhead(execution, fit.fit_context_tokens, structure);
+    let overheads = vec![per_rank_overhead; structure.devices.len()];
+    let cost_refs: Vec<Option<&ExecutorCosts>> =
+        per_rank_costs.iter().map(|c| c.as_deref()).collect();
+    let model = crate::planning::model_geometry_from_load(
+        execution.definition(),
+        execution.primary().draft.load(),
+    );
+    let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
+        selected: &structure.devices,
+        budget: &budget,
+        per_rank_overhead: &overheads,
+        per_rank_banked_overhead: None,
+        per_rank_costs: &cost_refs,
+        group_links: links,
+        model,
+        target_kv_budget_bytes: fit.breakdown.context_bytes,
+        prefill_tokens: structure.service.prefill_tokens() as u64,
+        min_streamed_bank_bytes: None,
+    });
+    let Ok(placement) = perchcore_cost_model::solve_placement(&input) else {
+        if let Some(form) = unsupported {
+            return (
+                Some(MeshAssessmentSummary {
+                    gpu_count: 1,
+                    devices: vec![structure.selected.info.selector()],
+                    split_percents: Vec::new(),
+                    gpu_split_bytes: Vec::new(),
+                    interconnect,
+                    single_gpu_reason: Some(format!(
+                        "Running on GPU 1. Multi-GPU sharding is not supported for {form} models."
+                    )),
+                }),
+                None,
+            );
+        }
+        return (None, None);
+    };
+    let summary = build_mesh_summary(structure, &placement, interconnect, unsupported);
+    let speedup = if !placement.is_single_device()
+        && placement.break_even.prefer_multi_gpu_decode
+        && placement.break_even.multi_gpu_decode_seconds > 0.0
+        && placement.break_even.single_gpu_decode_seconds > 0.0
+    {
+        Some(
+            (placement.break_even.single_gpu_decode_seconds
+                / placement.break_even.multi_gpu_decode_seconds)
+                .clamp(1.0, structure.devices.len() as f64),
+        )
+    } else {
+        None
+    };
+    (Some(summary), speedup)
+}
+
+/// Upgrade a single-GPU streamed MoE fit (`fit.streamed_bank().is_some()`) to
+/// multi-GPU disjoint streamed EP when pooling VRAM across `P >= 2` GPUs wins
+/// under [`perchcore_cost_model::solve_placement`].
+///
+/// Updates `fit.domains`, `fit.breakdown`, `fit.placement`, and `residency`
+/// while preserving `weights_bytes + context_bytes + overhead_bytes == sum(domains.required_bytes)`
+/// and `device_bytes + host_bytes + disk_bytes + lookup_disk_bytes == total_stored`.
+#[allow(clippy::too_many_arguments)]
+fn upgrade_streamed_fit_to_mesh(
+    execution: &PreparedExecutionAssessment,
+    fit: &mut ExecutionFit,
+    residency: &mut ModelResidency,
+    structure: &AssessmentStructure,
+    measurements: &Measurements,
+    request: &AssessmentRequest,
+    priced_bank: Option<&PricedBankContext>,
+) -> Option<MeshAssessmentSummary> {
+    if crate::planning::sharded_mesh_unsupported_output_form(execution.definition()).is_some() {
+        return None;
+    }
+    let bank = fit.streamed_bank()?.clone();
+    let (budget, per_rank_costs, links, interconnect) =
+        mesh_placement_context(structure, measurements)?;
+    let total_stored = fit
+        .placement
+        .device_bytes
+        .saturating_add(fit.placement.host_bytes)
+        .saturating_add(fit.placement.disk_bytes)
+        .saturating_add(fit.placement.lookup_disk_bytes);
+    if total_stored == 0 {
+        return None;
+    }
+    let (min_bank_floor, per_rank_overhead) = match execution.minimum_bank_floor_and_overhead(
+        u64::from(fit.fit_context_tokens),
+        &structure.topology,
+        &structure.selected.info,
+        structure.selected.graph_cost,
+    ) {
+        Some((floor, oh)) => (Some(floor), oh),
+        None => (
+            bank.floor_allocation_bytes(&structure.topology, &structure.selected.info)
+                .ok(),
+            per_rank_device_overhead(execution, fit.fit_context_tokens, structure),
+        ),
+    };
+    let overheads = vec![per_rank_overhead; structure.devices.len()];
+    let cost_refs: Vec<Option<&ExecutorCosts>> =
+        per_rank_costs.iter().map(|c| c.as_deref()).collect();
+    let mut model = crate::planning::model_geometry_from_load(
+        execution.definition(),
+        execution.primary().draft.load(),
+    );
+    if let Some(moe) = model.moe.as_mut() {
+        moe.streamed_experts = true;
+        if let Some(bw) = streamed_transfer_bandwidth(measurements) {
+            moe.streamed_transfer_bytes_per_sec = bw;
+        }
+    }
+    let head_kv = execution
+        .primary()
+        .structure
+        .head_state_bytes_at_context(u64::from(fit.fit_context_tokens))
+        .unwrap_or(0)
+        .min(fit.breakdown.context_bytes);
+    let shardable_kv = fit.breakdown.context_bytes.saturating_sub(head_kv);
+    model.rank0_unsharded_kv_bytes = head_kv;
+    let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
+        selected: &structure.devices,
+        budget: &budget,
+        per_rank_overhead: &overheads,
+        per_rank_banked_overhead: Some(&overheads),
+        per_rank_costs: &cost_refs,
+        group_links: links,
+        model: model.clone(),
+        target_kv_budget_bytes: shardable_kv,
+        prefill_tokens: structure.service.prefill_tokens() as u64,
+        min_streamed_bank_bytes: min_bank_floor,
+    });
+    let placement = perchcore_cost_model::solve_placement(&input).ok()?;
+    if placement.is_single_device() {
+        return Some(build_mesh_summary(structure, &placement, interconnect, None));
+    }
+
+    let pooled = pool_streamed_mesh_ranks(
+        &bank,
+        &model,
+        &placement,
+        &budget,
+        structure,
+        per_rank_overhead,
+        total_stored,
+        min_bank_floor.unwrap_or(0),
+    )?;
+    let mut seen_stores = pooled.seen_stores;
+
+    // Preserve any non-GPU domains (e.g. Host RAM staging/tier floor) whose
+    // StoreId is distinct from the active GPU allocation domains.
+    let mut non_gpu_domains = Vec::new();
+    let mut non_gpu_req_sum = 0u64;
+    for dom in &fit.domains {
+        let is_host = structure
+            .topology
+            .store(dom.domain)
+            .is_some_and(|s| matches!(s.kind(), seismic::StoreKind::HostRam));
+        if is_host && !seen_stores.contains(&dom.domain) {
+            seen_stores.push(dom.domain);
+            non_gpu_req_sum = non_gpu_req_sum.checked_add(dom.required_bytes)?;
+            non_gpu_domains.push(*dom);
+        }
+    }
+
+    let mut domains = pooled.gpu_domains;
+    domains.extend(non_gpu_domains);
+    let extra_host_weights = non_gpu_req_sum.min(
+        fit.breakdown
+            .weights_bytes
+            .saturating_sub(fit.placement.device_bytes),
+    );
+    let weights_bytes = pooled.sum_gpu_weights.checked_add(extra_host_weights)?;
+    let breakdown = perchcore_executor::assessment::MemoryBreakdown::from_domains(
+        &domains,
+        weights_bytes,
+        pooled.sum_kv,
+    )
+    .ok()?;
+
+    let non_lookup_stored = total_stored.saturating_sub(fit.placement.lookup_disk_bytes);
+    let placed_device_bytes = pooled.sum_gpu_weights.min(non_lookup_stored);
+    let remaining_cold = non_lookup_stored.saturating_sub(placed_device_bytes);
+    let placed_host_bytes = remaining_cold.min(fit.placement.host_bytes);
+    let placed_disk_bytes = remaining_cold.saturating_sub(placed_host_bytes);
+
+    let experts = pooled.experts;
+    let floor = bank.floor().min(experts.saturating_sub(1));
+    let pooled_slots = if experts > 1 {
+        let current_slots = match &*residency {
+            ModelResidency::Streamed { shares, .. } => shares.slots(),
+            ModelResidency::Resident { .. } => bank.slots,
+        };
+        pooled
+            .sum_pooled_slots
+            .max(current_slots)
+            .clamp(floor, experts - 1)
+    } else {
+        0
+    };
+    let host_slots = bank.host_slots;
+    let mut pooled_bank = bank.clone();
+    pooled_bank.slots = pooled_slots;
+    pooled_bank.host_slots = host_slots;
+
+    // Price pooled steady-state & floor speeds through the single-owner helper
+    // BEFORE mutating `fit` or `residency` so upgrade remains atomic.
+    let priced_residency = if matches!(residency, ModelResidency::Streamed { .. }) {
+        Some(
+            price_pooled_streamed_mesh_performance(
+                measurements,
+                execution,
+                &pooled_bank,
+                request,
+                pooled_slots,
+                floor,
+                host_slots,
+                priced_bank,
+            )
+            .ok()?,
+        )
+    } else {
+        None
+    };
+
+    fit.domains = domains;
+    fit.breakdown = breakdown;
+    fit.placement = perchcore_executor::assessment::ModelPlacement {
+        device_bytes: placed_device_bytes,
+        host_bytes: placed_host_bytes,
+        disk_bytes: placed_disk_bytes,
+        lookup_disk_bytes: fit.placement.lookup_disk_bytes,
+    };
+    fit.bank = Some(pooled_bank);
+
+    if let (
+        ModelResidency::Streamed {
+            performance,
+            floor_performance,
+            shares,
+        },
+        Some((pooled_perf, pooled_floor_perf)),
+    ) = (residency, priced_residency)
+    {
+        if experts > 1 {
+            if let Some(nz_experts) = std::num::NonZeroU64::new(experts) {
+                *shares = ExpertShares::new(floor, pooled_slots, nz_experts, shares.cold().clone());
+            }
+        }
+        *performance = pooled_perf;
+        *floor_performance = pooled_floor_perf;
+    }
+
+    Some(build_mesh_summary_with_weights(
+        structure,
+        &placement,
+        &pooled.rank_weights,
+        interconnect,
+        None,
+    ))
+}
+
+fn streamed_transfer_bandwidth(measurements: &Measurements) -> Option<f64> {
+    let Measurements::Measured {
+        streamed: Priced::Measured(figures),
+        ..
+    } = measurements
+    else {
+        return None;
+    };
+    let spb = figures
+        .transfer
+        .map(|line| line.seconds_per_byte())
+        .filter(|&s| s.is_finite() && s > 0.0)
+        .or_else(|| figures.memory.filter(|&s| s.is_finite() && s > 0.0))
+        .or_else(|| {
+            let s = figures.read.seconds_per_byte();
+            (s.is_finite() && s > 0.0).then_some(s)
+        })?;
+    Some(1.0 / spb)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assess_mesh_pooled_fit(
+    execution: &PreparedExecutionAssessment,
+    tiers: &[u32],
+    structure: &AssessmentStructure,
+    measurements: &Measurements,
+    performance_depths: &[u32],
+    sequences: u32,
+    allow_streamed: bool,
+    priced_bank: Option<&PricedBankContext>,
+) -> Option<(ExecutionFit, ModelResidency, MeshAssessmentSummary)> {
+    if crate::planning::sharded_mesh_unsupported_output_form(execution.definition()).is_some() {
+        return None;
+    }
+    let (budget, per_rank_costs, links, interconnect) =
+        mesh_placement_context(structure, measurements)?;
+    let cost_refs: Vec<Option<&ExecutorCosts>> =
+        per_rank_costs.iter().map(|c| c.as_deref()).collect();
+    let primary = execution.primary();
+    let total_weights = primary
+        .draft
+        .load()
+        .weight_placement()
+        .ok()
+        .map(|wp| {
+            wp.held
+                .saturating_add(wp.host)
+                .saturating_add(wp.streamed)
+                .saturating_add(wp.tables)
+        })
+        .unwrap_or(0);
+    if total_weights == 0 {
+        return None;
+    }
+    let mut model =
+        crate::planning::model_geometry_from_load(execution.definition(), primary.draft.load());
+    let primary_bank = primary.draft.load().expert_bank();
+    if allow_streamed
+        && primary_bank.is_some()
+        && structure.devices.iter().all(|dev| {
+            perchcore_executor::device_supports_streamed_experts(dev, execution.definition())
+        })
+    {
+        if let Some(moe) = model.moe.as_mut() {
+            moe.allow_streamed_experts = true;
+            if let Some(bw) = streamed_transfer_bandwidth(measurements) {
+                moe.streamed_transfer_bytes_per_sec = bw;
+            }
+        }
+    }
+    let pricing = structure.selected.graph_cost;
+
+    for &tier in tiers {
+        let charge = primary
+            .structure
+            .charge_at_context_with_pricing(execution.definition(), u64::from(tier), &primary.draft, pricing)
+            .ok()?;
+        let kv_bytes = charge.state_bytes;
+        let head_kv = primary
+            .structure
+            .head_state_bytes_at_context(u64::from(tier))
+            .unwrap_or(0)
+            .min(kv_bytes);
+        let shardable_kv = kv_bytes.saturating_sub(head_kv);
+        let mut tier_model = model.clone();
+        tier_model.rank0_unsharded_kv_bytes = head_kv;
+        let resident_overhead = execution
+            .resident()
+            .and_then(|res| {
+                res.structure
+                    .charge_at_context_with_pricing(
+                        execution.definition(),
+                        u64::from(tier),
+                        &res.draft,
+                        pricing,
+                    )
+                    .ok()
+                    .and_then(|res_charge| {
+                        res_charge
+                            .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                            .ok()
+                    })
+            })
+            .unwrap_or_else(|| {
+                charge
+                    .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                    .unwrap_or(0)
+            });
+        let (min_bank_floor, banked_overhead) = match execution.minimum_bank_floor_and_overhead(
+            u64::from(tier),
+            &structure.topology,
+            &structure.selected.info,
+            pricing,
+        ) {
+            Some((floor, oh)) => (Some(floor), oh),
+            None => (
+                primary_bank.and_then(|b| {
+                    b.floor_allocation_bytes(&structure.topology, &structure.selected.info)
+                        .ok()
+                }),
+                resident_overhead,
+            ),
+        };
+        let resident_overheads = vec![resident_overhead; structure.devices.len()];
+        let banked_overheads = vec![banked_overhead; structure.devices.len()];
+        let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
+            selected: &structure.devices,
+            budget: &budget,
+            per_rank_overhead: &resident_overheads,
+            per_rank_banked_overhead: Some(&banked_overheads),
+            per_rank_costs: &cost_refs,
+            group_links: links.clone(),
+            model: tier_model,
+            target_kv_budget_bytes: shardable_kv,
+            prefill_tokens: structure.service.prefill_tokens() as u64,
+            min_streamed_bank_bytes: min_bank_floor,
+        });
+        let Ok(placement) = perchcore_cost_model::solve_placement(&input) else {
+            continue;
+        };
+        if placement.is_single_device() {
+            continue;
+        }
+        if placement.streamed_experts {
+            let Some(bank) = primary_bank else {
+                continue;
+            };
+            let Some((fit, residency, summary)) = build_pooled_streamed_mesh_fit(
+                execution,
+                tier,
+                &charge,
+                banked_overhead,
+                min_bank_floor.unwrap_or(0),
+                total_weights,
+                bank,
+                &model,
+                &placement,
+                &budget,
+                structure,
+                measurements,
+                interconnect,
+                performance_depths,
+                sequences,
+                priced_bank,
+            ) else {
+                continue;
+            };
+            return Some((fit, residency, summary));
+        }
+
+        let mut rank_domains = Vec::with_capacity(placement.active_devices.len());
+        let mut stores_ok = true;
+        for &dev_idx in &placement.active_devices {
+            let cap = budget.devices[dev_idx].available;
+            let Some(store) = rank_allocation_store(structure, &budget, dev_idx) else {
+                stores_ok = false;
+                break;
+            };
+            rank_domains.push((store, cap));
+        }
+        if !stores_ok {
+            continue;
+        }
+        let Some((domains, breakdown)) =
+            build_mesh_domains_and_breakdown(&placement, resident_overhead, &rank_domains)
+        else {
+            continue;
+        };
+        let fit = ExecutionFit {
+            fit_context_tokens: tier,
+            domains,
+            breakdown,
+            placement: perchcore_executor::assessment::ModelPlacement {
+                device_bytes: total_weights,
+                host_bytes: 0,
+                disk_bytes: 0,
+                lookup_disk_bytes: 0,
+            },
+            bank: None,
+            short_context_resident: true,
+        };
+        let request = AssessmentRequest {
+            context_limit: tier,
+            performance_depths: performance_depths.to_vec(),
+            release: structure.release,
+            sequences,
+        };
+        let mut perf = resident_performance(measurements, execution, &request).ok()?;
+        if placement.break_even.multi_gpu_decode_seconds > 0.0
+            && placement.break_even.single_gpu_decode_seconds > 0.0
+        {
+            let factor = (placement.break_even.single_gpu_decode_seconds
+                / placement.break_even.multi_gpu_decode_seconds)
+                .clamp(0.5, structure.devices.len() as f64);
+            scale_performance_speed(&mut perf, factor);
+        }
+        let summary = build_mesh_summary(structure, &placement, interconnect, None);
+        return Some((
+            fit,
+            ModelResidency::Resident { performance: perf },
+            summary,
+        ));
+    }
+    None
+}
+
+/// Build an authoritative pooled multi-GPU streamed MoE `ExecutionFit`,
+/// `ModelResidency::Streamed`, and `MeshAssessmentSummary` for a
+/// `PlacementPlan` with `streamed_experts == true` (including models whose
+/// non-bank resident weights exceed any single GPU's VRAM and therefore require
+/// `P >= 2` GPUs even to stream).
+#[allow(clippy::too_many_arguments)]
+fn build_pooled_streamed_mesh_fit(
+    execution: &PreparedExecutionAssessment,
+    tier: u32,
+    charge: &perchcore_executor::AssessmentMemoryCharge,
+    per_rank_overhead: u64,
+    min_rank_bank_bytes: u64,
+    total_stored: u64,
+    bank: &ExpertBankPlan,
+    model: &perchcore_cost_model::ModelGeometry,
+    placement: &perchcore_cost_model::PlacementPlan,
+    budget: &perchcore_executor::MeshBudget,
+    structure: &AssessmentStructure,
+    measurements: &Measurements,
+    interconnect: Option<seismic::InterconnectKind>,
+    performance_depths: &[u32],
+    sequences: u32,
+    priced_bank: Option<&PricedBankContext>,
+) -> Option<(ExecutionFit, ModelResidency, MeshAssessmentSummary)> {
+    let p = placement.active_devices.len();
+    if p < 2 {
+        return None;
+    }
+    let pooled = pool_streamed_mesh_ranks(
+        bank,
+        model,
+        placement,
+        budget,
+        structure,
+        per_rank_overhead,
+        total_stored,
+        min_rank_bank_bytes,
+    )?;
+    let experts = pooled.experts;
+    let slot_bytes = pooled.slot_bytes;
+    let sum_gpu_weights = pooled.sum_gpu_weights;
+    let sum_kv = pooled.sum_kv;
+    let sum_pooled_slots = pooled.sum_pooled_slots;
+    let rank_weights = pooled.rank_weights;
+    let mut seen_stores = pooled.seen_stores;
+    let mut domains = pooled.gpu_domains;
+    let mut host_slots = 0u64;
+    let mut host_cache_bytes = 0u64;
+    let mut extra_host_weights = 0u64;
+    let cold = if let Some(host_budget) = budget.host {
+        let single_rank_host_req = charge
+            .store_demands(&structure.topology, &structure.selected.info)
+            .ok()
+            .and_then(|d| d.host_store_bytes())
+            .unwrap_or(0);
+        // Process-wide host baseline (runtime + vocab + programs) is paid once
+        // across all P ranks sharing HostRam; per-rank host graphs/staging/tables
+        // scale with P.
+        let process_once = charge
+            .bounds
+            .host_process
+            .runtime
+            .saturating_add(charge.bounds.host_process.vocabulary)
+            .saturating_add(charge.bounds.host_process.programs);
+        let per_rank_host = single_rank_host_req.saturating_sub(process_once);
+        let host_req = process_once.saturating_add(per_rank_host.saturating_mul(p as u64));
+        if host_req > host_budget.available {
+            return None;
+        }
+        let host_spare = host_budget.available - host_req;
+        host_slots = (host_spare / slot_bytes).min(experts);
+        host_cache_bytes = host_slots.saturating_mul(slot_bytes).min(host_spare);
+        if let Some(host_store) = host_budget.store {
+            if !seen_stores.contains(&host_store) {
+                seen_stores.push(host_store);
+                domains.push(perchcore_executor::assessment::DomainFit {
+                    role: perchcore_executor::platform::DomainRole::Allocation,
+                    domain: host_store,
+                    capacity_bytes: host_budget.available,
+                    required_bytes: host_req,
+                    remaining_bytes: i64::try_from(host_spare).ok()?,
+                });
+                extra_host_weights = host_req;
+            }
+        }
+        if host_slots > 0 {
+            perchcore_executor::assessment::ColdSource::HostTier {
+                slots: host_slots,
+                cache_bytes: host_cache_bytes,
+            }
+        } else {
+            perchcore_executor::assessment::ColdSource::File(
+                perchcore_executor::assessment::FileOnly::NoHostRoom,
+            )
+        }
+    } else {
+        perchcore_executor::assessment::ColdSource::File(
+            perchcore_executor::assessment::FileOnly::Unified,
+        )
+    };
+
+    let weights_bytes = sum_gpu_weights.checked_add(extra_host_weights)?;
+    let breakdown =
+        perchcore_executor::assessment::MemoryBreakdown::from_domains(&domains, weights_bytes, sum_kv)
+            .ok()?;
+
+    let lookup_disk_bytes = execution
+        .primary()
+        .draft
+        .load()
+        .weight_placement()
+        .ok()
+        .map_or(0, |wp| wp.tables);
+    let non_lookup_stored = total_stored.saturating_sub(lookup_disk_bytes);
+    let placed_device_bytes = sum_gpu_weights.min(non_lookup_stored);
+    let remaining_cold = non_lookup_stored.saturating_sub(placed_device_bytes);
+    let placed_host_bytes = remaining_cold.min(host_cache_bytes);
+    let placed_disk_bytes = remaining_cold.saturating_sub(placed_host_bytes);
+
+    let floor = bank.floor().min(experts.saturating_sub(1));
+    let pooled_slots = if experts > 1 {
+        sum_pooled_slots.clamp(floor, experts - 1)
+    } else {
+        0
+    };
+    let mut pooled_bank = bank.clone();
+    pooled_bank.slots = pooled_slots;
+    pooled_bank.host_slots = host_slots;
+
+    let shares = ExpertShares::new(
+        floor,
+        pooled_slots,
+        std::num::NonZeroU64::new(experts)?,
+        cold,
+    );
+    let request = AssessmentRequest {
+        context_limit: tier,
+        performance_depths: performance_depths.to_vec(),
+        release: structure.release,
+        sequences,
+    };
+    let (performance, floor_performance) = price_pooled_streamed_mesh_performance(
+        measurements,
+        execution,
+        &pooled_bank,
+        &request,
+        pooled_slots,
+        floor,
+        host_slots,
+        priced_bank,
+    )
+    .ok()?;
+
+    let fit = ExecutionFit {
+        fit_context_tokens: tier,
+        domains,
+        breakdown,
+        placement: perchcore_executor::assessment::ModelPlacement {
+            device_bytes: placed_device_bytes,
+            host_bytes: placed_host_bytes,
+            disk_bytes: placed_disk_bytes,
+            lookup_disk_bytes,
+        },
+        bank: Some(pooled_bank),
+        short_context_resident: false,
+    };
+    let summary = build_mesh_summary_with_weights(
+        structure,
+        placement,
+        &rank_weights,
+        interconnect,
+        None,
+    );
+    Some((
+        fit,
+        ModelResidency::Streamed {
+            performance,
+            floor_performance,
+            shares,
+        },
+        summary,
+    ))
+}
+
+/// The largest tier in `tiers` (largest first) that fits, preferring:
+/// 1. the largest wholly-resident tier (`is_wholly_resident`) at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`],
+/// 2. else the largest short-context-resident tier (`is_short_resident`) at or
+///    above [`RESIDENT_AUTO_CONTEXT_FLOOR`],
+/// 3. else the largest fitting tier (streamed or below the resident floor).
+fn select_served_tier_ranked<F, S, E>(
+    tiers: &[u32],
+    is_wholly_resident: impl Fn(&F) -> bool,
+    is_short_resident: impl Fn(&F) -> bool,
+    mut assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
+) -> Result<Result<(usize, F), (usize, S)>, E> {
+    let served = served_tier(tiers.len(), |index| {
+        Ok(match assess(index)? {
+            Ok(fit) => Ok((index, fit)),
+            Err(shortfall) => Err((index, shortfall)),
+        })
+    })?;
+    let Ok((pos, fit)) = served else {
+        return Ok(served);
+    };
+    if is_wholly_resident(&fit) {
+        return Ok(Ok((pos, fit)));
+    }
+    let resident_cutoff = tiers
+        .iter()
+        .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR)
+        .count();
+    if pos + 1 >= resident_cutoff {
+        return Ok(Ok((pos, fit)));
+    }
+    let whole_resident = served_tier(resident_cutoff - (pos + 1), |offset| {
+        let index = pos + 1 + offset;
+        Ok(match assess(index)? {
+            Ok(candidate) if is_wholly_resident(&candidate) => Ok((index, candidate)),
+            _ => Err(()),
+        })
+    })?;
+    if let Ok(found) = whole_resident {
+        return Ok(Ok(found));
+    }
+    if is_short_resident(&fit) {
+        return Ok(Ok((pos, fit)));
+    }
+    let short_resident = served_tier(resident_cutoff - (pos + 1), |offset| {
+        let index = pos + 1 + offset;
+        Ok(match assess(index)? {
+            Ok(candidate) if is_short_resident(&candidate) => Ok((index, candidate)),
+            _ => Err(()),
+        })
+    })?;
+    Ok(Ok(match short_resident {
+        Ok(found) => found,
+        Err(()) => (pos, fit),
+    }))
+}
+
+/// The largest of `count` served tiers, largest first, at which `assess`
+/// finds a fit, or the shortfall at the smallest: the largest is assessed
+/// first, then the smallest, then the tiers between by bisection, a smaller
+/// context holding less.
+fn served_tier<F, S, E>(
+    count: usize,
+    mut assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
+) -> Result<Result<F, S>, E> {
+    assert!(count > 0, "a package is served at one tier at least");
+    let shortfall = match assess(0)? {
+        Ok(fit) => return Ok(Ok(fit)),
+        Err(shortfall) => shortfall,
+    };
+    if count == 1 {
+        return Ok(Err(shortfall));
+    }
+    let mut fit = match assess(count - 1)? {
+        Ok(fit) => fit,
+        Err(shortfall) => return Ok(Err(shortfall)),
+    };
+    let (mut short, mut fits) = (0, count - 1);
+    while fits - short > 1 {
+        let middle = short + (fits - short) / 2;
+        match assess(middle)? {
+            Ok(found) => (fit, fits) = (found, middle),
+            Err(_) => short = middle,
+        }
+    }
+    Ok(Ok(fit))
+}
+
+/// A resident fit's decode speed from the setup's measurements.
+fn resident_performance(
+    measurements: &Measurements,
+    preparation: &PreparedExecutionAssessment,
+    request: &AssessmentRequest,
+) -> Result<Performance, AssessmentError> {
+    Ok(match measurements {
+        Measurements::Pending(_) => Performance::Pending,
+        Measurements::Unavailable { reason } => Performance::Unavailable {
+            reason: reason.clone(),
+        },
+        Measurements::Measured { costs, .. } => {
+            Performance::Estimated(estimate_execution(preparation, costs, request)?)
+        }
+    })
+}
+
+/// Evaluate streamed decode performance for `N` depth-dependent slot holding
+/// series (`holdings_for_depth`), sharing `streamed_layers`, `costs.figures`,
+/// per-holding `StreamedPeriod`s, and the `held`-independent compute step time
+/// across all holdings, and evaluating independent depths concurrently on the
+/// assessment pool.
+fn streamed_estimates<const N: usize>(
+    costs: &ExecutorCosts,
+    figures: &StreamedFigures,
+    preparation: &PreparedExecutionAssessment,
+    bank: &ExpertBankPlan,
+    request: &AssessmentRequest,
+    mut holdings_for_depth: impl FnMut(u32) -> Result<Option<[perchcore_cost_model::HeldSlots; N]>, AssessmentError>,
+    priced_bank: Option<&PricedBankContext>,
+) -> Result<[Performance; N], AssessmentError> {
+    let target = preparation.target_census();
+    let draft = preparation.draft_census();
+    let owned;
+    let (layers, priced) = match priced_bank {
+        Some(ctx) => (&ctx.layers, &ctx.figures),
+        None => {
+            let (layers, priced) = pool::join(
+                || streamed_layers(bank, costs, figures),
+                || costs.figures(&preparation.all_censuses()),
+            );
+            let layers = match layers {
+                Priced::Measured(layers) => layers,
+                Priced::Pending(_) => return Ok(std::array::from_fn(|_| Performance::Pending)),
+                Priced::Unavailable(reason) => {
+                    let msg = format!("the streamed layers: {reason}");
+                    return Ok(std::array::from_fn(|_| Performance::Unavailable {
+                        reason: msg.clone(),
+                    }));
+                }
+            };
+            owned = (layers, priced);
+            (&owned.0, &owned.1)
+        }
+    };
+    let pricing = seismic::measure::pricing::Pricing {
+        figures: priced,
+        lookahead: lookahead(preparation.draft()),
+    };
+    let depths = performance_depths(request.context_limit, &request.performance_depths);
+    let seq_u64 = u64::from(request.sequences);
+    let seq_f64 = f64::from(request.sequences);
+    let read = figures.read;
+    let mut unique_holdings: Vec<perchcore_cost_model::HeldSlots> = Vec::with_capacity(N);
+    let mut depth_holdings: Vec<(u32, [usize; N])> = Vec::with_capacity(depths.len());
+    for &depth in &depths {
+        let Some(per_series) = holdings_for_depth(depth)? else {
+            let reason = format!(
+                "depth {depth} with {} sequences exceeds available memory even at the minimum expert bank",
+                request.sequences
+            );
+            return Ok(std::array::from_fn(|_| Performance::Unavailable {
+                reason: reason.clone(),
+            }));
+        };
+        let mut indices = [0usize; N];
+        for (dst, held) in indices.iter_mut().zip(per_series) {
+            *dst = if let Some(pos) = unique_holdings.iter().position(|h| h == &held) {
+                pos
+            } else {
+                let pos = unique_holdings.len();
+                unique_holdings.push(held);
+                pos
+            };
+        }
+        depth_holdings.push((depth, indices));
+    }
+    let rows = if let Some(draft) = draft {
+        pool::par_for_results(&depth_holdings, |&(depth, indices)| {
+            let mut tps = [0.0f64; N];
+            for i in 0..N {
+                if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
+                    tps[i] = tps[prev];
+                } else {
+                    tps[i] = perchcore_cost_model::SpeculativePrice::streamed(
+                        target,
+                        draft,
+                        &pricing,
+                        layers,
+                        read,
+                        &unique_holdings[indices[i]],
+                        seq_u64,
+                        depth,
+                    )?
+                    .tokens_per_second;
+                }
+            }
+            Ok::<_, seismic::measure::pricing::PriceError>(std::array::from_fn::<_, N, _>(|i| {
+                PerformanceEstimate {
+                    context_tokens: depth,
+                    tokens_per_second: tps[i],
+                }
+            }))
+        })?
+    } else {
+        let periods: Vec<_> = unique_holdings
+            .iter()
+            .map(|held| layers.prepare(None, held, seq_f64))
+            .collect();
+        pool::par_for_results(&depth_holdings, |&(depth, indices)| {
+            let compute = target.each(|census| {
+                perchcore_cost_model::step_seconds(census, &pricing, seq_u64, depth)
+            })?;
+            let mut tps = [0.0f64; N];
+            for i in 0..N {
+                if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
+                    tps[i] = tps[prev];
+                } else {
+                    tps[i] = 1. / periods[indices[i]].step_seconds(read, compute).total_seconds;
+                }
+            }
+            Ok::<_, seismic::measure::pricing::PriceError>(std::array::from_fn::<_, N, _>(|i| {
+                PerformanceEstimate {
+                    context_tokens: depth,
+                    tokens_per_second: tps[i],
+                }
+            }))
+        })?
+    };
+    let mut estimates: [Vec<PerformanceEstimate>; N] =
+        std::array::from_fn(|_| Vec::with_capacity(rows.len()));
+    for row in rows {
+        for (dst, est) in estimates.iter_mut().zip(row) {
+            dst.push(est);
+        }
+    }
+    Ok(estimates.map(Performance::Estimated))
+}
+
+/// A streamed fit's decode speeds at two depth-dependent slot holding series,
+/// sharing `streamed_layers`, `costs.figures`, and the `held`-independent
+/// compute step time across both evaluations, and evaluating independent
+/// depths concurrently on the assessment pool.
+fn streamed_performance_pair(
+    measurements: &Measurements,
+    preparation: &PreparedExecutionAssessment,
+    bank: &ExpertBankPlan,
+    request: &AssessmentRequest,
+    holdings_for_depth: impl FnMut(u32) -> Result<Option<[perchcore_cost_model::HeldSlots; 2]>, AssessmentError>,
+    priced_bank: Option<&PricedBankContext>,
+) -> Result<(Performance, Performance), AssessmentError> {
+    match measurements {
+        Measurements::Pending(_) => Ok((Performance::Pending, Performance::Pending)),
+        Measurements::Unavailable { reason } => Ok((
+            Performance::Unavailable { reason: reason.clone() },
+            Performance::Unavailable { reason: reason.clone() },
+        )),
+        Measurements::Measured { costs, streamed, .. } => match streamed {
+            Priced::Pending(_) => Ok((Performance::Pending, Performance::Pending)),
+            Priced::Unavailable(reason) => Ok((
+                Performance::Unavailable { reason: reason.clone() },
+                Performance::Unavailable { reason: reason.clone() },
+            )),
+            Priced::Measured(figures) => {
+                let [a, b] = streamed_estimates(
+                    costs,
+                    figures,
+                    preparation,
+                    bank,
+                    request,
+                    holdings_for_depth,
+                    priced_bank,
+                )?;
+                Ok((a, b))
+            }
+        },
+    }
+}
+
+/// A streamed decode's speed holding `held` of each routed layer's experts
+/// (its bank's slots and its host tier's), at each depth `request` names:
+/// the plan's streamed layers priced by the generic miss model and the one
+/// step model ([`StreamedLayers::step_seconds`]) at the request's rows (a
+/// row a sequence), their file reads along the model store's read line, on
+/// `C` the step's estimate there in each form (`preparation` is the plan's,
+/// `draft` the plan, `perchcore_cost_model::step_seconds` of each of its
+/// censuses, `PreparedExecutionAssessment::censuses`), `bank`
+/// the fit's: the plan's structure and the machine's stored figures alone.
+pub fn streamed_estimate(
+    costs: &ExecutorCosts,
+    figures: &StreamedFigures,
+    preparation: &PreparedExecutionAssessment,
+    bank: &ExpertBankPlan,
+    request: &AssessmentRequest,
+    held: perchcore_cost_model::HeldSlots,
+) -> Result<Performance, ModelAssessmentError> {
+    let [performance] =
+        streamed_estimates(costs, figures, preparation, bank, request, |_| Ok(Some([held.clone()])), None)
+            .map_err(ModelAssessmentError::Assessment)?;
+    Ok(performance)
+}
+
+/// The executor's costs as a walk of the stored records found them
+/// (`ExecutorCosts::stored`), which a streamed load's measures price on:
+/// pending until the job stores the probe, unavailable where they cannot
+/// be derived.
+pub fn priced_costs(
+    walked: Result<StoredCosts, perchcore_executor::assessment::ExecutorCostsError>,
+) -> perchcore_executor::assessment::Priced<ExecutorCosts> {
+    StoredCosts::priced(walked)
+}
+
+/// Assess one package on the setup's selected device.
+pub fn assess_model(
+    package: &ModelPackagePaths,
+    setup: &AssessmentSetup,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Result<ModelAssessment, ModelAssessmentError> {
+    let _scope = SizingScope::enter();
+    let prepared = prepare_model_assessment(package, &setup.structure)?;
+    finish_model_assessment(&prepared, setup, performance_depths, sequences)
+}
+
+/// Prepare one package from its headers on the selected execution
+/// configuration: admission (every header refusal at once), then the plan
+/// assessed, with its decode demand and each way of holding its experts
+/// outlined at its floor: the drafted plan when a drafter is admitted, the
+/// target's plan alone otherwise, beside which a bound drafter keeps the
+/// target's plan alone at the drafted plan's holding of experts
+/// ([`PreparedDrafter`]). Reads only the structure, and nothing of it the
+/// measurement records price (its graphs' cost, which finishing applies),
+/// so a preparation holds under every measurement of it.
+pub fn prepare_model_assessment(
+    package: &ModelPackagePaths,
+    structure: &AssessmentStructure,
+) -> Result<PreparedModelAssessment, ModelAssessmentError> {
+    prepare_model_assessment_with(package, HeaderInput::Files, structure)
+}
+
+/// [`prepare_model_assessment`] with the package's headers from `headers`,
+/// so a host that already read them never has them read again.
+pub fn prepare_model_assessment_from(
+    package: &ModelPackagePaths,
+    headers: &dyn HeaderSource,
+    structure: &AssessmentStructure,
+) -> Result<PreparedModelAssessment, ModelAssessmentError> {
+    prepare_model_assessment_with(package, HeaderInput::Source(headers), structure)
+}
+
+fn prepare_model_assessment_with(
+    package: &ModelPackagePaths,
+    headers: HeaderInput<'_>,
+    structure: &AssessmentStructure,
+) -> Result<PreparedModelAssessment, ModelAssessmentError> {
+    let _planning = seismic::PlanningSession::begin();
+    let layout = resident_layout(ExecutionPath::Native, structure.selected.info.backend());
+    let source = headers.as_source();
+    let draft_prefetch_path = match headers {
+        HeaderInput::Files if package.method != ModelMethod::Plain => package.draft.as_deref(),
+        _ => None,
+    };
+    let (vision, projector, context_limit, fingerprint, chat, drafter, execution) =
+        if let Some(draft_path) = draft_prefetch_path {
+            // Overlap draft header inspection (`PackageHeaders::inspect_component`)
+            // with target header admission, chat inspection, fingerprinting, and
+            // (for dense models) plain target planning so target work starts
+            // immediately instead of idling on draft I/O and populates the
+            // target-family layout cache reused by drafted certification (and
+            // `TargetAlone` / plain fallback). Routed MoE models skip plain
+            // pre-planning because `can_reuse_plain_as_target_alone` requires
+            // `expert_bank().is_none()`, so pre-planning would duplicate banked
+            // certification before `admit_drafter` can start.
+            let (prefetched, target_branch) = pool::join(
+                move || prefetch_draft(draft_path, layout),
+                || -> Result<PrefetchedTargetBranch, ModelAssessmentError> {
+                    let target = match admit_target_headers_timed(package, source, layout)? {
+                        TargetHeadersAdmission::Unsupported {
+                            unsupported,
+                            fingerprint,
+                        } => {
+                            return Ok(PrefetchedTargetBranch::Unsupported {
+                                unsupported,
+                                fingerprint,
+                            });
+                        }
+                        TargetHeadersAdmission::Admitted(target) => *target,
+                    };
+                    let AdmittedTarget {
+                        headers: pkg_headers,
+                        family,
+                        definition,
+                        bundle,
+                        projector,
+                    } = target;
+                    let recording = stage_timer::is_recording();
+                    if has_routed_experts(&definition) {
+                        // Defer chat inspection and fingerprinting until after
+                        // `admit_drafter` so they overlap with `plan_package`
+                        // instead of serializing cold template probing ahead of
+                        // banked MoE planning.
+                        return Ok(PrefetchedTargetBranch::Admitted(Box::new(PreplannedTarget {
+                            headers: pkg_headers,
+                            family,
+                            definition,
+                            projector,
+                            chat: DeferredChat::Pending(bundle),
+                            preplanned: None,
+                        })));
+                    }
+                    let target_dir = pkg_headers.target();
+                    let (((chat_res, chat_ns), (fingerprint, fp_ns)), (definition, preplanned)) =
+                        pool::join(
+                            move || inspect_chat_and_fingerprint(bundle, target_dir, recording),
+                            || preplan_plain(&pkg_headers, definition, structure),
+                        );
+                    if recording {
+                        stage_timer::record_stage(|t| {
+                            t.chat_inspect_ns += chat_ns;
+                            t.admit_fingerprint_ns += fp_ns;
+                        });
+                    }
+                    Ok(PrefetchedTargetBranch::Admitted(Box::new(PreplannedTarget {
+                        headers: pkg_headers,
+                        family,
+                        definition,
+                        projector,
+                        chat: DeferredChat::Done { chat_res, fingerprint },
+                        preplanned,
+                    })))
+                },
+            );
+            let PreplannedTarget {
+                headers: mut pkg_headers,
+                family,
+                mut definition,
+                projector,
+                chat,
+                preplanned,
+            } = match target_branch? {
+                PrefetchedTargetBranch::Unsupported {
+                    unsupported,
+                    fingerprint,
+                } => {
+                    return Ok(PreparedModelAssessment::Unsupported {
+                        unsupported,
+                        fingerprint,
+                    });
+                }
+                PrefetchedTargetBranch::Admitted(target) => *target,
+            };
+            let vision = definition.vision.is_some();
+            let _ = u32::try_from(definition.decoder.context_limit)
+                .map_err(|_| ModelAssessmentError::ContextLimit(definition.decoder.context_limit))?;
+            let mut drafter = stage_timer::time_stage(
+                |t, ns| t.admit_drafter_ns += ns,
+                || {
+                    admit_drafter(
+                        package,
+                        source,
+                        &mut pkg_headers,
+                        Some(prefetched),
+                        family,
+                        &definition,
+                        layout,
+                    )
+                },
+            )?;
+            let context_limit =
+                apply_served_context(&mut definition, &mut drafter, structure.served_context)?;
+            let (chat_res, fingerprint, planned_res) = match chat {
+                DeferredChat::Done { chat_res, fingerprint } => {
+                    let chat = match chat_res {
+                        Ok(chat) => chat,
+                        Err(error) => {
+                            return Ok(PreparedModelAssessment::Unsupported {
+                                unsupported: UnsupportedModel::chat_template(error),
+                                fingerprint,
+                            });
+                        }
+                    };
+                    let planned_res = plan_package(
+                        &pkg_headers,
+                        Box::new(definition),
+                        drafter,
+                        structure,
+                        preplanned,
+                    );
+                    (Ok(chat), fingerprint, planned_res)
+                }
+                DeferredChat::Pending(bundle) => {
+                    let recording = stage_timer::is_recording();
+                    let target_dir = pkg_headers.target();
+                    let (((chat_res, chat_ns), (fingerprint, fp_ns)), planned_res) = pool::join(
+                        move || inspect_chat_and_fingerprint(bundle, target_dir, recording),
+                        || plan_package(&pkg_headers, Box::new(definition), drafter, structure, preplanned),
+                    );
+                    if recording {
+                        stage_timer::record_stage(|t| {
+                            t.chat_inspect_ns += chat_ns;
+                            t.admit_fingerprint_ns += fp_ns;
+                        });
+                    }
+                    (chat_res, fingerprint, planned_res)
+                }
+            };
+            let chat = match chat_res {
+                Ok(chat) => chat,
+                Err(error) => {
+                    return Ok(PreparedModelAssessment::Unsupported {
+                        unsupported: UnsupportedModel::chat_template(error),
+                        fingerprint,
+                    });
+                }
+            };
+            let (drafter, execution) = match planned_res? {
+                Ok(planned) => planned,
+                Err(unsupported) => {
+                    return Ok(PreparedModelAssessment::Unsupported {
+                        unsupported,
+                        fingerprint,
+                    });
+                }
+            };
+            (vision, projector, context_limit, fingerprint, chat, drafter, execution)
+        } else {
+            let target = match admit_target_headers_timed(package, source, layout)? {
+                TargetHeadersAdmission::Unsupported {
+                    unsupported,
+                    fingerprint,
+                } => {
+                    return Ok(PreparedModelAssessment::Unsupported {
+                        unsupported,
+                        fingerprint,
+                    });
+                }
+                TargetHeadersAdmission::Admitted(target) => target,
+            };
+            let vision = target.definition.vision.is_some();
+            let projector = target.projector;
+            let bundle = target.bundle;
+            let mut pkg_headers = target.headers;
+            let family = target.family;
+            let mut definition = target.definition;
+            let _ = u32::try_from(definition.decoder.context_limit)
+                .map_err(|_| ModelAssessmentError::ContextLimit(definition.decoder.context_limit))?;
+            let mut drafter = stage_timer::time_stage(
+                |t, ns| t.admit_drafter_ns += ns,
+                || {
+                    admit_drafter(
+                        package,
+                        source,
+                        &mut pkg_headers,
+                        None,
+                        family,
+                        &definition,
+                        layout,
+                    )
+                },
+            )?;
+            let context_limit =
+                apply_served_context(&mut definition, &mut drafter, structure.served_context)?;
+            let recording = stage_timer::is_recording();
+            let target_dir = pkg_headers.target();
+            // `bundle.inspect_cached()` and `ModelFingerprint::from_directory` are
+            // independent of each other and of execution planning; overlap both with
+            // each other and with `plan_package`.
+            let (((chat_res, chat_ns), (fingerprint, fp_ns)), planned_res) = pool::join(
+                move || inspect_chat_and_fingerprint(bundle, target_dir, recording),
+                || plan_package(&pkg_headers, Box::new(definition), drafter, structure, None),
+            );
+            if recording {
+                stage_timer::record_stage(|t| {
+                    t.chat_inspect_ns += chat_ns;
+                    t.admit_fingerprint_ns += fp_ns;
+                });
+            }
+            let chat = match chat_res {
+                Ok(chat) => chat,
+                Err(error) => {
+                    return Ok(PreparedModelAssessment::Unsupported {
+                        unsupported: UnsupportedModel::chat_template(error),
+                        fingerprint,
+                    });
+                }
+            };
+            let (drafter, execution) = match planned_res? {
+                Ok(planned) => planned,
+                Err(unsupported) => {
+                    return Ok(PreparedModelAssessment::Unsupported {
+                        unsupported,
+                        fingerprint,
+                    });
+                }
+            };
+            (vision, projector, context_limit, fingerprint, chat, drafter, execution)
+        };
+    Ok(PreparedModelAssessment::Planned {
+        facts: Box::new(ModelFacts {
+            capabilities: ModelCapabilities {
+                vision,
+                tools: chat.tools,
+                structured_output: chat.structured_output,
+                reasoning: ReasoningCapabilities {
+                    efforts: chat
+                        .reasoning
+                        .mappings
+                        .into_iter()
+                        .map(|mapping| mapping.effort)
+                        .collect(),
+                    default_effort: chat.reasoning.default_effort,
+                },
+            },
+            template_fingerprint: chat.fingerprint,
+            context_limit,
+            fingerprint,
+            projector,
+            drafter,
+            mesh: None,
+        }),
+        execution,
+        tiers: match structure.served_context {
+            Some(_) => vec![context_limit],
+            None => served_contexts(context_limit),
+        },
+    })
+}
+
+enum PrefetchedTargetBranch {
+    Unsupported {
+        unsupported: UnsupportedModel,
+        fingerprint: Option<ModelFingerprint>,
+    },
+    Admitted(Box<PreplannedTarget>),
+}
+
+enum DeferredChat {
+    Pending(TemplateBundle),
+    Done {
+        chat_res: Result<TemplateInspection, String>,
+        fingerprint: Option<ModelFingerprint>,
+    },
+}
+
+struct PreplannedTarget {
+    headers: PackageHeaders,
+    family: &'static dyn ModelFamily,
+    definition: ModelDefinition,
+    projector: ProjectorVerdict,
+    chat: DeferredChat,
+    preplanned: Option<Result<FloorForms<()>, Refusal>>,
+}
+
+fn inspect_chat_and_fingerprint(
+    bundle: TemplateBundle,
+    target_dir: &Directory,
+    recording: bool,
+) -> (
+    (Result<TemplateInspection, String>, u64),
+    (Option<ModelFingerprint>, u64),
+) {
+    pool::join(
+        move || {
+            let chat_start = recording.then(std::time::Instant::now);
+            let chat_res = bundle.inspect_cached();
+            let chat_ns = chat_start.map_or(0, |s| {
+                u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            });
+            (chat_res, chat_ns)
+        },
+        move || {
+            let fp_start = recording.then(std::time::Instant::now);
+            let fp = ModelFingerprint::from_directory(target_dir).ok();
+            let fp_ns = fp_start.map_or(0, |s| {
+                u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            });
+            (fp, fp_ns)
+        },
+    )
+}
+
+/// Whether `definition`'s decoder contains any routed expert sublayer (directly
+/// or inside a parallel branch).
+fn has_routed_experts(definition: &ModelDefinition) -> bool {
+    fn op_is_routed(op: &Operator) -> bool {
+        match op {
+            Operator::RoutedFfn(_) => true,
+            Operator::Parallel(branches) => branches.iter().any(|branch| op_is_routed(&branch.op)),
+            _ => false,
+        }
+    }
+    definition
+        .decoder
+        .sublayers()
+        .any(|(_, layer)| op_is_routed(&layer.op))
+}
+
+/// Pre-plan the plain target while a separate draft component is being
+/// prefetched, returning `definition` with its declared `context_limit`
+/// restored alongside the plain target's [`FloorForms`].
+fn preplan_plain(
+    headers: &PackageHeaders,
+    mut definition: ModelDefinition,
+    structure: &AssessmentStructure,
+) -> (ModelDefinition, Option<Result<FloorForms<()>, Refusal>>) {
+    let declared_context_limit = definition.decoder.context_limit;
+    if u32::try_from(declared_context_limit).is_err() {
+        return (definition, None);
+    }
+    let served_limit = match crate::host::resolve_served_context(
+        structure.served_context,
+        declared_context_limit,
+    ) {
+        Ok(limit) if u32::try_from(limit).is_ok() => limit,
+        _ => return (definition, None),
+    };
+    let environment = Environment {
+        policy: &structure.policy,
+        service: &structure.service,
+        device: structure.device,
+        release: structure.release,
+    };
+    definition.decoder.context_limit = served_limit;
+    let mut package = headers.manifest();
+    package.draft = None;
+    let plain = match environment.plain_with_package_or_return(package, definition) {
+        Ok(plain) => plain,
+        Err((_error, mut definition)) => {
+            definition.decoder.context_limit = declared_context_limit;
+            return (definition, None);
+        }
+    };
+    let _scope = SizingScope::enter();
+    let outline = |definition: &ModelDefinition, draft: &ExecutionPlanDraft| {
+        StructuralCharge::of(definition, draft).map(|charge| (charge, ()))
+    };
+    let forms = prepare_forms(&plain, &structure.selected, outline, |_| ())
+        .map(|(forms, ())| forms);
+    let mut definition = plain.definition;
+    definition.decoder.context_limit = declared_context_limit;
+    (definition, Some(forms))
+}
+
+/// Apply `served` context to the target definition and any drafter candidate
+/// (which serves the same context as the target), returning the resolved limit.
+fn apply_served_context(
+    definition: &mut ModelDefinition,
+    drafter: &mut DrafterAdmission,
+    served: Option<usize>,
+) -> Result<u32, ModelAssessmentError> {
+    let limit = crate::host::resolve_served_context(served, definition.decoder.context_limit)
+        .map_err(|error| ModelAssessmentError::Configuration(error.to_string()))?;
+    definition.decoder.context_limit = limit;
+    if let DrafterAdmission::Candidate { definition, .. } = drafter {
+        definition.decoder.context_limit = limit;
+    }
+    u32::try_from(limit).map_err(|_| ModelAssessmentError::ContextLimit(limit))
+}
+
+/// Finalizes a drafted plan out of line to keep [`plan_package`]'s stack frame
+/// below the clippy `large_stack_frames` limit.
+#[inline(never)]
+fn finish_drafted_plan(
+    planned: Box<DraftedPlan>,
+    mut preplanned_plain: Option<Result<FloorForms<()>, Refusal>>,
+) -> Result<Result<(PreparedDrafter, Box<PreparedExecutionAssessment>), UnsupportedModel>, ModelAssessmentError> {
+    let refused = |refusal| match refusal {
+        Refusal::Unsupported(unsupported) => Ok(Err(unsupported)),
+        Refusal::Failed(error) => Err(error),
+    };
+    let DraftedPlan {
+        method,
+        manifest,
+        forms,
+        demands,
+        decode_demand_ns,
+        alone,
+    } = *planned;
+    if stage_timer::is_recording() {
+        stage_timer::record_stage(|t| t.decode_demand_ns += decode_demand_ns);
+    }
+    let (draft, mut structure) = match alone {
+        Some(Ok(alone)) => alone,
+        Some(Err(refusal)) => return refused(refusal),
+        None => {
+            let HeldForm { draft, structure, .. } = preplanned_plain
+                .take()
+                .expect("reused plain target_alone requires preplanned plain forms")
+                .ok()
+                .expect("reused plain target_alone came from Ok plain forms")
+                .into_primary();
+            (draft, structure)
+        }
+    };
+    structure.release_target_cache();
+    let demands = match demands {
+        Ok(demands) => demands,
+        Err(AssessmentError::Graph(error)) => return refused(Refusal::of(classify_graph(error))),
+        Err(error) => return Err(ModelAssessmentError::Assessment(error)),
+    };
+    let alone = Box::new(TargetAlone {
+        draft,
+        structure,
+    });
+    let execution = PreparedExecutionAssessment::from_demands(
+        manifest.definition,
+        forms.structures(),
+        demands,
+    );
+    Ok(Ok((PreparedDrafter::Bound { method, alone }, execution)))
+}
+
+/// `admitted` planned at its served context, as a load serving it there
+/// plans it, each way of holding its experts outlined once
+/// ([`prepare_forms`]): the drafted plan when its drafter plans, the
+/// target's alone otherwise; or the target's refusal.
+fn plan_package(
+    headers: &PackageHeaders,
+    plain_definition: Box<ModelDefinition>,
+    drafter: DrafterAdmission,
+    structure: &AssessmentStructure,
+    preplanned_plain: Option<Result<FloorForms<()>, Refusal>>,
+) -> Result<Result<(PreparedDrafter, Box<PreparedExecutionAssessment>), UnsupportedModel>, ModelAssessmentError> {
+    let _scope = SizingScope::enter();
+    let environment = Environment {
+        policy: &structure.policy,
+        service: &structure.service,
+        device: structure.device,
+        release: structure.release,
+    };
+    // The target's plan alone is a package's refusal: a drafter's own is
+    // the drafter's.
+    let refused = |refusal| match refusal {
+        Refusal::Unsupported(unsupported) => Ok(Err(unsupported)),
+        Refusal::Failed(error) => Err(error),
+    };
+    let manifest_package = headers.manifest();
+    let plain_forms_ref = preplanned_plain.as_ref().and_then(|res| res.as_ref().ok());
+    match drafted_plan(
+        &environment,
+        manifest_package,
+        drafter,
+        &plain_definition,
+        &structure.selected,
+        plain_forms_ref,
+    ) {
+        Ok(planned) => finish_drafted_plan(planned, preplanned_plain),
+        Err((verdict, mut package)) => {
+            let recording = stage_timer::is_recording();
+            let (plain_definition, forms, demands_res, dd_ns) = match preplanned_plain {
+                Some(Ok(forms)) => {
+                    let start = recording.then(std::time::Instant::now);
+                    let demands_res = PreparedExecutionAssessment::compute_decode_demands(
+                        &plain_definition,
+                        forms.primary(),
+                    );
+                    let dd_ns = start.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                    });
+                    (plain_definition, forms, demands_res, dd_ns)
+                }
+                Some(Err(refusal)) => return refused(refusal),
+                None => {
+                    package.draft = None;
+                    let plain = environment
+                        .plain_with_package(package, *plain_definition)
+                        .map_err(ModelAssessmentError::Configuration)?;
+                    let outline = |definition: &ModelDefinition, draft: &ExecutionPlanDraft| {
+                        StructuralCharge::of(definition, draft).map(|charge| (charge, ()))
+                    };
+                    let def_ref = &plain.definition;
+                    let (forms, (demands_res, dd_ns)) = match prepare_forms(
+                        &plain,
+                        &structure.selected,
+                        outline,
+                        move |primary| {
+                            let start = recording.then(std::time::Instant::now);
+                            let res = PreparedExecutionAssessment::compute_decode_demands(def_ref, primary);
+                            let ns = start.map_or(0, |s| {
+                                u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                            });
+                            (res, ns)
+                        },
+                    ) {
+                        Ok(planned) => planned,
+                        Err(refusal) => return refused(refusal),
+                    };
+                    (Box::new(plain.definition), forms, demands_res, dd_ns)
+                }
+            };
+            if recording {
+                stage_timer::record_stage(|t| t.decode_demand_ns += dd_ns);
+            }
+            let demands = match demands_res {
+                Ok(demands) => demands,
+                Err(AssessmentError::Graph(error)) => return refused(Refusal::of(classify_graph(error))),
+                Err(error) => return Err(ModelAssessmentError::Assessment(error)),
+            };
+            let execution = PreparedExecutionAssessment::from_demands(
+                *plain_definition,
+                forms,
+                demands,
+            );
+            Ok(Ok((verdict, execution)))
+        }
+    }
+}
+
+/// Output of [`drafted_plan`], boxed so its manifest and forms stay off
+/// [`plan_package`]'s stack frame.
+struct DraftedPlan {
+    method: SpeculativeMethod,
+    manifest: ExecutionManifest,
+    forms: FloorForms<Option<UndraftedBounds>>,
+    demands: Result<PreparedDemands, AssessmentError>,
+    decode_demand_ns: u64,
+    /// `None` when the pre-planned plain primary form already equals
+    /// `target_alone` and is reused directly.
+    alone: Option<Result<(ExecutionPlanDraft, StructuralCharge), Refusal>>,
+}
+
+/// Whether `plain`'s primary form already has the exact same target holding,
+/// limits, codec, and pass as `drafted.without_drafter(plain_definition)`,
+/// so it can be reused directly as `TargetAlone` without certifying undrafted
+/// target/readout families.
+fn can_reuse_plain_as_target_alone(
+    drafted: &ExecutionPlanDraft,
+    plain: &ExecutionPlanDraft,
+) -> bool {
+    drafted.load().expert_bank().is_none()
+        && plain.load().expert_bank().is_none()
+        && drafted.policy().limits() == plain.policy().limits()
+        && drafted.policy().codec() == plain.policy().codec()
+        && drafted.load().pass(drafted.policy().limits())
+            == plain.load().pass(plain.policy().limits())
+}
+
+/// `admitted` drafting with its drafter, planned on `selected` with each
+/// way of holding its experts outlined once (reusing any pre-planned plain
+/// target-family layout cache, and reusing the pre-planned plain primary form
+/// directly as `TargetAlone` when its holding matches), overlapping decode
+/// demand and [`target_alone`] with any secondary resident form certification;
+/// or the drafter's verdict (returning `package` for the plain fallback)
+/// where there is no drafter, or it does not plan.
+/// A frame of its own: its manifests are each a whole definition, which
+/// [`plan_package`]'s frame would hold beside the target's.
+fn drafted_plan(
+    environment: &Environment<'_>,
+    package: PackageManifest,
+    drafter: DrafterAdmission,
+    plain_definition: &ModelDefinition,
+    selected: &SelectedDevice,
+    plain_forms: Option<&FloorForms<()>>,
+) -> Result<Box<DraftedPlan>, (PreparedDrafter, PackageManifest)> {
+    match drafter {
+        DrafterAdmission::None => Err((PreparedDrafter::None, package)),
+        DrafterAdmission::Rejected(unsupported) => {
+            Err((PreparedDrafter::Rejected(unsupported), package))
+        }
+        DrafterAdmission::Candidate { definition, method } => {
+            let (manifest, method) = match environment.drafted_with_package(package, *definition, method) {
+                Ok(resolved) => resolved,
+                Err((unsupported, package)) => {
+                    return Err((PreparedDrafter::Rejected(unsupported), package));
+                }
+            };
+            let recording = stage_timer::is_recording();
+            let def_ref = &manifest.definition;
+            let plain_primary = plain_forms.map(FloorForms::primary);
+            let plain_cache = plain_primary.and_then(|form| form.structure.target_cache());
+            let outline = |definition: &ModelDefinition, draft: &ExecutionPlanDraft| {
+                if plain_primary.is_some_and(|plain| can_reuse_plain_as_target_alone(draft, &plain.draft)) {
+                    StructuralCharge::of_with_cache(definition, draft, plain_cache.as_ref())
+                        .map(|charge| (charge, None))
+                } else {
+                    StructuralCharge::with_undrafted_with_cache(definition, draft, plain_cache.as_ref())
+                        .map(|(charge, undrafted)| (charge, Some(undrafted)))
+                }
+            };
+            match prepare_forms(
+                &manifest,
+                selected,
+                outline,
+                move |primary: &HeldForm<Option<UndraftedBounds>>| {
+                    match primary.more.as_ref() {
+                        Some(undrafted) => {
+                            let (demands, alone) = pool::join(
+                                move || {
+                                    let start = recording.then(std::time::Instant::now);
+                                    let res = PreparedExecutionAssessment::compute_decode_demands(def_ref, primary);
+                                    let ns = start.map_or(0, |s| {
+                                        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                    });
+                                    (res, ns)
+                                },
+                                || target_alone(plain_definition, selected, &primary.draft, undrafted.clone()),
+                            );
+                            (demands, Some(alone))
+                        }
+                        None => {
+                            let start = recording.then(std::time::Instant::now);
+                            let res = PreparedExecutionAssessment::compute_decode_demands(def_ref, primary);
+                            let ns = start.map_or(0, |s| {
+                                u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                            });
+                            ((res, ns), None)
+                        }
+                    }
+                },
+            ) {
+                Ok((forms, ((demands, decode_demand_ns), alone))) => Ok(Box::new(DraftedPlan {
+                    method,
+                    manifest,
+                    forms,
+                    demands,
+                    decode_demand_ns,
+                    alone,
+                })),
+                Err(Refusal::Unsupported(unsupported)) => {
+                    Err((PreparedDrafter::Rejected(unsupported), manifest.package))
+                }
+                Err(Refusal::Failed(error)) => Err((
+                    PreparedDrafter::Rejected(UnsupportedModel::mismatch(error.to_string())),
+                    manifest.package,
+                )),
+            }
+        }
+    }
+}
+
+/// The target's plan alone (`plain_definition`) at the drafted plan's holding
+/// of experts (`ExecutionPlanDraft::without_drafter`), at the drafted plan's
+/// primary form (`FloorForms::primary`), and its charge's structure: its
+/// target and vision families are the drafted plan's without its drafter's
+/// writes, outlined with it (`StructuralCharge::with_undrafted`); every other
+/// term is the target's own, from its headers.
+fn target_alone(
+    plain_definition: &ModelDefinition,
+    selected: &SelectedDevice,
+    drafted_primary: &ExecutionPlanDraft,
+    undrafted: UndraftedBounds,
+) -> Result<(ExecutionPlanDraft, StructuralCharge), Refusal> {
+    let draft = drafted_primary
+        .without_drafter(plain_definition)
+        .map_err(|error| Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info)))?;
+    let structure = StructuralCharge::undrafted(plain_definition, &draft, undrafted).map_err(|error| match error {
+        AssessmentError::Graph(error) => Refusal::of(classify_graph(error)),
+        error => Refusal::Failed(ModelAssessmentError::Assessment(error)),
+    })?;
+    Ok((draft, structure))
+}
+
+/// The native kernels a load of one package prepares on a backend, or why
+/// the engine cannot execute the package there: the classification
+/// assessment makes. A declared drafter the engine rejects makes the
+/// package's inventory unsupported, since the load it describes drafts.
+pub enum KernelInventory {
+    Unsupported(UnsupportedModel),
+    Requests(Vec<seismic::KernelRequest>),
+}
+
+/// The native kernels a load of `package` under `policy` prepares on
+/// `backend`, derived from its headers without a device.
+pub fn kernel_inventory(
+    package: &ModelPackagePaths,
+    policy: &ModelPolicy,
+    service: &ServiceLimits,
+    backend: seismic::BackendName,
+) -> Result<KernelInventory, ModelAssessmentError> {
+    let layout = resident_layout(ExecutionPath::Native, backend);
+    let admitted = match admit(package, HeaderInput::Files, layout)? {
+        Admission::Unsupported(unsupported) => {
+            return Ok(KernelInventory::Unsupported(unsupported));
+        }
+        Admission::Admitted(admitted) => admitted,
+    };
+    let environment = Environment {
+        policy,
+        service,
+        device: DeviceRequest::Backend(backend),
+        release: ReleaseRate::of_machine(None),
+    };
+    let plain = environment
+        .plain(&admitted, admitted.definition.clone())
+        .map_err(ModelAssessmentError::Configuration)?;
+    let requests = match inventory(&plain, backend)? {
+        Ok(requests) => requests,
+        Err(unsupported) => return Ok(KernelInventory::Unsupported(unsupported)),
+    };
+    let drafted = match &admitted.drafter {
+        DrafterAdmission::None => return Ok(KernelInventory::Requests(requests)),
+        DrafterAdmission::Rejected(unsupported) => Err(unsupported.clone()),
+        DrafterAdmission::Candidate { definition, method } => environment
+            .drafted(&admitted, definition, *method)
+            .and_then(|(manifest, _)| {
+                inventory(&manifest, backend)
+                    .unwrap_or_else(|error| Err(UnsupportedModel::mismatch(error.to_string())))
+            }),
+    };
+    Ok(match drafted {
+        Ok(requests) => KernelInventory::Requests(requests),
+        Err(unsupported) => KernelInventory::Unsupported(drafter_refusal(unsupported)),
+    })
+}
+
+/// The kernels `manifest`'s load prepares on `backend`, or the planner's or
+/// a kernel domain's refusal.
+fn inventory(
+    manifest: &ExecutionManifest,
+    backend: seismic::BackendName,
+) -> Result<Result<Vec<seismic::KernelRequest>, UnsupportedModel>, ModelAssessmentError> {
+    let refused = |outcome: PlanOutcome| match outcome {
+        PlanOutcome::Unsupported(unsupported) => Ok(Err(unsupported)),
+        PlanOutcome::InsufficientMemory { store, memory } => {
+            Err(ModelAssessmentError::Planning(format!("{store}: {memory}")))
+        }
+        PlanOutcome::WeightBound(error) => Err(ModelAssessmentError::WeightBound(error)),
+        PlanOutcome::PricesPending(_) | PlanOutcome::PricesUnavailable(_) => {
+            unreachable!("assessment plans without banking")
+        }
+        PlanOutcome::Internal(reason) => Err(ModelAssessmentError::Planning(reason)),
+    };
+    let plan = match plan_backend(manifest, backend) {
+        Ok(plan) => plan,
+        Err(ExecutionPlanningError::Plan(error)) => return refused(classify_plan(error, backend)),
+        Err(error) => return Err(ModelAssessmentError::Planning(error.to_string())),
+    };
+    match perchcore_executor::kernel_inventory(&manifest.definition, &plan) {
+        Ok(requests) => Ok(Ok(requests)),
+        Err(error) => refused(classify_catalog(error)),
+    }
+}
+
+/// A rejected drafter, reported as a package refusal.
+fn drafter_refusal(unsupported: UnsupportedModel) -> UnsupportedModel {
+    UnsupportedModel::new(
+        unsupported.reasons,
+        format!("the drafter is rejected: {}", unsupported.detail),
+    )
+}
+
+/// Why a manifest has no plan here: the material is refused on this
+/// execution path, or the engine itself failed.
+enum Refusal {
+    Unsupported(UnsupportedModel),
+    Failed(ModelAssessmentError),
+}
+
+impl Refusal {
+    /// A planner's or kernel domain's outcome as a refusal.
+    fn of(outcome: PlanOutcome) -> Self {
+        match outcome {
+            PlanOutcome::Unsupported(unsupported) => Self::Unsupported(unsupported),
+            PlanOutcome::InsufficientMemory { store, memory } => {
+                Self::Failed(ModelAssessmentError::Planning(format!("{store}: {memory}")))
+            }
+            PlanOutcome::WeightBound(error) => Self::Failed(ModelAssessmentError::WeightBound(error)),
+            PlanOutcome::PricesPending(_) | PlanOutcome::PricesUnavailable(_) => {
+            unreachable!("assessment plans without banking")
+        }
+            PlanOutcome::Internal(reason) => Self::Failed(ModelAssessmentError::Planning(reason)),
+        }
+    }
+}
+
+/// `manifest` planned on the selected device, each way of holding its
+/// experts outlined once by `structure` (`ExecutionPlanDraft::floor_forms_with_primary`),
+/// running `after_primary` against the primary form as soon as it is ready
+/// (overlapping with any secondary resident form certification).
+/// Planner refusals and kernel domains classify exactly as a load's do.
+fn prepare_forms<T: Sync, U: Send>(
+    manifest: &ExecutionManifest,
+    selected: &SelectedDevice,
+    structure: impl Fn(&ModelDefinition, &ExecutionPlanDraft) -> Result<(StructuralCharge, T), AssessmentError>,
+    after_primary: impl FnOnce(&HeldForm<T>) -> U + Send,
+) -> Result<(FloorForms<T>, U), Refusal> {
+    let resident = stage_timer::time_stage(|t, ns| t.plan_resident_ns += ns, || plan_resident(manifest, selected))
+        .map_err(|error| planning_refusal(error, selected))?;
+    resident
+        .floor_forms_with_primary(
+            &manifest.definition,
+            manifest.model.weight_bound,
+            |draft| structure(&manifest.definition, draft).map_err(FormError::Assessment),
+            after_primary,
+        )
+        .map_err(|error| match error {
+            FormError::Plan(error) => Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info)),
+            FormError::Assessment(AssessmentError::Graph(error)) => Refusal::of(classify_graph(error)),
+            FormError::Assessment(error) => Refusal::Failed(ModelAssessmentError::Assessment(error)),
+        })
+}
+
+/// Why a form of a plan has no outline: its planning's refusal, or its
+/// charge's.
+enum FormError {
+    Plan(perchcore_executor::PlanError),
+    Assessment(AssessmentError),
+}
+
+impl From<perchcore_executor::PlanError> for FormError {
+    fn from(error: perchcore_executor::PlanError) -> Self {
+        Self::Plan(error)
+    }
+}
+
+/// A planning failure as a refusal: the planner's refusal classified as a
+/// load's, any other the engine's.
+fn planning_refusal(error: ExecutionPlanningError, selected: &SelectedDevice) -> Refusal {
+    match error {
+        ExecutionPlanningError::Plan(error) => {
+            Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info))
+        }
+        error => Refusal::Failed(ModelAssessmentError::Planning(error.to_string())),
+    }
+}
+
+/// The serving configuration manifests are resolved under.
+struct Environment<'a> {
+    policy: &'a ModelPolicy,
+    service: &'a ServiceLimits,
+    device: DeviceRequest,
+    release: ReleaseRate,
+}
+
+impl Environment<'_> {
+    /// The target served alone: plain generation, without the drafter's
+    /// component.
+    fn plain(&self, admitted: &AdmittedPackage, definition: ModelDefinition) -> Result<ExecutionManifest, String> {
+        let package = PackageManifest {
+            draft: None,
+            ..admitted.headers.manifest()
+        };
+        self.plain_with_package(package, definition)
+    }
+
+    fn plain_with_package(
+        &self,
+        package: PackageManifest,
+        definition: ModelDefinition,
+    ) -> Result<ExecutionManifest, String> {
+        self.plain_with_package_or_return(package, definition)
+            .map_err(|(error, _)| error)
+    }
+
+    fn plain_with_package_or_return(
+        &self,
+        package: PackageManifest,
+        definition: ModelDefinition,
+    ) -> Result<ExecutionManifest, (String, ModelDefinition)> {
+        let policy = ModelPolicy {
+            method: ModelMethod::Plain,
+            draft_policy: None,
+            mtp_proposals: None,
+            ..self.policy.clone()
+        };
+        let model = match policy.resolve(&definition) {
+            Ok(model) => model,
+            Err(error) => return Err((error, definition)),
+        };
+        if let Err(error) = self.service.validate() {
+            return Err((error, definition));
+        }
+        if package.identity != definition.artifact_identity {
+            return Err((
+                "package manifest and model definition identities differ".to_owned(),
+                definition,
+            ));
+        }
+        match self.manifest(package, definition, model) {
+            Ok(manifest) => Ok(manifest),
+            Err(_) => unreachable!("validated policy, service, and identity construct a manifest"),
+        }
+    }
+
+    /// The target with its admitted drafter, under the method that drafts
+    /// with it, and that method.
+    fn drafted(
+        &self,
+        admitted: &AdmittedPackage,
+        definition: &ModelDefinition,
+        method: ModelMethod,
+    ) -> Result<(ExecutionManifest, SpeculativeMethod), UnsupportedModel> {
+        self.drafted_with_package(admitted.headers.manifest(), definition.clone(), method)
+            .map_err(|(unsupported, _)| unsupported)
+    }
+
+    fn drafted_with_package(
+        &self,
+        package: PackageManifest,
+        definition: ModelDefinition,
+        method: ModelMethod,
+    ) -> Result<(ExecutionManifest, SpeculativeMethod), (UnsupportedModel, PackageManifest)> {
+        let policy = ModelPolicy {
+            method,
+            ..self.policy.clone()
+        };
+        let model = match policy.resolve(&definition) {
+            Ok(model) => model,
+            Err(error) => return Err((UnsupportedModel::mismatch(error), package)),
+        };
+        let method = match model.method {
+            ResolvedMethod::Mtp { .. } => SpeculativeMethod::Mtp,
+            ResolvedMethod::DFlash { .. } => {
+                match definition
+                    .draft
+                    .as_ref()
+                    .map(|draft| draft.method.variant())
+                {
+                    Some(DraftVariant::DSpark) => SpeculativeMethod::DSpark,
+                    Some(DraftVariant::DFlash2) => SpeculativeMethod::DFlash2,
+                    Some(DraftVariant::LiLiCorr) => SpeculativeMethod::LiLiCorr,
+                    Some(DraftVariant::DFlash) | None => SpeculativeMethod::DFlash,
+                }
+            }
+            ResolvedMethod::Plain => {
+                return Err((
+                    UnsupportedModel::mismatch("the drafter resolves to plain generation"),
+                    package,
+                ));
+            }
+        };
+        if let Err(error) = self.service.validate() {
+            return Err((UnsupportedModel::mismatch(error), package));
+        }
+        if package.identity != definition.artifact_identity {
+            return Err((
+                UnsupportedModel::mismatch("package manifest and model definition identities differ"),
+                package,
+            ));
+        }
+        match self.manifest(package, definition, model) {
+            Ok(manifest) => Ok((manifest, method)),
+            Err(_) => unreachable!("validated policy, service, and identity construct a manifest"),
+        }
+    }
+
+    fn manifest(
+        &self,
+        package: PackageManifest,
+        definition: ModelDefinition,
+        model: crate::options::ResolvedModelPolicy,
+    ) -> Result<ExecutionManifest, String> {
+        ExecutionManifest::new(
+            package,
+            definition,
+            model,
+            self.service.clone(),
+            ExecutionPath::Native,
+            self.device,
+            None,
+            None,
+            self.release,
+        )
+    }
+}
+
+enum Admission {
+    Unsupported(UnsupportedModel),
+    Admitted(Box<AdmittedPackage>),
+}
+
+/// A target the engine admits from its headers, with what its drafter's
+/// headers decided.
+struct AdmittedPackage {
+    headers: PackageHeaders,
+    definition: ModelDefinition,
+    drafter: DrafterAdmission,
+}
+
+enum TargetAdmission {
+    Unsupported {
+        unsupported: UnsupportedModel,
+        fingerprint: Option<ModelFingerprint>,
+    },
+    Admitted {
+        target: Box<AdmittedTarget>,
+        prefetched: Option<PrefetchedDraft>,
+    },
+}
+
+enum TargetHeadersAdmission {
+    Unsupported {
+        unsupported: UnsupportedModel,
+        fingerprint: Option<ModelFingerprint>,
+    },
+    Admitted(Box<AdmittedTarget>),
+}
+
+/// A target header admitted before chat template inspection, target
+/// fingerprinting and drafter admission so callers can overlap
+/// `bundle.inspect_cached()` and `ModelFingerprint::from_directory` with
+/// execution planning.
+struct AdmittedTarget {
+    headers: PackageHeaders,
+    family: &'static dyn ModelFamily,
+    definition: ModelDefinition,
+    bundle: TemplateBundle,
+    projector: ProjectorVerdict,
+}
+
+/// What a drafter's headers decide: nothing to draft with, a definition
+/// with the drafter bound and the method that drafts with it, or why it
+/// cannot draft.
+enum DrafterAdmission {
+    None,
+    Candidate {
+        definition: Box<ModelDefinition>,
+        method: ModelMethod,
+    },
+    Rejected(UnsupportedModel),
+}
+
+/// The verdict an artifact error is: weight types the parser doesn't know are unsupported weight
+/// types, and a header that is truncated or not a valid GGUF container is unreadable. Any other
+/// error (a source that couldn't be read) is no verdict.
+fn artifact_refusal(error: &perchcore_artifacts::Error) -> Option<UnsupportedModel> {
+    if let Some(types) = error.unknown_weight_types() {
+        return Some(UnsupportedModel::reason(
+            UnsupportedReason::WeightTypes { types },
+            error.to_string(),
+        ));
+    }
+    error
+        .unreadable()
+        .then(|| UnsupportedModel::unreadable(error.to_string()))
+}
+
+/// Where `admit` reads GGUF headers: directly from files (allowing draft
+/// header inspection to overlap with target header inspection on the
+/// assessment pool), or from a caller-provided [`HeaderSource`].
+#[derive(Clone, Copy)]
+enum HeaderInput<'a> {
+    Files,
+    Source(&'a dyn HeaderSource),
+}
+
+impl<'a> HeaderInput<'a> {
+    fn as_source(&self) -> &dyn HeaderSource {
+        match self {
+            Self::Files => &FileHeaders,
+            Self::Source(source) => *source,
+        }
+    }
+}
+
+type PrefetchedDraft = Result<
+    (Directory, Vec<perchcore_artifacts::ComponentFile>, Option<UnsupportedModel>),
+    perchcore_artifacts::Error,
+>;
+
+/// Admit `package` from its headers: the target's weight encodings, family
+/// interpretation, tokenizer and chat templates are independent checks,
+/// and every refusal among them is reported together. An admitted target's
+/// drafter is admitted the same way, against the target's definition.
+fn admit(
+    package: &ModelPackagePaths,
+    input: HeaderInput<'_>,
+    layout: Layout,
+) -> Result<Admission, ModelAssessmentError> {
+    let (mut target, prefetched) = match admit_target(package, input, layout)? {
+        TargetAdmission::Unsupported { unsupported, .. } => {
+            return Ok(Admission::Unsupported(unsupported));
+        }
+        TargetAdmission::Admitted { target, prefetched } => (target, prefetched),
+    };
+    if let Err(error) = stage_timer::time_stage(
+        |t, ns| t.chat_inspect_ns += ns,
+        || target.bundle.inspect_cached(),
+    ) {
+        return Ok(Admission::Unsupported(UnsupportedModel::chat_template(
+            error,
+        )));
+    }
+    let _ = u32::try_from(target.definition.decoder.context_limit)
+        .map_err(|_| ModelAssessmentError::ContextLimit(target.definition.decoder.context_limit))?;
+    let drafter = stage_timer::time_stage(|t, ns| t.admit_drafter_ns += ns, || {
+        admit_drafter(
+            package,
+            input.as_source(),
+            &mut target.headers,
+            prefetched,
+            target.family,
+            &target.definition,
+            layout,
+        )
+    })?;
+    Ok(Admission::Admitted(Box::new(AdmittedPackage {
+        headers: target.headers,
+        definition: target.definition,
+        drafter,
+    })))
+}
+
+fn prefetch_draft(path: &Path, layout: Layout) -> PrefetchedDraft {
+    let (directory, files) = PackageHeaders::inspect_component(path)?;
+    let weight_refusal = unsupported_weights(&directory.tensors, Residency::Packed, layout);
+    Ok((directory, files, weight_refusal))
+}
+
+fn admit_target_headers_timed(
+    package: &ModelPackagePaths,
+    source: &dyn HeaderSource,
+    layout: Layout,
+) -> Result<TargetHeadersAdmission, ModelAssessmentError> {
+    let recording = stage_timer::is_recording();
+    let start = recording.then(std::time::Instant::now);
+    let before_sub = if recording {
+        let mut sub = 0u64;
+        stage_timer::record_stage(|t| sub = t.header_open_ns + t.chat_inspect_ns);
+        sub
+    } else {
+        0
+    };
+    let target_res = admit_target_headers(package, source, layout);
+    if let Some(start) = start {
+        let total = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        stage_timer::record_stage(|t| {
+            let sub = (t.header_open_ns + t.chat_inspect_ns).saturating_sub(before_sub);
+            t.admit_other_ns += total.saturating_sub(sub);
+        });
+    }
+    target_res
+}
+
+/// Admit `package`'s target headers while prefetching its separate draft
+/// component (if any) concurrently. When target headers have no refusals,
+/// returns the parsed [`TemplateBundle`] uninspected and defers target
+/// fingerprinting so callers can overlap `bundle.inspect_cached()` and
+/// `ModelFingerprint::from_directory` with execution planning; when target
+/// headers already have refusals, runs both immediately to preserve the
+/// exact refusal union and unsupported fingerprint.
+fn admit_target(
+    package: &ModelPackagePaths,
+    input: HeaderInput<'_>,
+    layout: Layout,
+) -> Result<TargetAdmission, ModelAssessmentError> {
+    let source = input.as_source();
+    let draft_prefetch_path = match input {
+        HeaderInput::Files if package.method != ModelMethod::Plain => package.draft.as_deref(),
+        _ => None,
+    };
+    let (prefetched, target_res) = if let Some(path) = draft_prefetch_path {
+        let (prefetched, target_res) = pool::join(
+            move || prefetch_draft(path, layout),
+            || admit_target_headers_timed(package, source, layout),
+        );
+        (Some(prefetched), target_res)
+    } else {
+        (None, admit_target_headers_timed(package, source, layout))
+    };
+    match target_res? {
+        TargetHeadersAdmission::Unsupported {
+            unsupported,
+            fingerprint,
+        } => Ok(TargetAdmission::Unsupported {
+            unsupported,
+            fingerprint,
+        }),
+        TargetHeadersAdmission::Admitted(target) => Ok(TargetAdmission::Admitted {
+            target,
+            prefetched,
+        }),
+    }
+}
+
+fn admit_target_headers(
+    package: &ModelPackagePaths,
+    source: &dyn HeaderSource,
+    layout: Layout,
+) -> Result<TargetHeadersAdmission, ModelAssessmentError> {
+    let headers = match stage_timer::time_stage(|t, ns| t.header_open_ns += ns, || {
+        PackageHeaders::open_shards_from(&package.target_shards, package.projector.as_deref(), source)
+    }) {
+        Ok(headers) => headers,
+        Err(error) => match artifact_refusal(&error) {
+            Some(unsupported) => {
+                return Ok(TargetHeadersAdmission::Unsupported {
+                    unsupported,
+                    fingerprint: None,
+                });
+            }
+            None => return Err(ModelAssessmentError::Artifact(error)),
+        },
+    };
+    let target_name = package.target().display().to_string();
+    let (mut refusals, header_bundle) = {
+        let target = headers.target();
+        let projector_dir = headers.projector();
+        let identity = headers.identity();
+        let recording = stage_timer::is_recording();
+        let (((weight_refusal, uw_ns), (tokenizer, vocabulary, bundle, tv_ns, gt_ns)), interpreted) =
+            pool::join(
+                || {
+                    pool::join(
+                        || {
+                            let start = recording.then(std::time::Instant::now);
+                            let res = unsupported_weights(&target.tensors, Residency::Packed, layout);
+                            let ns = start.map_or(0, |s| {
+                                u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                            });
+                            (res, ns)
+                        },
+                        || parse_tokenizer_and_templates(target, &target_name, recording),
+                    )
+                },
+                || {
+                    stage_timer::time_stage(|t, ns| t.admit_interpret_target_ns += ns, || {
+                        crate::families::recognize(target).and_then(|family| {
+                            interpret_target(family, target, projector_dir, identity)
+                                .map(|interpreted| (family, interpreted))
+                        })
+                    })
+                },
+            );
+        if recording {
+            stage_timer::record_stage(|t| {
+                t.admit_unsupported_weights_ns += uw_ns;
+                t.admit_tokenizer_vocab_ns += tv_ns;
+                t.admit_gguf_templates_ns += gt_ns;
+            });
+        }
+        let mut refusals = Vec::new();
+        refusals.extend(weight_refusal);
+        let header_bundle = assemble_header_bundle(interpreted, tokenizer, vocabulary, bundle);
+        // A bound projector loads its weights; one that does not bind loads none.
+        if let (HeaderBundle::Ready { interpreted, .. }, Some(projector)) =
+            (&header_bundle, projector_dir)
+        {
+            if interpreted.projector_unavailable.is_none() {
+                refusals.extend(stage_timer::time_stage(
+                    |t, ns| t.admit_unsupported_weights_ns += ns,
+                    || {
+                        unsupported_weights(
+                            &projector.tensors,
+                            Residency::Projector,
+                            layout,
+                        )
+                    },
+                ));
+            }
+        }
+        (refusals, header_bundle)
+    };
+    let finalize_refused = |mut refusals: Vec<UnsupportedModel>, bundle: Option<TemplateBundle>| {
+        let target_dir = headers.target();
+        let fingerprint = if let Some(bundle) = bundle {
+            let recording = stage_timer::is_recording();
+            let ((chat_res, chat_ns), (fp, fp_ns)) = pool::join(
+                move || {
+                    let chat_start = recording.then(std::time::Instant::now);
+                    let chat_res = bundle.inspect_cached();
+                    let chat_ns = chat_start.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                    });
+                    (chat_res, chat_ns)
+                },
+                || {
+                    let fp_start = recording.then(std::time::Instant::now);
+                    let fp = ModelFingerprint::from_directory(target_dir).ok();
+                    let fp_ns = fp_start.map_or(0, |s| {
+                        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                    });
+                    (fp, fp_ns)
+                },
+            );
+            if recording {
+                stage_timer::record_stage(|t| {
+                    t.chat_inspect_ns += chat_ns;
+                    t.admit_fingerprint_ns += fp_ns;
+                });
+            }
+            if let Err(error) = chat_res {
+                refusals.push(UnsupportedModel::chat_template(error));
+            }
+            fp
+        } else {
+            stage_timer::time_stage(
+                |t, ns| t.admit_fingerprint_ns += ns,
+                || ModelFingerprint::from_directory(target_dir).ok(),
+            )
+        };
+        TargetHeadersAdmission::Unsupported {
+            unsupported: UnsupportedModel::union(refusals)
+                .expect("a refused admission has a refusal"),
+            fingerprint,
+        }
+    };
+    let (
+        family,
+        InterpretedTarget {
+            definition,
+            projector_unavailable,
+        },
+        bundle,
+    ) = match header_bundle {
+        HeaderBundle::Ready {
+            family,
+            interpreted,
+            bundle,
+        } if refusals.is_empty() => (family, interpreted, bundle),
+        HeaderBundle::Ready { bundle, .. } => {
+            return Ok(finalize_refused(refusals, Some(bundle)));
+        }
+        HeaderBundle::Refused {
+            refusals: header_refusals,
+            bundle,
+        } => {
+            refusals.extend(header_refusals);
+            return Ok(finalize_refused(refusals, bundle));
+        }
+    };
+    let projector = match (headers.projector(), projector_unavailable) {
+        (_, Some(unsupported)) => ProjectorVerdict::Rejected(unsupported),
+        (Some(_), None) => ProjectorVerdict::Bound,
+        (None, None) => ProjectorVerdict::None,
+    };
+    Ok(TargetHeadersAdmission::Admitted(Box::new(AdmittedTarget {
+        headers,
+        family,
+        definition,
+        bundle,
+        projector,
+    })))
+}
+
+/// Result of interpreting a target header before [`TemplateBundle::inspect_cached`].
+enum HeaderBundle {
+    Ready {
+        family: &'static dyn ModelFamily,
+        interpreted: InterpretedTarget,
+        bundle: TemplateBundle,
+    },
+    Refused {
+        refusals: Vec<UnsupportedModel>,
+        bundle: Option<TemplateBundle>,
+    },
+}
+
+/// Parse a target header's tokenizer payload, vocabulary size, and chat template
+/// bundle, timing each step when `recording` is enabled.
+fn parse_tokenizer_and_templates(
+    target: &Directory,
+    name: &str,
+    recording: bool,
+) -> (
+    TokenizerPayload,
+    Result<usize, UnsupportedModel>,
+    Result<TemplateBundle, UnsupportedModel>,
+    u64,
+    u64,
+) {
+    let tv_start = recording.then(std::time::Instant::now);
+    let tokenizer = TokenizerPayload::from_directory(target);
+    // Support and vocabulary are header facts; a load builds the tokenizer.
+    let vocabulary = gguf_tokenizer_vocabulary(&tokenizer).map_err(UnsupportedModel::from);
+    let tv_ns = tv_start.map_or(0, |s| {
+        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    });
+    let gt_start = recording.then(std::time::Instant::now);
+    let bundle = TemplatePayload::from_directory(target, name)
+        .map_err(|error| error.to_string())
+        .and_then(|templates| gguf_templates(&templates, &tokenizer))
+        .map_err(UnsupportedModel::chat_template);
+    let gt_ns = gt_start.map_or(0, |s| {
+        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    });
+    (tokenizer, vocabulary, bundle, tv_ns, gt_ns)
+}
+
+/// Assemble a [`HeaderBundle`] from the independent family interpretation,
+/// tokenizer vocabulary check, and parsed template bundle.
+fn assemble_header_bundle(
+    interpreted: Result<(&'static dyn ModelFamily, InterpretedTarget), UnsupportedModel>,
+    tokenizer: TokenizerPayload,
+    vocabulary: Result<usize, UnsupportedModel>,
+    bundle: Result<TemplateBundle, UnsupportedModel>,
+) -> HeaderBundle {
+    let mut refusals = Vec::new();
+    if let (Ok((_, interpreted)), Ok(vocabulary)) = (&interpreted, &vocabulary) {
+        if u64::try_from(*vocabulary).ok() != Some(interpreted.definition.decoder.active_vocabulary()) {
+            refusals.push(vocabulary_mismatch(&tokenizer));
+        }
+    }
+    match (interpreted, vocabulary, bundle) {
+        (Ok((family, interpreted)), Ok(_), Ok(bundle)) if refusals.is_empty() => {
+            HeaderBundle::Ready {
+                family,
+                interpreted,
+                bundle,
+            }
+        }
+        (interpreted, vocabulary, bundle) => {
+            refusals.extend(interpreted.err());
+            refusals.extend(vocabulary.err());
+            let bundle = match bundle {
+                Ok(bundle) => Some(bundle),
+                Err(error) => {
+                    refusals.push(error);
+                    None
+                }
+            };
+            HeaderBundle::Refused { refusals, bundle }
+        }
+    }
+}
+
+/// A target header's interpretation up to template bundle parsing: its family's
+/// definition with its projector bound when the family binds it
+/// ([`interpret_target`]), the tokenizer it declares (checked against the
+/// definition's vocabulary) and its parsed [`TemplateBundle`].
+fn interpret_header_bundle(
+    target: &Directory,
+    projector: Option<&Directory>,
+    identity: PackageIdentity,
+    name: &str,
+) -> HeaderBundle {
+    let interpreted = stage_timer::time_stage(|t, ns| t.admit_interpret_target_ns += ns, || {
+        crate::families::recognize(target).and_then(|family| {
+            interpret_target(family, target, projector, identity)
+                .map(|interpreted| (family, interpreted))
+        })
+    });
+    let recording = stage_timer::is_recording();
+    let (tokenizer, vocabulary, bundle, tv_ns, gt_ns) =
+        parse_tokenizer_and_templates(target, name, recording);
+    if recording {
+        stage_timer::record_stage(|t| {
+            t.admit_tokenizer_vocab_ns += tv_ns;
+            t.admit_gguf_templates_ns += gt_ns;
+        });
+    }
+    assemble_header_bundle(interpreted, tokenizer, vocabulary, bundle)
+}
+
+/// A target header's interpretation: its family's definition with its
+/// projector bound when the family binds it ([`interpret_target`]), the
+/// tokenizer it declares (checked against the definition's vocabulary) and
+/// its chat templates, as independent checks whose refusals are reported
+/// together. It never reads weight encodings, a drafter or a device.
+fn interpret_header(
+    target: &Directory,
+    projector: Option<&Directory>,
+    identity: PackageIdentity,
+    name: &str,
+) -> Result<(&'static dyn ModelFamily, InterpretedTarget, TemplateInspection), Vec<UnsupportedModel>>
+{
+    match interpret_header_bundle(target, projector, identity, name) {
+        HeaderBundle::Ready {
+            family,
+            interpreted,
+            bundle,
+        } => {
+            let chat = stage_timer::time_stage(
+                |t, ns| t.chat_inspect_ns += ns,
+                || bundle.inspect_cached(),
+            )
+            .map_err(UnsupportedModel::chat_template);
+            match chat {
+                Ok(chat) => Ok((family, interpreted, chat)),
+                Err(error) => Err(vec![error]),
+            }
+        }
+        HeaderBundle::Refused {
+            mut refusals,
+            bundle,
+        } => {
+            if let Some(bundle) = bundle {
+                if let Err(error) = stage_timer::time_stage(
+                    |t, ns| t.chat_inspect_ns += ns,
+                    || bundle.inspect_cached(),
+                ) {
+                    refusals.push(UnsupportedModel::chat_template(error));
+                }
+            }
+            Err(refusals)
+        }
+    }
+}
+
+/// How much of a GGUF header a judgment has: all of it through its tensor
+/// directory, or only its leading metadata entries (a prefix that ends
+/// before the tokenizer's arrays, say).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderExtent {
+    Whole,
+    Leading,
+}
+
+/// Why no file with `target`'s header can run, whatever its weight types
+/// and wherever it runs: the refusals of the header interpretation an
+/// assessment admits a target by, without its weight encodings, a projector,
+/// a drafter or a device. With the `Whole` header that is the family's
+/// interpretation, the tokenizer and the chat templates. With `Leading`
+/// metadata only, it is what those entries settle by themselves: the
+/// architecture and the tokenizer scheme and flags they declare. Entries a
+/// prefix doesn't reach refuse nothing, so it never refuses what the whole
+/// header would admit. `None` when nothing is refused.
+pub fn header_refusal(target: &Directory, extent: HeaderExtent) -> Option<UnsupportedModel> {
+    let refusals = match extent {
+        HeaderExtent::Whole => {
+            let identity = PackageIdentity {
+                target: ArtifactIdentity([0; 32]),
+                projector: None,
+            };
+            interpret_header(target, None, identity, "header").err()?
+        }
+        HeaderExtent::Leading => {
+            let tokenizer = match gguf_tokenizer_vocabulary(&TokenizerPayload::from_directory(target)) {
+                Err(error @ TokenizerError::Unsupported(_)) => Some(UnsupportedModel::from(error)),
+                Ok(_) | Err(TokenizerError::Invalid(_)) => None,
+            };
+            crate::families::recognize(target)
+                .err()
+                .into_iter()
+                .chain(tokenizer)
+                .collect()
+        }
+    };
+    UnsupportedModel::union(refusals)
+}
+
+/// The package's drafter: its separate draft bound against the target
+/// definition (its weight encodings and binding checked together), or the
+/// target's own draft head. A plain package drafts with nothing; a method
+/// that needs a drafter the package does not have is rejected.
+fn admit_drafter(
+    package: &ModelPackagePaths,
+    source: &dyn HeaderSource,
+    headers: &mut PackageHeaders,
+    prefetched: Option<PrefetchedDraft>,
+    family: &dyn ModelFamily,
+    definition: &ModelDefinition,
+    layout: Layout,
+) -> Result<DrafterAdmission, ModelAssessmentError> {
+    let rejected =
+        |detail: &str| Ok(DrafterAdmission::Rejected(UnsupportedModel::mismatch(detail)));
+    let Some(path) = &package.draft else {
+        return match package.method {
+            ModelMethod::Plain => Ok(DrafterAdmission::None),
+            ModelMethod::Auto | ModelMethod::Mtp if definition.head.is_some() => {
+                Ok(DrafterAdmission::Candidate {
+                    definition: Box::new(definition.clone()),
+                    method: ModelMethod::Mtp,
+                })
+            }
+            ModelMethod::Auto => Ok(DrafterAdmission::None),
+            ModelMethod::Mtp => rejected("MTP was requested but the target has no draft head"),
+            ModelMethod::DFlash
+            | ModelMethod::DSpark
+            | ModelMethod::DFlash2
+            | ModelMethod::LiLiCorr => {
+                rejected("a separate-draft method was requested but the package has no draft")
+            }
+        };
+    };
+    if package.method == ModelMethod::Plain {
+        return Ok(DrafterAdmission::None);
+    }
+    let weight_refusal = match prefetched {
+        Some(Ok((directory, files, weight_refusal))) => {
+            match headers.add_preopened_draft(path, directory, files) {
+                Ok(()) => weight_refusal,
+                Err(error) => match artifact_refusal(&error) {
+                    Some(unsupported) => return Ok(DrafterAdmission::Rejected(unsupported)),
+                    None => return Err(ModelAssessmentError::Artifact(error)),
+                },
+            }
+        }
+        Some(Err(error)) => match artifact_refusal(&error) {
+            Some(unsupported) => return Ok(DrafterAdmission::Rejected(unsupported)),
+            None => return Err(ModelAssessmentError::Artifact(error)),
+        },
+        None => {
+            match headers.add_draft_from(path, source) {
+                Ok(()) => {}
+                Err(error) => match artifact_refusal(&error) {
+                    Some(unsupported) => return Ok(DrafterAdmission::Rejected(unsupported)),
+                    None => return Err(ModelAssessmentError::Artifact(error)),
+                },
+            }
+            let draft = headers.draft().expect("the draft component was just added");
+            unsupported_weights(&draft.tensors, Residency::Packed, layout)
+        }
+    };
+    let draft = headers.draft().expect("the draft component was just added");
+    let mut refusals = Vec::new();
+    refusals.extend(weight_refusal);
+    let bound = bind_draft(family, definition.clone(), Some(draft));
+    refusals.extend(bound.draft_unavailable.map(|reason| reason.unsupported()));
+    if let Some(unsupported) = UnsupportedModel::union(refusals) {
+        return Ok(DrafterAdmission::Rejected(unsupported));
+    }
+    // An unspecified method drafts with whatever the draft bound as: a
+    // separate block drafter, or a draft head.
+    let method = match package.method {
+        ModelMethod::Auto if bound.definition.draft.is_none() => ModelMethod::Mtp,
+        method => method,
+    };
+    Ok(DrafterAdmission::Candidate {
+        definition: Box::new(bound.definition),
+        method,
+    })
+}
+
+/// How a stored component's tensors are held: packed in the backend's resident
+/// layout (`Packed`), or a projector component (`Projector`) whose quantized
+/// linear matrices stay packed when admitted and whose remaining roles
+/// dequantize on the host into a dense form.
+#[derive(Clone, Copy)]
+enum Residency {
+    Packed,
+    Projector,
+}
+
+/// Every tensor of a component (`tensors`) whose stored encoding has no
+/// import here, counted per GGML type: the same classification weight
+/// planning applies ([`stored_weights`], each weight with its scales and
+/// a grid companion with its weight, then [`scaled_source_element`] and,
+/// for a packed one, [`held_storage`] in `layout`), so a
+/// type added to them is admitted here with no other change.
+fn unsupported_weights(
+    tensors: &[TensorDescriptor],
+    residency: Residency,
+    layout: Layout,
+) -> Option<UnsupportedModel> {
+    let mut counts = BTreeMap::<&'static str, u32>::new();
+    for (tensor, scales) in stored_weights(tensors) {
+        let width = tensor.shape.last().copied().unwrap_or(1);
+        // A weight whose scales are read nowhere is imported nowhere.
+        let imported = scales.is_some_and(|scales| match residency {
+            // Every encoding with a resident element has a W4A16 one.
+            Residency::Packed => held_storage(
+                tensor.encoding,
+                scales,
+                width,
+                ScaledActivations::Rounded,
+                DType::F32,
+                layout,
+            )
+            .is_some(),
+            Residency::Projector => {
+                scaled_source_element(tensor.encoding, scales, width).is_some()
+            }
+        });
+        if !imported {
+            *counts.entry(tensor.encoding.ggml_name()).or_default() += 1;
+        }
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let reason = UnsupportedReason::WeightTypes {
+        types: counts
+            .into_iter()
+            .map(|(ggml_type, tensor_count)| WeightTypeCount {
+                ggml_type: ggml_type.to_owned(),
+                tensor_count,
+            })
+            .collect(),
+    };
+    let detail = format!(
+        "{reason} have no import into the `{}` layout",
+        layout.as_str()
+    );
+    Some(UnsupportedModel::reason(reason, detail))
+}

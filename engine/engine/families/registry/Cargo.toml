@@ -1,0 +1,23 @@
+[package]
+name = "perchcore-family-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-family-contracts = { path = "../contracts" }
+perchcore-family-deepseek41 = { path = "../deepseek41" }
+perchcore-family-ergo = { path = "../ergo" }
+perchcore-family-gemma4 = { path = "../gemma4" }
+perchcore-family-glm5next = { path = "../glm5next" }
+perchcore-family-inkling2 = { path = "../inkling2" }
+perchcore-family-lfm2 = { path = "../lfm2" }
+perchcore-family-llama = { path = "../llama" }
+perchcore-family-muse-glimmer = { path = "../muse_glimmer" }
+perchcore-family-nemochonk = { path = "../nemochonk" }
+perchcore-family-nemotron-h = { path = "../nemotron_h" }
+perchcore-family-qwen35 = { path = "../qwen35" }
+perchcore-family-qwen4exp = { path = "../qwen4exp" }
+
+[lints]
+workspace = true

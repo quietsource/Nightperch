@@ -1,0 +1,12 @@
+[package]
+name = "perchcore-batching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+perchcore-family-contracts = { path = "../families/contracts" }
+perchcore-state = { path = "../state" }
+
+[lints]
+workspace = true

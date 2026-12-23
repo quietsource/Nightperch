@@ -1,0 +1,396 @@
+//! SQLite persistence. Nothing the user says is ever deleted by the engine:
+//! messages are an append-only log, indexed for full-text + vector recall.
+use crate::{data, memory};
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Approval { #[default] Ask, Auto }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Perms {
+    pub read: bool,
+    pub write: bool,
+    pub shell: bool,
+    pub browser: bool,
+    pub computer: bool,
+    #[serde(default)]
+    pub mcp: bool,
+    pub approval: Approval,
+}
+impl Perms {
+    pub fn workspace_default() -> Self {
+        Perms { read: true, write: true, shell: true, browser: false, computer: false, mcp: true, approval: Approval::Ask }
+    }
+    pub fn free_default() -> Self {
+        Perms { read: false, write: false, shell: false, browser: false, computer: false, mcp: false, approval: Approval::Ask }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub cfg: crate::cfg::ModelCfg,
+    pub model_cfgs: std::collections::HashMap<String, crate::cfg::ModelCfg>,
+    pub system_prompt: String,
+    pub active_model: Option<String>,
+    pub backend: String,
+    pub free_perms: Perms,
+    pub auto_runtime: bool,
+    /// Nightperch Engine: always leave 3 GB of system RAM free.
+    pub ram_buffer: bool, pub full_code: bool, pub monitor: bool,
+    /// closing the window leaves the app running in the tray
+    pub tray_close: bool,
+    /// system-wide shortcut that calls the app up (see `tray::HOTKEYS`)
+    pub hotkey: String,
+    /// reasoning effort for models that think: auto | off | low | medium | high
+    pub reasoning: String,
+    /// models that have been observed emitting reasoning
+    pub think_seen: Vec<String>,
+    /// saved OpenAI/Anthropic-compatible API endpoints
+    pub endpoints: Vec<crate::llm::Endpoint>,
+    /// (endpoint id, model id) when a remote model is the active engine
+    pub active_remote: Option<(String, String)>,
+    /// per local model file: which engine runs it (`nightperch` or `llama`); unset = automatic
+    pub engine_pref: std::collections::HashMap<String, String>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            cfg: Default::default(), model_cfgs: Default::default(),
+            system_prompt: "You are Nightperch, a precise, warm and capable local AI assistant. Be direct, think carefully, and prefer concrete answers over filler.".into(),
+            tray_close: true, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(),
+        }
+    }
+}
+impl Settings {
+    /// Effective configuration for a model: its own overrides, else the defaults.
+    pub fn cfg_for(&self, model: Option<&str>) -> crate::cfg::ModelCfg {
+        model.and_then(|m| self.model_cfgs.get(m)).cloned().unwrap_or_else(|| self.cfg.clone())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    pub color: usize,
+    pub perms: Perms,
+}
+#[derive(Clone, Debug)]
+pub struct Conversation {
+    pub id: String,
+    pub ws_id: Option<String>,
+    pub title: String,
+    pub updated: i64,
+    pub summary: String,
+    pub summarized_upto: i64,
+    pub pinned: bool,
+}
+#[derive(Clone, Debug)]
+pub struct Msg {
+    pub id: i64,
+    pub conv_id: String,
+    pub role: String, // user | assistant | tool
+    pub content: String,
+    pub created: i64,
+}
+#[derive(Clone, Debug)]
+pub struct Fact {
+    pub id: i64,
+    pub scope: String, // global | workspace | conversation
+    pub scope_id: String,
+    pub text: String,
+    pub created: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Skill { pub id: String, pub name: String, pub description: String, pub instructions: String, pub scope: String, pub source: String, pub uses: i64, pub enabled: bool }
+#[derive(Clone, Debug)]
+pub struct McpServer { pub id: String, pub name: String, pub transport: String, pub command: String, pub args: String, pub env: String, pub url: String, pub enabled: bool }
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    pub fn open() -> Result<Self> {
+        let conn = Connection::open(data::db_path())?;
+        // a second window writing at the same moment should wait, not lose the write
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+             CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, name TEXT, root TEXT, color INTEGER, perms TEXT, created INTEGER);
+             CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, ws_id TEXT, title TEXT, created INTEGER, updated INTEGER,
+                 summary TEXT DEFAULT '', summarized_upto INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id TEXT, role TEXT, content TEXT, created INTEGER, emb BLOB);
+             CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conv_id, id);
+             CREATE VIRTUAL TABLE IF NOT EXISTS msg_fts USING fts5(content, tokenize='porter unicode61');
+             CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT, scope_id TEXT, text TEXT, created INTEGER, emb BLOB);
+             CREATE TABLE IF NOT EXISTS skills(id TEXT PRIMARY KEY, name TEXT UNIQUE, description TEXT, instructions TEXT, scope TEXT, source TEXT, uses INTEGER DEFAULT 0, created INTEGER, enabled INTEGER DEFAULT 1, emb BLOB);
+             CREATE TABLE IF NOT EXISTS mcp_servers(id TEXT PRIMARY KEY, name TEXT, transport TEXT, command TEXT, args TEXT, env TEXT, url TEXT, enabled INTEGER DEFAULT 1);
+             CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+             CREATE TABLE IF NOT EXISTS nemb(id INTEGER PRIMARY KEY, v BLOB);",
+        )?;
+        // added after the first release; fails harmlessly once the column exists
+        let _ = conn.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
+        // saved values that carry the app's old name, Cypher
+        conn.execute("UPDATE kv SET v = replace(replace(replace(replace(v, '\"cypher-engine\"', '\"nightperch-engine\"'), '\"cypher:', '\"nightperch:'), ':\"cypher\"', ':\"nightperch\"'), 'You are Cypher,', 'You are Nightperch,') WHERE k = 'settings' AND (v LIKE '%cypher%')", [])?;
+        Ok(Store { conn: Arc::new(Mutex::new(conn)) })
+    }
+
+    // ---- settings -------------------------------------------------------
+    pub fn settings(&self) -> Settings {
+        let c = self.conn.lock().unwrap();
+        let Some(raw) = c.query_row("SELECT v FROM kv WHERE k='settings'", [], |r| r.get::<_, String>(0)).optional().ok().flatten() else { return Settings::default() };
+        serde_json::from_str(&raw).unwrap_or_else(|_| {
+            // never let unreadable settings (and their saved endpoints) be silently overwritten
+            let _ = c.execute("INSERT OR REPLACE INTO kv(k,v) VALUES('settings.broken',?1)", params![raw]);
+            Settings::default()
+        })
+    }
+    pub fn save_settings(&self, s: &Settings) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("INSERT OR REPLACE INTO kv(k,v) VALUES('settings',?1)", params![serde_json::to_string(s).unwrap()]);
+    }
+
+    // ---- workspaces -----------------------------------------------------
+    pub fn workspaces(&self) -> Vec<Workspace> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id,name,root,color,perms FROM workspaces ORDER BY created").unwrap();
+        st.query_map([], |r| {
+            let perms: String = r.get(4)?;
+            Ok(Workspace {
+                id: r.get(0)?, name: r.get(1)?, root: r.get(2)?, color: r.get::<_, i64>(3)? as usize,
+                perms: serde_json::from_str(&perms).unwrap_or_else(|_| Perms::workspace_default()),
+            })
+        }).unwrap().filter_map(|x| x.ok()).collect()
+    }
+    pub fn add_workspace(&self, name: &str, root: &str, color: usize) -> Workspace {
+        let w = Workspace { id: data::new_id(), name: name.into(), root: root.into(), color, perms: Perms::workspace_default() };
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("INSERT INTO workspaces VALUES(?1,?2,?3,?4,?5,?6)",
+            params![w.id, w.name, w.root, w.color as i64, serde_json::to_string(&w.perms).unwrap(), data::now()]);
+        w
+    }
+    pub fn save_workspace_perms(&self, id: &str, p: &Perms) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE workspaces SET perms=?2 WHERE id=?1", params![id, serde_json::to_string(p).unwrap()]);
+    }
+    pub fn rename_workspace(&self, id: &str, name: &str) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE workspaces SET name=?2 WHERE id=?1", params![id, name]);
+    }
+    /// Removing a workspace never destroys chats: they become free chats.
+    pub fn remove_workspace(&self, id: &str) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE conversations SET ws_id=NULL WHERE ws_id=?1", params![id]);
+        let _ = c.execute("DELETE FROM workspaces WHERE id=?1", params![id]);
+        let _ = c.execute("DELETE FROM facts WHERE scope='workspace' AND scope_id=?1", params![id]);
+    }
+
+    // ---- conversations --------------------------------------------------
+    pub fn conversations(&self) -> Vec<Conversation> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id,ws_id,title,updated,summary,summarized_upto,pinned FROM conversations ORDER BY updated DESC").unwrap();
+        st.query_map([], |r| Ok(Conversation {
+            id: r.get(0)?, ws_id: r.get(1)?, title: r.get(2)?, updated: r.get(3)?, summary: r.get(4)?, summarized_upto: r.get(5)?, pinned: r.get(6)?,
+        })).unwrap().filter_map(|x| x.ok()).collect()
+    }
+    pub fn new_conversation(&self, ws_id: Option<&str>) -> Conversation {
+        let cv = Conversation { id: data::new_id(), ws_id: ws_id.map(|s| s.into()), title: "New conversation".into(), updated: data::now(), summary: String::new(), summarized_upto: 0, pinned: false };
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("INSERT INTO conversations(id,ws_id,title,created,updated) VALUES(?1,?2,?3,?4,?4)", params![cv.id, cv.ws_id, cv.title, cv.updated]);
+        cv
+    }
+    pub fn pin_conversation(&self, id: &str, on: bool) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE conversations SET pinned=?2 WHERE id=?1", params![id, on]);
+    }
+    pub fn rename_conversation(&self, id: &str, title: &str) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE conversations SET title=?2 WHERE id=?1", params![id, title]);
+    }
+    pub fn move_conversation(&self, id: &str, ws_id: Option<&str>) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE conversations SET ws_id=?2 WHERE id=?1", params![id, ws_id]);
+    }
+    pub fn delete_conversation(&self, id: &str) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("DELETE FROM msg_fts WHERE rowid IN (SELECT id FROM messages WHERE conv_id=?1)", params![id]);
+        let _ = c.execute("DELETE FROM nemb WHERE id IN (SELECT id FROM messages WHERE conv_id=?1)", params![id]);
+        let _ = c.execute("DELETE FROM kv WHERE k IN (SELECT 'stat:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'rc:'||id FROM messages WHERE conv_id=?1) OR k IN ('ep:'||?1, 'todos:'||?1)", params![id]);
+        let _ = c.execute("DELETE FROM messages WHERE conv_id=?1", params![id]);
+        let _ = c.execute("DELETE FROM facts WHERE scope='conversation' AND scope_id=?1", params![id]);
+        let _ = c.execute("DELETE FROM conversations WHERE id=?1", params![id]);
+    }
+    pub fn set_summary(&self, id: &str, summary: &str, upto: i64) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE conversations SET summary=?2, summarized_upto=?3 WHERE id=?1", params![id, summary, upto]);
+    }
+
+    // ---- messages -------------------------------------------------------
+    pub fn messages(&self, conv: &str) -> Vec<Msg> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id,conv_id,role,content,created FROM messages WHERE conv_id=?1 ORDER BY id").unwrap();
+        st.query_map(params![conv], |r| Ok(Msg { id: r.get(0)?, conv_id: r.get(1)?, role: r.get(2)?, content: r.get(3)?, created: r.get(4)? }))
+            .unwrap().filter_map(|x| x.ok()).collect()
+    }
+    pub fn add_message(&self, conv: &str, role: &str, content: &str) -> Msg {
+        let now = data::now();
+        let emb = memory::to_blob(&memory::embed(content));
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("INSERT INTO messages(conv_id,role,content,created,emb) VALUES(?1,?2,?3,?4,?5)", params![conv, role, content, now, emb]);
+        let id = c.last_insert_rowid();
+        let _ = c.execute("INSERT INTO msg_fts(rowid,content) VALUES(?1,?2)", params![id, content]);
+        let _ = c.execute("UPDATE conversations SET updated=?2 WHERE id=?1", params![conv, now]);
+        drop(c);
+        crate::neural::wake();
+        Msg { id, conv_id: conv.into(), role: role.into(), content: content.into(), created: now }
+    }
+    pub fn update_message(&self, id: i64, content: &str) {
+        let emb = memory::to_blob(&memory::embed(content));
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE messages SET content=?2, emb=?3 WHERE id=?1", params![id, content, emb]);
+        let _ = c.execute("DELETE FROM msg_fts WHERE rowid=?1", params![id]);
+        let _ = c.execute("INSERT INTO msg_fts(rowid,content) VALUES(?1,?2)", params![id, content]);
+    }
+    /// Remove a message and everything after it in the conversation (rewind / regenerate).
+    pub fn delete_from(&self, conv: &str, id: i64) {
+        let c = self.conn.lock().unwrap();
+        let ids: Vec<i64> = c.prepare("SELECT id FROM messages WHERE conv_id=?1 AND id>=?2").and_then(|mut st| st.query_map(params![conv, id], |r| r.get(0)).map(|it| it.filter_map(|x| x.ok()).collect())).unwrap_or_default();
+        for i in &ids {
+            let _ = c.execute("DELETE FROM msg_fts WHERE rowid=?1", params![i]);
+            let _ = c.execute("DELETE FROM nemb WHERE id=?1", params![i]);
+            let _ = c.execute("DELETE FROM kv WHERE k=?1", params![format!("stat:{i}")]);
+        }
+        let _ = c.execute("DELETE FROM messages WHERE conv_id=?1 AND id>=?2", params![conv, id]);
+        // the rolling summary may mention deleted turns: drop it, it is rebuilt from the log
+        let _ = c.execute("UPDATE conversations SET summary='', summarized_upto=0 WHERE id=?1 AND summarized_upto>=?2", params![conv, id]);
+    }
+    pub fn kv_get(&self, k: &str) -> Option<String> { self.conn.lock().unwrap().query_row("SELECT v FROM kv WHERE k=?1", params![k], |r| r.get(0)).optional().ok().flatten() }
+    pub fn kv_set(&self, k: &str, v: &str) { let _ = self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?1,?2)", params![k, v]); }
+    pub fn message_count(&self) -> i64 {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// BM25 candidates over a set of conversations (ids already scoped by caller).
+    pub fn fts_search(&self, query: &str, conv_ids: &[String], before_id: i64, limit: usize) -> Vec<(i64, f64)> {
+        let q = memory::fts_query(query);
+        if q.is_empty() || conv_ids.is_empty() { return vec![]; }
+        let c = self.conn.lock().unwrap();
+        let ph = (0..conv_ids.len()).map(|i| format!("?{}", i + 3)).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT m.id, bm25(msg_fts) FROM msg_fts JOIN messages m ON m.id=msg_fts.rowid
+             WHERE msg_fts MATCH ?1 AND m.conv_id IN ({ph}) AND m.id < ?2 ORDER BY bm25(msg_fts) LIMIT {limit}");
+        let mut st = match c.prepare(&sql) { Ok(s) => s, Err(_) => return vec![] };
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(q), Box::new(before_id)];
+        for id in conv_ids { args.push(Box::new(id.clone())); }
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        st.query_map(refs.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))
+            .map(|it| it.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+    }
+    /// All (id, embedding) pairs in scope older than `before_id`, for cosine ranking.
+    pub fn embeddings(&self, conv_ids: &[String], before_id: i64) -> Vec<(i64, Vec<f32>)> {
+        if conv_ids.is_empty() { return vec![]; }
+        let c = self.conn.lock().unwrap();
+        let ph = conv_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id, emb FROM messages WHERE id < ?1 AND role != 'tool' AND emb IS NOT NULL AND conv_id IN ({ph})");
+        let mut st = match c.prepare(&sql) { Ok(s) => s, Err(_) => return vec![] };
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(before_id)];
+        for id in conv_ids { args.push(Box::new(id.clone())); }
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        st.query_map(refs.as_slice(), |r| Ok((r.get::<_, i64>(0)?, memory::from_blob(&r.get::<_, Vec<u8>>(1)?))))
+            .map(|it| it.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+    }
+    // ---- semantic (neural) vectors --------------------------------------
+    pub fn missing_nemb(&self, limit: usize) -> Vec<(i64, String)> {
+        let c = self.conn.lock().unwrap();
+        let mut st = match c.prepare("SELECT m.id, m.content FROM messages m LEFT JOIN nemb n ON n.id=m.id WHERE n.id IS NULL AND m.role != 'tool' ORDER BY m.id DESC LIMIT ?1") { Ok(s) => s, Err(_) => return vec![] };
+        st.query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+    }
+    pub fn set_nemb(&self, id: i64, v: &[f32]) { let _ = self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO nemb(id,v) VALUES(?1,?2)", params![id, memory::to_blob(v)]); }
+    pub fn nemb_counts(&self) -> (i64, i64) {
+        let c = self.conn.lock().unwrap();
+        let done = c.query_row("SELECT COUNT(*) FROM nemb", [], |r| r.get(0)).unwrap_or(0);
+        let total = c.query_row("SELECT COUNT(*) FROM messages WHERE role != 'tool'", [], |r| r.get(0)).unwrap_or(0);
+        (done, total)
+    }
+    pub fn nvecs(&self, conv_ids: &[String]) -> Vec<(i64, Vec<f32>)> {
+        if conv_ids.is_empty() { return vec![]; }
+        let c = self.conn.lock().unwrap();
+        let ph = conv_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT n.id, n.v FROM nemb n JOIN messages m ON m.id=n.id WHERE m.conv_id IN ({ph})");
+        let mut st = match c.prepare(&sql) { Ok(s) => s, Err(_) => return vec![] };
+        let refs: Vec<&dyn rusqlite::ToSql> = conv_ids.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
+        st.query_map(refs.as_slice(), |r| Ok((r.get::<_, i64>(0)?, memory::from_blob(&r.get::<_, Vec<u8>>(1)?)))).map(|it| it.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+    }
+    pub fn message_by_id(&self, id: i64) -> Option<Msg> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT id,conv_id,role,content,created FROM messages WHERE id=?1", params![id], |r|
+            Ok(Msg { id: r.get(0)?, conv_id: r.get(1)?, role: r.get(2)?, content: r.get(3)?, created: r.get(4)? })).optional().ok().flatten()
+    }
+
+    // ---- facts ----------------------------------------------------------
+    pub fn add_fact(&self, scope: &str, scope_id: &str, text: &str) -> bool {
+        let c = self.conn.lock().unwrap();
+        let dup: Option<i64> = c.query_row("SELECT id FROM facts WHERE scope=?1 AND scope_id=?2 AND lower(text)=lower(?3)", params![scope, scope_id, text], |r| r.get(0)).optional().ok().flatten();
+        if dup.is_some() { return false; }
+        let emb = memory::to_blob(&memory::embed(text));
+        c.execute("INSERT INTO facts(scope,scope_id,text,created,emb) VALUES(?1,?2,?3,?4,?5)", params![scope, scope_id, text, data::now(), emb]).is_ok()
+    }
+    pub fn delete_fact(&self, id: i64) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("DELETE FROM facts WHERE id=?1", params![id]);
+    }
+    pub fn facts_for(&self, ws: Option<&str>, conv: &str) -> Vec<Fact> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id,scope,scope_id,text,created FROM facts
+            WHERE scope='global' OR (scope='workspace' AND scope_id=?1) OR (scope='conversation' AND scope_id=?2) ORDER BY id").unwrap();
+        st.query_map(params![ws.unwrap_or(""), conv], |r| Ok(Fact { id: r.get(0)?, scope: r.get(1)?, scope_id: r.get(2)?, text: r.get(3)?, created: r.get(4)? }))
+            .unwrap().filter_map(|x| x.ok()).collect()
+    }
+    pub fn all_facts(&self) -> Vec<Fact> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id,scope,scope_id,text,created FROM facts ORDER BY id DESC").unwrap();
+        st.query_map([], |r| Ok(Fact { id: r.get(0)?, scope: r.get(1)?, scope_id: r.get(2)?, text: r.get(3)?, created: r.get(4)? }))
+            .unwrap().filter_map(|x| x.ok()).collect()
+    }
+
+    // ---- skills ---------------------------------------------------------
+    pub fn skills(&self) -> Vec<Skill> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id,name,description,instructions,scope,source,uses,enabled FROM skills ORDER BY name").unwrap();
+        st.query_map([], |r| Ok(Skill { id: r.get(0)?, name: r.get(1)?, description: r.get(2)?, instructions: r.get(3)?, scope: r.get(4)?, source: r.get(5)?, uses: r.get(6)?, enabled: r.get::<_, i64>(7)? != 0 }))
+            .unwrap().filter_map(|x| x.ok()).collect()
+    }
+    /// Insert or update by (case-insensitive) name. Returns true when it replaced an existing skill.
+    pub fn upsert_skill(&self, name: &str, description: &str, instructions: &str, scope: &str, source: &str) -> bool {
+        let emb = memory::to_blob(&memory::embed(&format!("{name} {description} {instructions}")));
+        let c = self.conn.lock().unwrap();
+        let ex: Option<String> = c.query_row("SELECT id FROM skills WHERE lower(name)=lower(?1)", params![name], |r| r.get(0)).optional().ok().flatten();
+        match ex {
+            Some(id) => { let _ = c.execute("UPDATE skills SET description=?2, instructions=?3, scope=?4, emb=?5 WHERE id=?1", params![id, description, instructions, scope, emb]); true }
+            None => { let _ = c.execute("INSERT INTO skills(id,name,description,instructions,scope,source,created,emb) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![data::new_id(), name, description, instructions, scope, source, data::now(), emb]); false }
+        }
+    }
+    pub fn delete_skill(&self, id: &str) { let _ = self.conn.lock().unwrap().execute("DELETE FROM skills WHERE id=?1", params![id]); }
+    pub fn set_skill_enabled(&self, id: &str, on: bool) { let _ = self.conn.lock().unwrap().execute("UPDATE skills SET enabled=?2 WHERE id=?1", params![id, on as i64]); }
+    pub fn bump_skill(&self, name: &str) { let _ = self.conn.lock().unwrap().execute("UPDATE skills SET uses=uses+1 WHERE lower(name)=lower(?1)", params![name]); }
+    // ---- MCP servers ----------------------------------------------------
+    pub fn mcp_servers(&self) -> Vec<McpServer> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id,name,transport,command,args,env,url,enabled FROM mcp_servers ORDER BY name").unwrap();
+        st.query_map([], |r| Ok(McpServer { id: r.get(0)?, name: r.get(1)?, transport: r.get(2)?, command: r.get(3)?, args: r.get(4)?, env: r.get(5)?, url: r.get(6)?, enabled: r.get::<_, i64>(7)? != 0 }))
+            .unwrap().filter_map(|x| x.ok()).collect()
+    }
+    pub fn save_mcp(&self, s: &McpServer) {
+        let _ = self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO mcp_servers VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![s.id, s.name, s.transport, s.command, s.args, s.env, s.url, s.enabled as i64]);
+    }
+    pub fn delete_mcp(&self, id: &str) { let _ = self.conn.lock().unwrap().execute("DELETE FROM mcp_servers WHERE id=?1", params![id]); }
+}

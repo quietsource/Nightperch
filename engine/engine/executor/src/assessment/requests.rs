@@ -1,0 +1,809 @@
+//! Point requests: what a
+//! consumer asks the measurement job to measure, keyed by what its points
+//! depend on, kept beside the records in the kernel cache, and measured by
+//! the job in the order of who waits on them ([`measure`]).
+//!
+//! - **A request** ([`PointRequest`]) names points by their dependencies
+//!   beside the executor. Its points are measured once their records exist;
+//!   a request whose points all have records is satisfied, and is forgotten
+//!   as it is next read ([`PointRequests::outstanding`]).
+//! - **Assessment's standing requests** ([`standing`]): the figures every
+//!   estimate is made from, fixed per backend and of no model: what its
+//!   graphs hold ([`PointRequest::GraphCost`]), the executor's costs
+//!   ([`PointRequest::Costs`]), whose required figures every load waits on,
+//!   then the model store's read line ([`PointRequest::Storage`]), the
+//!   device's convert at its reference form ([`PointRequest::Convert`]) on
+//!   unified memory where the bank places, or the host memory's line
+//!   ([`PointRequest::HostMemory`]) and a CPU site's lines at its reference
+//!   form ([`PointRequest::CpuSite`]) where a bank has a host tier (a
+//!   discrete device), which a streamed load's bank is priced by, then the
+//!   rest of the walk. They are measured first, whatever a load asks: their
+//!   samples share [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) of sampling among them alone
+//!   ([`JobDeadlines`]), so no load moves them later or earlier, and
+//!   a point of them the job's time does not reach is left unrecorded for
+//!   the next job, never priced: what is recorded of a figure never follows
+//!   from how busy the host was.
+//! - **The machine's line** (`line_outstanding`, with the `machine-line`
+//!   feature): what the hardware itself reaches, which floors are judged
+//!   against, is a development measurement. Nothing in loading, planning or
+//!   serving reads it, so no standing request asks for it and no job of the
+//!   runtime measures it: a tool asks for it, in a job of its own.
+//! - **Who waits** ([`Waiter`]): a load serving with a runtime decision
+//!   pending on a request (its sites, moves, converts, tier copies and
+//!   volumes) touches it when it loads and each time it prices again, so
+//!   the load that touched last (the resident one) is measured for next,
+//!   its requests in the order it lists them. A load's requests are its
+//!   runtime's: none enters assessment, which waits on its standing
+//!   requests alone.
+//! - **The job** ([`measure`]) measures the outstanding requests in that
+//!   order: assessment's standing points, each sampling for its part of
+//!   what is left of [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) beside the fewest passes
+//!   forecast of those after it; then the loads', each sampling for an
+//!   equal part of what is left of the job's time. It begins points until
+//!   its time ends, each begun timed to its end, and the next job resumes
+//!   the rest from the records stored. No load measures, and no load waits
+//!   on the job.
+
+use super::executor_costs::{executor_identity, walk_points, CostWalk, ExecutorCostsError, Measurement, ProgramSet, Visit, Walks, Whose};
+use super::streaming_costs::{CpuCosts, CpuForm, ConvertCosts, ConvertForm, MemoryCosts, StorageCosts, TierCopyCosts, GraphMemory, StoredVolume, VolumeCosts};
+use super::Priced;
+use crate::native::SiteForm;
+use crate::planning::BankBinding;
+use perchcore_kernels::constants::VERIFY_ROWS;
+use seismic::measure::{Attempt, JsonFileStore, Reason, Record, RecordStore, StoreError, Timing};
+use seismic::{DeviceTopology, Executor, Identity, Measurer, PointKey};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// What a consumer can ask the measurement job for, beside the executor
+/// every request is keyed by.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PointRequest {
+    /// A streamed layer's CPU site (`SiteRequest`): its admission by the
+    /// precision system, then its pool and lines (`CpuCosts`). Until both
+    /// are stored the site serves nothing.
+    Site(SiteRequest),
+    /// A CPU site's pool and lines at its form, admitted by nothing
+    /// (`CpuCosts`): a standing request at the reference form
+    /// (`CpuForm::reference`) where a bank can have a host tier, every
+    /// streamed estimate's sited misses.
+    CpuSite(CpuForm),
+    /// The executor's cost walk (`ExecutorCosts`), to its required figures
+    /// or whole ([`CostWalk`]): standing requests, every estimate's input.
+    Costs(CostWalk),
+    /// The read line of the volume `directory` lies on (`StorageCosts`): a
+    /// standing request, every streamed estimate's file reads.
+    Storage { directory: std::path::PathBuf },
+    /// A bank group's convert ceiling at its record form (`ConvertCosts`); a
+    /// standing request at the reference form (`ConvertForm::reference`),
+    /// every streamed estimate's landing.
+    Convert(ConvertForm),
+    /// The host memory's read line with `readers` threads reading at once
+    /// (`MemoryCosts`): a host tier's record read from host memory, a
+    /// standing request where a bank can have one.
+    HostMemory { readers: u64 },
+    /// The blocks a host tier's copy takes over the link (`TierCopyCosts`).
+    TierCopy,
+    /// What the executor's recorded graphs hold (`GraphMemory`): a standing
+    /// request, every fit's graphs, priced at its backend's bound
+    /// (`seismic::unmeasured_graph_cost`) until it is recorded.
+    GraphCost,
+    /// The machine's line (`MachineLine`): device memory's stream rate and
+    /// each operand's arithmetic peak, which floors are judged against and
+    /// nothing prices. A tool asks for it (`line_outstanding`); no standing
+    /// request does.
+    #[cfg(feature = "machine-line")]
+    Line,
+    /// How the volume `file` lies on is read, for the urgent request of
+    /// `records` records of `parts` where a step waits on it (`VolumeCosts`).
+    Volume { file: std::path::PathBuf, urgent: Option<(Vec<u64>, u64)> },
+}
+
+impl PointRequest {
+    /// Whether this standing request is background refinement (`CostWalk::Whole`)
+    /// rather than a prerequisite that loads block on. Waiting load requests are
+    /// measured ahead of refining requests so loads on external storage volumes
+    /// or needing site/tier/volume figures are never starved behind the whole
+    /// cost walk.
+    pub fn is_refining(&self) -> bool {
+        matches!(self, Self::Costs(CostWalk::Whole))
+    }
+
+    /// Whether a job has anything of the request left to measure on
+    /// `executor` beside `store`'s records: a point of it no record holds.
+    /// A request whose records cannot be derived from otherwise (a walk's
+    /// probe recorded unobtainable, a point recorded so, a store that cannot
+    /// be read) has none: the job's measuring ends there as the derivation
+    /// does. The costs' follows `costs_outstanding`, the first part of the
+    /// walk of the executor's costs ([`super::ExecutorCosts::stored`]) with a
+    /// point no record holds ([`super::StoredCosts::outstanding`]), which its
+    /// caller walks once for whatever else it reads of them.
+    pub fn outstanding(&self, topology: &DeviceTopology, executor: &Executor, store: &dyn RecordStore<PointKey>, costs_outstanding: Option<CostWalk>) -> bool {
+        match self {
+            Self::Costs(part) => costs_outstanding.is_some_and(|first| first <= *part),
+            Self::Storage { directory } => matches!(StorageCosts::priced(topology, executor, directory, store), Priced::Pending(_)),
+            Self::Convert(form) => matches!(ConvertCosts::priced(topology, executor, *form, store), Priced::Pending(_)),
+            Self::HostMemory { readers } => matches!(MemoryCosts::priced(topology, executor, *readers, store), Priced::Pending(_)),
+            Self::TierCopy => matches!(TierCopyCosts::priced(topology, executor, store), Priced::Pending(_)),
+            Self::GraphCost => matches!(GraphMemory::stored(topology, executor, store), Ok(None)),
+            #[cfg(feature = "machine-line")]
+            Self::Line => {
+                use super::line::MachineLineError::{Unrecorded, UnrecordedSweep};
+                matches!(
+                    super::line::MachineLine::stored(topology, executor, store),
+                    Err(Unrecorded { .. } | UnrecordedSweep { .. })
+                )
+            }
+            Self::Site(site) => site.outstanding(topology, executor, store),
+            Self::CpuSite(form) => matches!(CpuCosts::priced(topology, executor, form, store), Priced::Pending(_)),
+            Self::Volume { file, urgent } => {
+                let urgent = VolumeCosts::urgent(urgent);
+                matches!(VolumeCosts::stored(topology, executor, file, urgent.as_ref(), store), Ok(None | Some(StoredVolume::Earlier(_))))
+            }
+        }
+    }
+
+    /// The points the job visits for it.
+    fn points(&self, topology: &DeviceTopology, executor: &Executor) -> Result<usize, ExecutorCostsError> {
+        match self {
+            Self::Costs(part) => walk_points(topology, executor, *part),
+            // Two points each: a line's ends, or a site's admission and its
+            // pool's lines.
+            Self::Storage { .. } | Self::Convert(_) | Self::HostMemory { .. } | Self::TierCopy | Self::Site(_) => Ok(2),
+            // Its pool's lines.
+            Self::CpuSite(_) => Ok(1),
+            // Measured as the job's device opened: nothing to time.
+            Self::GraphCost => Ok(0),
+            // Every configuration of every probe.
+            #[cfg(feature = "machine-line")]
+            Self::Line => super::line::MachineLine::points(topology, executor),
+            // One probe of the volume, its own points its own.
+            Self::Volume { .. } => Ok(1),
+        }
+    }
+
+    /// Peak memory demand across `requests` run sequentially in-process via
+    /// `measure_in_process` on `device`: the elementwise maximum of each
+    /// request's demand, rounded to `device`'s native allocation granularity.
+    pub fn measure_demand(device: &seismic::Device, requests: &[Self]) -> Result<crate::memory::ClaimDemand, ExecutorCostsError> {
+        let granularity = device.native_allocations().granularity.max(1);
+        let mut peak = crate::memory::ClaimDemand::default();
+        for request in requests {
+            let demand = match request {
+                Self::TierCopy => TierCopyCosts::measure_demand(granularity),
+                Self::Convert(form) => form.measure_demand(granularity)?,
+                _ => crate::memory::ClaimDemand::default(),
+            };
+            peak.device = peak.device.max(demand.device);
+            peak.upload = peak.upload.max(demand.upload);
+            peak.shared = peak.shared.max(demand.shared);
+            peak.host = peak.host.max(demand.host);
+            peak.staged = peak.staged.max(demand.staged);
+        }
+        Ok(peak)
+    }
+
+    /// Measure it in the job (`walks`): why its measuring ended before its
+    /// end where no visited point's outcome says, and why a figure could
+    /// not be read outside its points' timings.
+    fn measure(&self, walks: &mut Walks<'_, '_>) -> (Option<ExecutorCostsError>, Vec<ExecutorCostsError>) {
+        match self {
+            Self::Costs(part) => walks.walk(*part),
+            Self::Storage { directory } => (StorageCosts::measure(directory, walks).err().map(|error| ExecutorCostsError::new(error.to_string())), Vec::new()),
+            Self::Convert(form) => (form.measure(walks).err(), Vec::new()),
+            Self::HostMemory { readers } => {
+                MemoryCosts::measure(*readers, walks);
+                (None, Vec::new())
+            }
+            Self::TierCopy => (TierCopyCosts::measure(walks).err(), Vec::new()),
+            Self::GraphCost => (GraphMemory::record(walks.device(), walks.store()).err(), Vec::new()),
+            #[cfg(feature = "machine-line")]
+            Self::Line => (super::line::MachineLine::measure(walks).err(), Vec::new()),
+            Self::Site(site) => (site.measure(walks).err(), Vec::new()),
+            Self::CpuSite(form) => (CpuCosts::measure(walks.charges(), form, walks.store()).err(), Vec::new()),
+            Self::Volume { file, urgent } => {
+                let urgent = VolumeCosts::urgent(urgent);
+                (VolumeCosts::measure(walks.device(), file, urgent.as_ref(), walks.store()).err(), Vec::new())
+            }
+        }
+    }
+}
+
+/// A streamed layer's CPU site as the job admits and prices it: its form
+/// (the records it reads and its extents, `CpuForm`), its tier's records,
+/// the element its arithmetic is held to and the load's numerical
+/// requirement.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SiteRequest {
+    pub(crate) form: CpuForm,
+    pub(crate) tier: u64,
+    pub(crate) activation: seismic::Element,
+    pub(crate) requirement: seismic::NumericalRequirement,
+}
+
+impl SiteRequest {
+    /// The request of `binding`'s site of form `form` under `requirement`.
+    pub(crate) fn of(binding: &BankBinding, form: SiteForm, requirement: seismic::NumericalRequirement) -> Self {
+        Self { form: CpuForm::of(binding, form), tier: binding.tier, activation: form.activation, requirement }
+    }
+
+    /// Digest of the CPU site arithmetic, its reference math, and the compiled
+    /// CPU kernel library — excluding unrelated GPU kernels, planner, and
+    /// executor changes so CPU site admission is not invalidated by them.
+    fn site_admission_build() -> &'static str {
+        static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        BUILD.get_or_init(|| {
+            crate::kernel_cache::TuningCacheKey::of(&format!(
+                "cpu-site-admission\ncpu-kernels {}\nsite {}\nqualification {}",
+                perchcore_kernels::routed_expand::cpu_native::KERNELS.digest,
+                include_str!("../experts/site.rs"),
+                include_str!("../native/qualification/site.rs"),
+            ))
+            .as_str()
+            .to_owned()
+        })
+    }
+
+    /// The precision system's verdict is a function of the request, the
+    /// CPU's architecture and native tier, and the CPU site/reference math;
+    /// keyed by the host hardware identity rather than any GPU executor.
+    fn key(&self, topology: &DeviceTopology) -> PointKey {
+        let digest = crate::kernel_cache::TuningCacheKey::of(&format!(
+            "site admission\nsite_build {}\ncpu {} {:?}\nrows {VERIFY_ROWS}\n{self:?}",
+            Self::site_admission_build(),
+            std::env::consts::ARCH,
+            seismic::cpu::Tier::detected(),
+        ));
+        let term = |name: &str| std::collections::BTreeMap::from([(name.to_owned(), 1)]);
+        PointKey {
+            subject: seismic::PointSubject::host(topology),
+            kernels: Vec::new(),
+            configuration: term("site_admission"),
+            point: term(digest.as_str()),
+        }
+    }
+
+    /// The verdict `store` records on `topology`'s host: admitted, pending
+    /// until the job has run the site, or unavailable with its refusal.
+    pub fn verdict(&self, topology: &DeviceTopology, _executor: &Executor, store: &dyn RecordStore<PointKey>) -> Priced<()> {
+        match store.load(&self.key(topology)) {
+            Ok(Some(Record::Measured(_))) => Priced::Measured(()),
+            Ok(Some(Record::Unobtainable { reason })) => Priced::Unavailable(reason.to_string()),
+            Ok(None) => Priced::Pending(PendingPrices::load(PointRequest::Site(self.clone()))),
+            Err(error) => Priced::Unavailable(error.to_string()),
+        }
+    }
+
+    /// What `store` records of the site's pool and lines on `executor`;
+    /// none until the job measured them.
+    pub fn costs(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        store: &dyn RecordStore<PointKey>,
+    ) -> Result<Option<CpuCosts>, ExecutorCostsError> {
+        CpuCosts::stored(topology, executor, &self.form, store)
+    }
+
+    /// Whether the job has anything of the site left to run: its verdict,
+    /// or an admitted site's lines. A refused site, or a store that cannot
+    /// be read, has none.
+    fn outstanding(&self, topology: &DeviceTopology, executor: &Executor, store: &dyn RecordStore<PointKey>) -> bool {
+        match self.verdict(topology, executor, store) {
+            Priced::Pending(_) => true,
+            Priced::Measured(()) => matches!(self.costs(topology, executor, store), Ok(None)),
+            Priced::Unavailable(_) => false,
+        }
+    }
+
+    /// Run the site in the job: the verdict is its record, an admission as
+    /// the seconds it took, a refusal unobtainable with why; then an admitted
+    /// site's pool and lines where none are stored. A pool that fails its
+    /// request is no verdict: the job's two-job rule ends it.
+    fn measure(&self, walks: &mut Walks<'_, '_>) -> Result<(), ExecutorCostsError> {
+        let key = self.key(walks.device().topology());
+        walks.record(key, |charges| {
+            let began = std::time::Instant::now();
+            Ok(match crate::native::admit_site(charges, self)? {
+                Ok(()) => Record::Measured(Timing { median: began.elapsed().as_secs_f64(), interval: None, samples: 1 }),
+                Err(refusal) => Record::Unobtainable { reason: Reason::new(refusal) },
+            })
+        });
+        let (device, store) = (walks.device(), walks.store());
+        let (topology, executor) = (device.topology(), device.info());
+        match self.verdict(topology, executor, store).measured().is_some() && self.outstanding(topology, executor, store) {
+            true => CpuCosts::measure(walks.charges(), &self.form, store),
+            false => Ok(()),
+        }
+    }
+}
+
+/// Assessment's standing requests on `executor`, in the order the job
+/// measures them: what its graphs hold, which its device read as it opened;
+/// the cost walk's required figures, which every load plans and serves on
+/// and waits for once per machine, so nothing is measured ahead of them;
+/// then what a streamed load's bank is priced by: the read line of the
+/// volume the model store `storage` lies on, the device's convert at its
+/// reference form on unified memory (where the bank places without a host
+/// tier), or the host memory's line with every CPU reading and a CPU site's
+/// lines at its reference form where a bank has a host tier (a discrete
+/// device); then the rest of the walk, whose figures are priced
+/// closer without it. Each is of the machine alone, so what is measured is
+/// fixed per backend, and their samples share [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) of
+/// sampling ([`JobDeadlines`]).
+pub fn standing(topology: &DeviceTopology, executor: &Executor, storage: &Path) -> Result<Vec<PointRequest>, String> {
+    let tiered = !topology.shared_ranges_lie_in_device_memory(executor);
+    let memory = tiered.then(|| PointRequest::HostMemory { readers: MemoryCosts::readers(topology) });
+    let site = match tiered {
+        true => CpuForm::reference(executor.backend()).map_err(|error| error.to_string())?,
+        false => None,
+    };
+    let convert = match tiered {
+        true => None,
+        false => ConvertForm::reference(executor.backend()).map_err(|error| error.to_string())?,
+    };
+    Ok([PointRequest::GraphCost, PointRequest::Costs(CostWalk::Required), PointRequest::Storage { directory: storage.to_owned() }]
+        .into_iter()
+        .chain(convert.map(PointRequest::Convert))
+        .chain(memory)
+        .chain(site.map(PointRequest::CpuSite))
+        .chain([PointRequest::Costs(CostWalk::Whole)])
+        .collect())
+}
+
+/// What a tool that needs the machine's line alone has the job measure: the
+/// line, where a point of it no record holds, and no other request (not the
+/// costs, not a load's). The job takes it as the loads' requests, with no
+/// standing one: each point an equal part of the job's time, one the time
+/// does not reach left unrecorded for the next job.
+#[cfg(feature = "machine-line")]
+pub fn line_outstanding(
+    topology: &DeviceTopology,
+    executor: &Executor,
+    store: &dyn RecordStore<PointKey>,
+    costs_outstanding: Option<CostWalk>,
+) -> Outstanding {
+    let line = PointRequest::Line;
+    let loads = if line.outstanding(topology, executor, store, costs_outstanding) { vec![line] } else { Vec::new() };
+    Outstanding { standing: Vec::new(), loads }
+}
+
+/// Who waits on a stored request: a load, as of the latest time it touched
+/// the request (nanoseconds since the Unix epoch), and the request's place
+/// among those it touched together (`rank`, 0 first): the job measures the
+/// latest waiter first, and of one touch, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiter {
+    pub touched: u64,
+    pub rank: u64,
+}
+
+impl Waiter {
+    /// A load waiting now, on its request of place `rank` in its touch.
+    pub fn now(rank: u64) -> Self {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("the clock is past the Unix epoch");
+        Self { touched: u64::try_from(since.as_nanos()).expect("nanoseconds since the Unix epoch fit in u64"), rank }
+    }
+}
+
+/// A waiter is ahead of (greater than) another touched earlier, or touched
+/// at once at a later place.
+impl Ord for Waiter {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.touched.cmp(&other.touched).then(other.rank.cmp(&self.rank))
+    }
+}
+
+impl PartialOrd for Waiter {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A request as it is stored: its executor, what it asks for and who waits
+/// on it. Its form is its build's own: a load asks its own build's job, so
+/// the schema is the executor build, and a request another build stored in a
+/// shared kernel cache lies apart, never read here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Stored {
+    executor: Identity,
+    request: PointRequest,
+    waiter: Waiter,
+}
+
+impl seismic::measure::Stored for Stored {
+    const SCHEMA: &'static str = "";
+
+    fn schema() -> &'static str {
+        static SCHEMA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!("point-request.{}", crate::executor_build())
+        });
+        SCHEMA.as_str()
+    }
+}
+
+/// The most bytes a stored request is written as: an executor's identity
+/// and a request are a few hundred.
+const LARGEST_REQUEST: u64 = 64 << 10;
+
+/// The point requests kept in a kernel cache
+/// ([`crate::KernelCache::measurement_requests`]).
+pub struct PointRequests {
+    files: JsonFileStore,
+}
+
+impl PointRequests {
+    /// The requests kept in the kernel cache at `root`.
+    pub fn new(root: &Path) -> Self {
+        Self { files: crate::KernelCache::measurement_requests(root) }
+    }
+
+    /// Ask for `request`'s points on `executor`, waited on by `waiter`: a
+    /// later touch of a stored request moves it ahead, an earlier one leaves
+    /// it as it is.
+    pub fn request(&self, executor: &Identity, request: PointRequest, waiter: Waiter) -> Result<(), StoreError> {
+        let key = (executor, &request);
+        let stored = Stored { executor: executor.clone(), request: request.clone(), waiter };
+        // A request held by a waiter as late or later is left as it is.
+        self.files
+            .update(&key, LARGEST_REQUEST, |held: Option<Stored>| match held {
+                Some(held) if held.waiter >= waiter => Err(()),
+                _ => Ok(Some(stored)),
+            })
+            .map(|_written_or_left| ())
+    }
+
+    /// The requests on `executor` whose points `store`'s records do not all
+    /// hold: assessment's standing requests of the model store `storage`
+    /// ([`standing`]), and the loads', the load that waited latest first,
+    /// none of them a standing one; each load's request satisfied is
+    /// forgotten. The costs' is `costs_outstanding`, as
+    /// [`PointRequest::outstanding`] takes it.
+    pub fn outstanding(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        storage: &Path,
+        store: &dyn RecordStore<PointKey>,
+        costs_outstanding: Option<CostWalk>,
+    ) -> Result<Outstanding, String> {
+        let identity = executor_identity(topology, executor).map_err(|error| error.to_string())?;
+        let mut requests = standing(topology, executor, storage)?;
+        requests.retain(|request| request.outstanding(topology, executor, store, costs_outstanding));
+        let mut waiting = Vec::new();
+        for stored in self.files.values::<Stored>(LARGEST_REQUEST).map_err(|error| error.to_string())? {
+            if stored.executor != identity {
+                continue;
+            }
+            match stored.request.outstanding(topology, executor, store, costs_outstanding) {
+                true => waiting.push(stored),
+                // Forgotten under the request's lock, and only as it was
+                // judged: a waiter that touched it since keeps it.
+                false => {
+                    let judged = &stored.waiter;
+                    let _forgotten_or_kept = self
+                        .files
+                        .update(&(&stored.executor, &stored.request), LARGEST_REQUEST, |held: Option<Stored>| match held {
+                            Some(held) if held.waiter != *judged => Err(()),
+                            _ => Ok(None),
+                        })
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        waiting.sort_by(|first, second| second.waiter.cmp(&first.waiter));
+        let loads = waiting.into_iter().map(|stored| stored.request).filter(|request| !requests.contains(request)).collect();
+        Ok(Outstanding { standing: requests, loads })
+    }
+}
+
+/// What a measurement job measures, in priority order ([`measure`]): required
+/// standing requests first, then waiting loads' requests, then refining
+/// standing requests (`CostWalk::Whole`), while its time lasts ([`JobDeadlines`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Outstanding {
+    pub standing: Vec<PointRequest>,
+    pub loads: Vec<PointRequest>,
+}
+
+impl Outstanding {
+    /// Every request with its owner, in the priority order a job measures them:
+    /// required standing requests (`!request.is_refining()`), then waiting loads
+    /// (`self.loads`), then refining standing requests (`request.is_refining()`).
+    pub(crate) fn ordered(&self) -> impl Iterator<Item = (Whose, &PointRequest)> {
+        let required = self
+            .standing
+            .iter()
+            .filter(|request| !request.is_refining())
+            .map(|request| (Whose::Standing, request));
+        let loads = self
+            .loads
+            .iter()
+            .map(|request| (Whose::Loads, request));
+        let refining = self
+            .standing
+            .iter()
+            .filter(|request| request.is_refining())
+            .map(|request| (Whose::Standing, request));
+        required.chain(loads).chain(refining)
+    }
+
+    /// Every request, in the order a job measures them.
+    pub fn requests(&self) -> impl Iterator<Item = &PointRequest> {
+        self.ordered().map(|(_, request)| request)
+    }
+
+    /// Whether no request is outstanding.
+    pub fn is_empty(&self) -> bool {
+        self.standing.is_empty() && self.loads.is_empty()
+    }
+}
+
+/// Non-empty set of outstanding measurement requests blocking a price or plan.
+///
+/// Constructed only when at least one request is outstanding, so "pending on
+/// nothing" is unrepresentable by construction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingPrices(Outstanding);
+
+impl PendingPrices {
+    /// Wrap `outstanding` if at least one measurement request is outstanding.
+    pub fn new(outstanding: Outstanding) -> Option<Self> {
+        (!outstanding.is_empty()).then_some(Self(outstanding))
+    }
+
+    /// A pending set containing a single standing request.
+    pub fn standing(request: PointRequest) -> Self {
+        Self(Outstanding {
+            standing: vec![request],
+            loads: Vec::new(),
+        })
+    }
+
+    /// A pending set containing a single load request.
+    pub fn load(request: PointRequest) -> Self {
+        Self(Outstanding {
+            standing: Vec::new(),
+            loads: vec![request],
+        })
+    }
+
+    /// The underlying non-empty outstanding requests.
+    pub fn outstanding(&self) -> &Outstanding {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PendingPrices {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} standing and {} load measurement request(s) pending",
+            self.0.standing.len(),
+            self.0.loads.len()
+        )
+    }
+}
+
+/// A measurement job's sampling budget: how much sampling time (`budget`)
+/// the job spends across its points before it stops beginning new ones.
+/// Discovering the machine, probing and opening the device, forming kernels
+/// (cold JIT), and constructing points take none of the budget — only the
+/// sampling window after a point is made (`Self::charge`) counts against it.
+/// A point begun while budget remains is formed and timed to its end, and
+/// one reached after the budget is exhausted is left unrecorded for the next
+/// job. The standing points' samples share
+/// [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) of sampling, which nothing but sampling takes.
+/// So a busy host stretches each sample, and fewer points begin in a job
+/// and fewer samples are read of each, but no point begun expires, none is
+/// priced for want of time, and what is recorded of one never follows from
+/// how busy its host was.
+#[derive(Clone, Copy, Debug)]
+pub struct JobDeadlines {
+    started: std::time::Instant,
+    budget: std::time::Duration,
+    spent: std::time::Duration,
+}
+
+impl JobDeadlines {
+    /// A job opened at `started` with a sampling budget of `time`.
+    pub fn new(started: std::time::Instant, time: std::time::Duration) -> Self {
+        Self { started, budget: time, spent: std::time::Duration::ZERO }
+    }
+
+    /// The sampling budget remaining before the job stops beginning points.
+    pub fn remaining(&self) -> std::time::Duration {
+        self.budget.saturating_sub(self.spent)
+    }
+
+    /// When the job begins no more points: already passed once the sampling
+    /// budget is exhausted, else `remaining` from now.
+    pub fn ends(&self) -> std::time::Instant {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            self.started
+        } else {
+            std::time::Instant::now() + remaining
+        }
+    }
+
+    /// Charge `sampled` (time spent actually sampling a made point) against
+    /// the job's budget.
+    pub(super) fn charge(&mut self, sampled: std::time::Duration) {
+        self.spent = self.spent.saturating_add(sampled);
+    }
+}
+
+/// Measure `requests` on the device of `charges`, assessment's standing
+/// ones first and then the loads', each in the order given, each point
+/// stored in `store` as it is taken, by `deadlines`: each point loads from
+/// the records or, reached before the job's time ends, is reported to
+/// `attempting`, then measured to its end, sampling for its part of its
+/// time left (or until its median is resolved); `visit` is told what
+/// became of each point as soon as it is known. What the job's time does
+/// not reach the next job measures. Every point's operands, backings and
+/// kernels are allocated through `charges`: a job's own device's tally
+/// (`Charges::tally`), or a measurement holding of a device's ledgers in
+/// this process (`DeviceLedgers::measurement`). The job's split is
+/// traced, point by point and whole. Fails only when the device's
+/// executor is not of its own topology's revision.
+/// High-level phase of a standing hardware benchmark job, ordered monotonically
+/// as the job progresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum MeasurementPhase {
+    /// Baseline compute, attention, and dispatch probes (`Costs(Required)`).
+    Baseline,
+    /// Storage read speed, expert conversion, and host memory probes.
+    MemoryAndStorage,
+    /// Decode token-generation kernel probes (`rows=1`).
+    TokenGeneration,
+    /// Prompt-processing kernel probes (`rows=512`).
+    PromptProcessing,
+    /// Long-context KV-cache attention probes (`depth`).
+    LongContextAttention,
+}
+
+/// Distinct standing points `standing` visits on `executor`: `Costs(Whole)` is a superset of
+/// `Costs(Required)`, so only the largest `Costs` walk is counted alongside the remaining requests.
+pub fn standing_points(topology: &DeviceTopology, executor: &Executor, standing: &[PointRequest]) -> usize {
+    let mut costs_max = 0usize;
+    let mut other = 0usize;
+    for request in standing {
+        let count = request.points(topology, executor).unwrap_or(0);
+        if matches!(request, PointRequest::Costs(_)) {
+            costs_max = costs_max.max(count);
+        } else {
+            other = other.saturating_add(count);
+        }
+    }
+    costs_max.saturating_add(other)
+}
+
+/// Phase label for `request` when no specific point key is being attempted yet.
+pub fn request_phase(request: &PointRequest) -> MeasurementPhase {
+    match request {
+        PointRequest::GraphCost | PointRequest::Costs(CostWalk::Required) => MeasurementPhase::Baseline,
+        PointRequest::Storage { .. }
+        | PointRequest::Convert(_)
+        | PointRequest::HostMemory { .. }
+        | PointRequest::TierCopy
+        | PointRequest::CpuSite(_)
+        | PointRequest::Site(_)
+        | PointRequest::Volume { .. } => MeasurementPhase::MemoryAndStorage,
+        PointRequest::Costs(CostWalk::Whole) => MeasurementPhase::TokenGeneration,
+        #[cfg(feature = "machine-line")]
+        PointRequest::Line => MeasurementPhase::Baseline,
+    }
+}
+
+/// Phase label for a specific point `key` within `request`.
+pub fn phase_of(request: &PointRequest, key: &PointKey) -> MeasurementPhase {
+    match request {
+        PointRequest::Costs(CostWalk::Whole) => {
+            if key.point.contains_key("depth") {
+                MeasurementPhase::LongContextAttention
+            } else if key.configuration.get("rows").copied().unwrap_or(1) > 8 {
+                MeasurementPhase::PromptProcessing
+            } else {
+                MeasurementPhase::TokenGeneration
+            }
+        }
+        _ => request_phase(request),
+    }
+}
+
+pub fn measure(
+    measurer: &mut Measurer,
+    charges: &seismic::Charges,
+    store: &dyn RecordStore<PointKey>,
+    requests: &Outstanding,
+    deadlines: JobDeadlines,
+    attempting: &mut dyn FnMut(&PointKey) -> Attempt,
+    visit: &mut Visit<'_>,
+) -> Result<Measurement, ExecutorCostsError> {
+    measure_observed(
+        measurer,
+        charges,
+        store,
+        requests,
+        deadlines,
+        &mut |_, _| {},
+        attempting,
+        visit,
+    )
+}
+
+/// [`measure`] with an `on_request` callback fired before each request begins.
+#[allow(clippy::too_many_arguments)]
+pub fn measure_observed(
+    measurer: &mut Measurer,
+    charges: &seismic::Charges,
+    store: &dyn RecordStore<PointKey>,
+    requests: &Outstanding,
+    deadlines: JobDeadlines,
+    on_request: &mut dyn FnMut(Whose, &PointRequest),
+    attempting: &mut dyn FnMut(&PointKey) -> Attempt,
+    visit: &mut Visit<'_>,
+) -> Result<Measurement, ExecutorCostsError> {
+    let device = &charges.device();
+    let (topology, executor) = (device.topology(), device.info());
+    let requests = requests.ordered().collect::<Vec<_>>();
+    let mut ended = Vec::new();
+    let points = requests
+        .iter()
+        .map(|(_, request)| request.points(topology, executor).unwrap_or_else(|error| {
+            ended.push(error);
+            0
+        }))
+        .collect::<Vec<_>>();
+    let mut converts = Vec::new();
+    for (_, request) in &requests {
+        if let PointRequest::Convert(form) = request {
+            if !converts.contains(form) {
+                converts.push(*form);
+            }
+        }
+    }
+    let programs = if requests
+        .iter()
+        .any(|(_, request)| matches!(request, PointRequest::Costs(_)))
+    {
+        ProgramSet::with_walk(executor, &converts)?
+    } else {
+        ProgramSet::converts(executor, &converts)
+    };
+    let mut walks = Walks::new(
+        measurer,
+        device,
+        charges,
+        store,
+        deadlines,
+        programs,
+        attempting,
+        visit,
+    )?;
+    let mut failures = Vec::new();
+    for (index, (whose, request)) in requests.iter().enumerate() {
+        // Its points and those after it of the same whose.
+        let left = requests[index..]
+            .iter()
+            .zip(&points[index..])
+            .filter(|((other, _), _)| other == whose)
+            .map(|(_, points)| points)
+            .sum();
+        walks.begin(*whose, left);
+        on_request(*whose, request);
+        let (end, failed) = request.measure(&mut walks);
+        ended.extend(end);
+        failures.extend(failed);
+        if walks.device_lost() {
+            tracing::warn!(
+                request = ?request,
+                "logical device lost during measurement; aborting remaining requests in job"
+            );
+            break;
+        }
+    }
+    tracing::info!(seconds = deadlines.started.elapsed().as_secs_f64(), "measurement job measured its requests");
+    Ok(Measurement { ended, failures, held: walks.held() })
+}

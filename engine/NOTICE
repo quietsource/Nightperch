@@ -1,0 +1,9 @@
+Nightperch Engine
+Copyright (c) quietsource.
+
+This engine is a derivative work of an Apache License 2.0 open-source inference engine.
+It has been modified and rebranded; its code, build and distribution are independent of the
+original project. The original copyright and license notices are retained in LICENSE, as the
+Apache License 2.0 requires for redistribution of the original work and its modifications.
+
+Bundled third-party runtime: NVIDIA NVRTC (see runtime/NVRTC-LICENSE.txt).

@@ -1,0 +1,12 @@
+# Local toolchains, build caches, models and app data
+/.tools/
+/dist/
+target/
+*.log
+
+# Local scratch
+/Cypher.toolstmps4.png
+/shot.ps1
+
+# From engine/.gitignore's local outputs
+.seismic-cache/
