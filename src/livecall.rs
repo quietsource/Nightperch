@@ -134,7 +134,14 @@ fn wrapped(body: &str) -> LiveCall {
 pub fn scan(reply: &str) -> (String, Vec<LiveCall>) {
     let mut calls = vec![];
     let mut cut = reply.len();
-    if reply.contains(TAG) {
+    let native = crate::tools::native_calls(reply);
+    if let Some(first) = native.first() {
+        cut = first.span.start;
+        calls.extend(native.into_iter().map(|n| LiveCall { name: n.name, args: n.args, closed: n.closed }));
+    } else if let Some(i) = reply.find("<|tool_call>") {
+        // the name is still on its way
+        cut = i;
+    } else if reply.contains(TAG) {
         for part in reply.split(TAG).skip(1) { calls.push(wrapped(part.split("</tool_call>").next().unwrap_or(part))); }
     } else {
         for c in BARE.captures_iter(reply) {
@@ -151,6 +158,7 @@ pub fn scan(reply: &str) -> (String, Vec<LiveCall>) {
         }
     }
     let mut shown = &reply[..cut];
+    if let Some(i) = shown.rfind('<') { if "<|tool_call>".starts_with(&shown[i..]) { shown = &shown[..i]; } }
     // the opening tag arrives a few letters at a time; do not flash it as text
     if let Some(i) = shown.rfind('<') { if TAG.starts_with(&shown[i..]) && shown.len() - i < TAG.len() { shown = &shown[..i]; } }
     (crate::tools::strip_calls(shown), calls)

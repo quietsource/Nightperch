@@ -62,7 +62,7 @@ pub enum Msg {
     EngTab(bool), EngStart, EngStarted(Result<(crate::engine::Handle, crate::engine::Hw), String>), EngCatalog(Result<Vec<crate::engine::Rec>, String>), EngPoll, EngPolled(Result<(Vec<crate::engine::Dl>, Vec<String>, Vec<(String, String)>, Option<Vec<crate::engine::EngModel>>), String>), SelectModel(PathBuf), SelectEng(String), DeleteEngModel(String), SetEnginePref(String, String), EngAll(bool), EngDownload(String), EngDlCancel(String), EngDlAck(String), EngUse(String), EngLoaded(String, Result<u32, String>), EngNoop(Result<(), String>),
     OpenEndpoints, ConnTab(bool), EpKind(String), EpName(String), EpBase(String), EpKey(String), EpModelsTxt(String), EpCtx(String), EpPreset(usize), EpAdd, EpDelete(String), EpRefresh(String), EpModels(String, Result<Vec<String>, String>), UseRemote(String, String),
     ToggleDlPanel, DlPause(String), DlResume(String), EngDlPause(String), EngDlResume(String), EngDlResumed(PausedDl, Result<(), String>), EngDlPauseFailed(String, String), EngDlDiscard(String), ClearDlHistory, RtCancel, RtRetry,
-    CtxKnown(u32), Built(String, Vec<llm::ChatMsg>, memory::Report), Scanned(Vec<(String, PathBuf, u64)>), ShowEarlier,
+    CtxKnown(u32), Built(String, Vec<llm::ChatMsg>, memory::Report), Scanned(Vec<(String, PathBuf, u64)>), Headers(Vec<(String, Option<GgufInfo>)>), ShowEarlier,
     OpenPop(Pop), ClosePop, HoverMsg(i64), UnhoverMsg(i64), CopyText(String), Rewind(i64), Regen(i64), SetReasoning(&'static str), ModelSettings,
     Scrolled(iced::widget::scrollable::Viewport), ThinkScrolled(iced::widget::scrollable::Viewport), Measured(Vec<(i64, f32)>, Option<i64>), ScrubHover(i64), ScrubLeave(i64), Jump(i64),
     Ui(crate::menu::Act), Tray(crate::tray::Event), ToggleTrayClose, SetHotkey(String), Quit,
@@ -121,7 +121,7 @@ pub struct App {
     pub sk_open: bool, pub conn_add: Option<bool>, pub set_tab: u8, pub collapsed: HashSet<String>, pub attachments: Vec<crate::attach::Item>, pub slash_sel: usize, pub slash_closed: bool,
     pub todos: Vec<crate::tools::Todo>, pub todos_hidden: bool, pub todos_folded: bool, pub fixups: u8, pub nudges: u8, pub menu: Option<(crate::menu::Target, iced::Point)>, pub dialog: Option<crate::menu::Dialog>, pub hidden: bool, pub tray_told: bool, pub usage: Option<crate::monitor::Usage>,
     pub new_ws: Option<String>, pub proj_menu: bool, pub sidebar_open: bool, pub maximized: bool,
-    pub hw: Hardware, pub cfg_for: Option<String>, pub cfg_edit: HashMap<String, String>, pub cfg_dirty: bool, pub gguf: HashMap<String, Option<GgufInfo>>,
+    pub hw: Hardware, pub cfg_for: Option<String>, pub cfg_edit: HashMap<String, String>, pub cfg_dirty: bool, pub gguf: HashMap<String, Option<GgufInfo>>, pub gguf_want: Vec<String>,
 }
 
 pub const MCP_PRESETS: [(&str, &str, &str); 5] = [
@@ -141,7 +141,7 @@ const ROOMY_CTX: usize = 12_000;
 
 impl App {
     pub fn boot() -> (App, Task<Msg>) {
-        runtime::kill_stale();
+        crate::contain::sweep_strays();
         let store = Store::open().expect("database");
         crate::neural::attach(&store);
         let settings = store.settings();
@@ -158,7 +158,7 @@ impl App {
             mcp_name: String::new(), mcp_cmd: String::new(), mcp_args: String::new(), mcp_env: String::new(), mcp_url: String::new(), mcp_http: false, mcp_busy: HashSet::new(),
             toast: None, pop: None, eng_state: EngState::Off, eng: None, eng_paused: vec![], eng_warm: 0, eng_models: vec![], eng_dismissed: vec![], eng_hw: None, eng_recs: vec![], eng_dls: vec![], eng_have: HashSet::new(), eng_loading: None, eng_loaded: None, eng_tab: false, eng_polling: false, eng_cataloging: false, eng_local: Default::default(), eng_all: false, eng_cat_err: None,
             conn_tab: false, ep_kind: "openai".into(), ep_name: String::new(), ep_base: String::new(), ep_key: String::new(), ep_models: String::new(), ep_ctx: "128000".into(), ep_busy: HashSet::new(), ep_err: Default::default(),
-            cache_last: None, prefill: None, cache_total: (0, 0), dl_panel: false, rt_seen: false, rt_handle: None, loaded_ctx: 0, want_scan: false, scan_toast: false, diff_tot: (0, 0), ctx_mark: 0, show_all: false, last_parse: Instant::now(), hmsg: None, stats: HashMap::new(), last_stat: None, follow: true, think_follow: true, scroll_y: 0.0, scroll_h: 0.0, think_y: 0.0, jump: None, marks: vec![], scrub: None, scrub_at: None, last_measure: Instant::now(), sk_open: false, conn_add: None, set_tab: 0, collapsed: HashSet::new(), attachments: vec![], slash_sel: 0, slash_closed: false, todos: vec![], todos_hidden: false, todos_folded: false, fixups: 0, nudges: 0, menu: None, dialog: None, hidden: false, tray_told: false, usage: None, new_ws: None, proj_menu: false, sidebar_open: true, maximized: false, hw: Hardware::default(), cfg_for: None, cfg_edit: HashMap::new(), cfg_dirty: false, gguf: HashMap::new(), store,
+            cache_last: None, prefill: None, cache_total: (0, 0), dl_panel: false, rt_seen: false, rt_handle: None, loaded_ctx: 0, want_scan: false, scan_toast: false, diff_tot: (0, 0), ctx_mark: 0, show_all: false, last_parse: Instant::now(), hmsg: None, stats: HashMap::new(), last_stat: None, follow: true, think_follow: true, scroll_y: 0.0, scroll_h: 0.0, think_y: 0.0, jump: None, marks: vec![], scrub: None, scrub_at: None, last_measure: Instant::now(), sk_open: false, conn_add: None, set_tab: 0, collapsed: HashSet::new(), attachments: vec![], slash_sel: 0, slash_closed: false, todos: vec![], todos_hidden: false, todos_folded: false, fixups: 0, nudges: 0, menu: None, dialog: None, hidden: false, tray_told: false, usage: None, new_ws: None, proj_menu: false, sidebar_open: true, maximized: false, hw: Hardware::default(), cfg_for: None, cfg_edit: HashMap::new(), cfg_dirty: false, gguf: HashMap::new(), gguf_want: vec![], store,
         };
         if let Some(r) = app.remote() { app.server = Server::On { port: 0, model: r.model.clone() }; app.loaded_ctx = r.ep.ctx.max(1024); }
         app.anims.snap("enter", 0.0, 1.0);
@@ -338,6 +338,12 @@ impl App {
     pub fn has_dl_history(&self) -> bool { !self.downloads.is_empty() || !self.eng_dls.is_empty() || !self.eng_paused.is_empty() || self.rt_seen || matches!(self.rt, RtState::Installing(_)) }
     pub fn dl_summary_pub(&self) -> (String, f32, f32, bool, bool) { self.dl_summary() }
     pub fn take_scan(&mut self) -> bool { std::mem::take(&mut self.want_scan) }
+    /// Model headers asked for since the last look, to be read away from the UI thread.
+    pub fn take_headers(&mut self) -> Task<Msg> {
+        if self.gguf_want.is_empty() { return Task::none(); }
+        let paths = std::mem::take(&mut self.gguf_want);
+        Task::perform(async move { tokio::task::spawn_blocking(move || paths.into_iter().map(|p| { llm::learn_template(&p); let info = gguf::read(std::path::Path::new(&p)); (p, info) }).collect()).await.unwrap_or_default() }, Msg::Headers)
+    }
     pub fn recompute_diff(&mut self) {
         let (mut a, mut r) = (0u32, 0u32);
         for m in self.messages.iter().filter(|m| m.role == "tool") { if let Some((x, y)) = tools::parse_diff(&m.content) { a += x; r += y; } }
@@ -583,7 +589,8 @@ impl App {
         else { sys.push_str("\nThis is a free chat with no workspace attached."); }
         sys.push_str("\n\n"); sys.push_str(&tools::prompt(&defs, &sk));
         sys.push_str("\n## Task list\nFor any job with three or more steps, call todo_write with the plan before starting, and call it again whenever a step starts or finishes.\n");
-        if ws.is_some() && (perms.read || perms.write || perms.shell) { sys.push('\n'); sys.push_str(&crate::guard::project_prompt(perms.read, perms.write, perms.shell, self.ctx_window() >= ROOMY_CTX)); }
+        if ws.is_some() && (perms.read || perms.write || perms.shell) { sys.push('\n'); sys.push_str(&crate::guard::project_prompt(perms.read, perms.write, perms.shell, perms.web, self.ctx_window() >= ROOMY_CTX)); }
+        if perms.web { sys.push('\n'); sys.push_str(crate::guard::RESEARCH); sys.push('\n'); }
         if self.settings.full_code { sys.push('\n'); sys.push_str(crate::guard::DIRECTIVE); }
         let last_user = self.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
         // a skill called by name is already in the message; matching again would only repeat it
@@ -760,11 +767,8 @@ impl App {
             Msg::Quit => {
                 // vanish instantly, then tear down off the UI thread and exit hard (never wait on locks or the async runtime)
                 crate::tray::remove_icon();
-                std::thread::spawn(|| {
-                    std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(2500)); std::process::exit(0); });
-                    runtime::kill_children_now();
-                    std::process::exit(0);
-                });
+                // exiting closes the job every managed process is in, which ends them all
+                std::thread::spawn(|| std::process::exit(0));
                 return window::latest().and_then(|id| window::set_mode(id, window::Mode::Hidden));
             }
             Msg::Tray(e) => match e {
@@ -809,7 +813,9 @@ impl App {
                 self.want_scan = true; self.scan_toast = true;
                 if let Some(h) = self.eng.clone() { self.eng_warm = 8; return Task::perform(async move { crate::engine::refresh_models(&h).await }, |r| match r { Ok(()) => Msg::EngPoll, e => Msg::EngNoop(e) }); }
             }
-            Msg::Scanned(v) => { self.installed = v; if self.scan_toast { self.scan_toast = false; let n = self.installed.len(); self.toast(&format!("{n} model{} indexed — new downloads go to this folder.", if n == 1 { "" } else { "s" }), false); } }
+            Msg::Headers(read) => self.gguf.extend(read),
+            // headers are read as soon as models are found, so the picker never waits for one
+            Msg::Scanned(v) => { self.installed = v; for (_, p, _) in self.installed.clone() { self.ensure_gguf(&p.to_string_lossy()); } if self.scan_toast { self.scan_toast = false; let n = self.installed.len(); self.toast(&format!("{n} model{} indexed — new downloads go to this folder.", if n == 1 { "" } else { "s" }), false); } }
             Msg::ShowEarlier => self.show_all = true,
             Msg::Built(cid, mut msgs, rep) => {
                 let ok = self.live.as_ref().map(|l| l.conv_id == cid && l.handle.is_none()).unwrap_or(false);
@@ -911,7 +917,7 @@ impl App {
             Msg::ToggleThink(id) => { if !self.expanded.remove(&id) { self.expanded.insert(id); } }
             Msg::Link(u) => {
                 let u = u.as_str();
-                if ["http://", "https://", "mailto:"].iter().any(|p| u.starts_with(p)) { let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", u]).spawn(); }
+                if ["http://", "https://", "mailto:"].iter().any(|p| u.starts_with(p)) { let _ = crate::contain::open_outside(std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", u])); }
                 else { self.toast("Only web and mail links can be opened from a reply.", true); }
             }
             Msg::Suggest(s) => { self.composer = text_editor::Content::with_text(&s); }
@@ -984,7 +990,7 @@ impl App {
             }
             Msg::TogglePerm(k) => {
                 let mut p = self.perms();
-                match k { "read" => p.read = !p.read, "write" => p.write = !p.write, "shell" => p.shell = !p.shell, "browser" => p.browser = !p.browser, "computer" => p.computer = !p.computer, "mcp" => p.mcp = !p.mcp, _ => {} }
+                match k { "read" => p.read = !p.read, "write" => p.write = !p.write, "shell" => p.shell = !p.shell, "browser" => p.browser = !p.browser, "computer" => p.computer = !p.computer, "mcp" => p.mcp = !p.mcp, "web" => p.web = !p.web, _ => {} }
                 self.set_perms(p);
             }
             Msg::ToggleRamBuffer => {
@@ -1441,7 +1447,7 @@ impl App {
         if !self.working() { crate::search::stop(); }
         self.sync_bars();
         let p = self.perms();
-        for (k, v) in [("read", p.read), ("write", p.write), ("shell", p.shell), ("browser", p.browser), ("computer", p.computer), ("mcp", p.mcp), ("approval", p.approval == Approval::Ask), ("rambuf", self.settings.ram_buffer)] {
+        for (k, v) in [("read", p.read), ("write", p.write), ("shell", p.shell), ("browser", p.browser), ("computer", p.computer), ("mcp", p.mcp), ("web", p.web), ("approval", p.approval == Approval::Ask), ("rambuf", self.settings.ram_buffer)] {
             let key = format!("tg:{k}"); let tv = if v { 1.0 } else { 0.0 };
             if self.anims.has(&key) { self.anims.set(&key, tv) } else { self.anims.snap(&key, tv, tv) }
         }
@@ -1452,11 +1458,11 @@ impl App {
         }
     }
     pub fn active_cfg(&self) -> ModelCfg { self.settings.cfg_for(self.cfg_key().as_deref()) }
-    pub fn ensure_gguf(&mut self, path: &str) { if !path.starts_with(ENG_KEY) && !self.gguf.contains_key(path) { self.gguf.insert(path.to_string(), gguf::read(std::path::Path::new(path))); } }
+    pub fn ensure_gguf(&mut self, path: &str) { if !path.starts_with(ENG_KEY) && !self.gguf.contains_key(path) { self.gguf.insert(path.to_string(), None); self.gguf_want.push(path.to_string()); } }
     fn set_perms(&mut self, p: Perms) {
         if let Some(id) = self.cur_ws().map(|w| w.id.clone()) { self.store.save_workspace_perms(&id, &p); self.refresh(); }
         else { self.settings.free_perms = p; self.save_settings(); }
     }
 }
 
-pub fn class_key(c: Class) -> &'static str { match c { Class::Memory => "memory", Class::Read => "read", Class::Write => "write", Class::Shell => "shell", Class::Browser => "browser", Class::Computer => "computer", Class::Mcp => "mcp" } }
+pub fn class_key(c: Class) -> &'static str { match c { Class::Memory => "memory", Class::Read => "read", Class::Write => "write", Class::Shell => "shell", Class::Web => "web", Class::Browser => "browser", Class::Computer => "computer", Class::Mcp => "mcp" } }

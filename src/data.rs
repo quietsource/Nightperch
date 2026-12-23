@@ -78,7 +78,6 @@ pub fn db_path() -> PathBuf {
 }
 pub fn browser_profile() -> PathBuf { sub("browser-profile") }
 pub fn shots_dir() -> PathBuf { sub("shots") }
-pub fn pid_file() -> PathBuf { home().join("server.pid") }
 
 pub fn now() -> i64 { chrono::Utc::now().timestamp() }
 pub fn new_id() -> String { uuid::Uuid::new_v4().simple().to_string()[..12].to_string() }

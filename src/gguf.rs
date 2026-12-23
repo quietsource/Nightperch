@@ -1,6 +1,6 @@
 //! Minimal GGUF metadata reader: layer count, trained context, attention shape (for sliders + memory estimates).
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 #[derive(Clone, Debug, Default)]
@@ -15,8 +15,14 @@ fn string(r: &mut impl Read) -> Option<String> {
 }
 fn size_of(t: u32) -> Option<i64> { Some(match t { 0 | 1 | 7 => 1, 2 | 3 => 2, 4..=6 => 4, 10..=12 => 8, _ => return None }) }
 
+/// A header lists the whole vocabulary, hundreds of thousands of strings, so skipping has to stay
+/// inside the buffer: a plain `seek` throws the buffer away each time, which took most of a second.
+type Header = BufReader<File>;
+fn open(path: &Path) -> Option<Header> { Some(BufReader::with_capacity(1 << 16, File::open(path).ok()?)) }
+fn skip(r: &mut Header, n: u64) -> Option<()> { r.seek_relative(i64::try_from(n).ok()?).ok() }
+
 /// Read a scalar (or the max of an array) as a number; skip everything else.
-fn value(r: &mut (impl Read + Seek), t: u32) -> Option<Option<f64>> {
+fn value(r: &mut Header, t: u32) -> Option<Option<f64>> {
     let scalar = |r: &mut dyn Read, t: u32| -> Option<f64> {
         let mut b = [0u8; 8];
         let n = size_of(t)? as usize;
@@ -26,13 +32,13 @@ fn value(r: &mut (impl Read + Seek), t: u32) -> Option<Option<f64>> {
             10 => u64::from_le_bytes(b) as f64, 11 => i64::from_le_bytes(b) as f64, _ => f64::from_le_bytes(b) })
     };
     match t {
-        8 => { let n = u64_(r)?; r.seek(SeekFrom::Current(n as i64)).ok()?; Some(None) }
+        8 => { let n = u64_(r)?; skip(r, n)?; Some(None) }
         9 => {
             let et = u32_(r)?; let n = u64_(r)?;
             if let Some(sz) = size_of(et) {
                 if n <= 4096 { let mut m: f64 = 0.0; for _ in 0..n { m = m.max(scalar(r, et)?); } Some(Some(m)) }
-                else { r.seek(SeekFrom::Current(sz * n as i64)).ok()?; Some(None) }
-            } else { for _ in 0..n { let l = u64_(r)?; r.seek(SeekFrom::Current(l as i64)).ok()?; } Some(None) }
+                else { skip(r, (sz as u64).checked_mul(n)?)?; Some(None) }
+            } else { for _ in 0..n { let l = u64_(r)?; skip(r, l)?; } Some(None) }
         }
         _ => Some(Some(scalar(r, t)?)),
     }
@@ -40,7 +46,7 @@ fn value(r: &mut (impl Read + Seek), t: u32) -> Option<Option<f64>> {
 
 /// The model's chat template, if its GGUF header carries one.
 pub fn chat_template(path: &Path) -> Option<String> {
-    let mut r = BufReader::new(File::open(path).ok()?);
+    let mut r = open(path)?;
     let mut magic = [0; 4]; r.read_exact(&mut magic).ok()?;
     if &magic != b"GGUF" { return None; }
     let _ver = u32_(&mut r)?; let _tensors = u64_(&mut r)?; let kvs = u64_(&mut r)?;
@@ -54,7 +60,7 @@ pub fn chat_template(path: &Path) -> Option<String> {
 }
 
 pub fn read(path: &Path) -> Option<GgufInfo> {
-    let mut r = BufReader::new(File::open(path).ok()?);
+    let mut r = open(path)?;
     let mut magic = [0; 4]; r.read_exact(&mut magic).ok()?;
     if &magic != b"GGUF" { return None; }
     let _ver = u32_(&mut r)?; let _tensors = u64_(&mut r)?; let kvs = u64_(&mut r)?;

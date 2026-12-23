@@ -37,7 +37,6 @@ pub fn wake() { *WAKE.0.lock().unwrap() = true; WAKE.1.notify_all(); }
 pub fn stop() {
     PORT.store(0, Ordering::Relaxed);
     if let Some(mut c) = CHILD.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); }
-    let _ = std::fs::remove_file(data::home().join("embed.pid"));
 }
 
 /// Block until everything stored so far has a vector (or the timeout passes). Returns true if complete.
@@ -109,7 +108,6 @@ async fn ensure_server() -> Result<(), String> {
         std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&part, &model).map_err(|e| e.to_string())?;
     }
-    kill_stale();
     set_status("starting semantic index…");
     // small buffers and no GPU backend: this is a 37 MB model on the CPU. Older builds may not know
     // the last flags, so they are dropped if the server will not start with them.
@@ -127,7 +125,6 @@ async fn launch(info: &runtime::RtInfo, model: &std::path::Path, ctx: &str, extr
     #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
     if let Some(d) = std::path::Path::new(&info.exe).parent() { cmd.current_dir(d); }
     let child = cmd.spawn().map_err(|e| format!("could not start the embedding server: {e}"))?;
-    let _ = std::fs::write(data::home().join("embed.pid"), child.id().to_string());
     *CHILD.lock().unwrap() = Some(child);
     for _ in 0..150 {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -136,19 +133,6 @@ async fn launch(info: &runtime::RtInfo, model: &std::path::Path, ctx: &str, extr
     }
     stop();
     Err("embedding server took too long to start".into())
-}
-
-fn kill_stale() {
-    if let Ok(p) = std::fs::read_to_string(data::home().join("embed.pid")) {
-        if let Ok(pid) = p.trim().parse::<u32>() { let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).creation_flags_hidden().output(); }
-    }
-}
-trait Hidden { fn creation_flags_hidden(&mut self) -> &mut Self; }
-impl Hidden for Command {
-    fn creation_flags_hidden(&mut self) -> &mut Self {
-        #[cfg(windows)] { use std::os::windows::process::CommandExt; self.creation_flags(0x08000000); }
-        self
-    }
 }
 
 fn embed_http(port: u16, text: &str) -> Result<Vec<f32>, String> {

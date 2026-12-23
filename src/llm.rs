@@ -115,11 +115,19 @@ pub fn split_think(s: &str) -> (String, String) {
     (think.trim().to_string(), vis.trim_start().to_string())
 }
 
+static TEMPLATES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<bool>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Read a model file's chat template for `supports_reasoning`. Touches the disk: call it off the UI thread.
+pub fn learn_template(model_path: &str) {
+    let thinks = crate::gguf::chat_template(std::path::Path::new(model_path)).map(|t| template_thinks(&t));
+    TEMPLATES.lock().unwrap().insert(model_path.to_string(), thinks);
+}
+
 /// Can this local model think? Read from its chat template; the name is the fallback.
 pub fn supports_reasoning(model_path: &str, seen: &[String]) -> bool {
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<bool>>>> = std::sync::LazyLock::new(Default::default);
     if seen.iter().any(|s| s == model_path) { return true; }
-    let from_template = *CACHE.lock().unwrap().entry(model_path.to_string()).or_insert_with(|| crate::gguf::chat_template(std::path::Path::new(model_path)).map(|t| template_thinks(&t)));
+    // never reads the file: this is asked while drawing the window
+    let from_template = TEMPLATES.lock().unwrap().get(model_path).copied().flatten();
     from_template.unwrap_or_else(|| {
         let n = model_path.to_lowercase();
         ["qwen3", "qwq", "deepseek-r1", "r1-distill", "gpt-oss", "magistral", "reasoning", "thinking", "smollm3", "glm-4.5", "glm-4.6", "phi-4-mini-reasoning", "cogito", "exaone-deep"].iter().any(|k| n.contains(k))

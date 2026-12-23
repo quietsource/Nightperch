@@ -686,7 +686,7 @@ impl App {
                 let send = if busy { self.tap("stop", icon("stop", 16.0, TEXT), Some(Msg::Stop), Look { base: hex(0x7A2F3C), hover: hex(0x94384A), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(10.0, 10.0), width: Length::Shrink }) }
             else { self.tap("send", icon("send", 17.0, if has_text { ON_PRIMARY } else { FAINT }), if has_text { Some(Msg::Send) } else { None }, Look { base: if has_text { PRIMARY } else { SURFACE3 }, hover: if has_text { hex(0xB6C4FF) } else { SURFACE3 }, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(10.0, 10.0), width: Length::Shrink }) };
         let shield_col = MUTED; // same quiet tone as the other composer controls
-        let bottom = row![circle("attach", "plus", MUTED, Some(Msg::OpenPop(Pop::Attach))), circle("gate", "shield", shield_col, Some(Msg::OpenPop(Pop::Shield))), self.proj_chip(), fill(), self.composer_extras(), model, send].spacing(8).align_y(Alignment::Center);
+        let bottom = row![circle("attach", "plus", MUTED, Some(Msg::OpenPop(Pop::Attach))), circle("gate", "shield", shield_col, Some(Msg::OpenPop(Pop::Shield))), self.web_toggle(p.web), self.proj_chip(), fill(), self.composer_extras(), model, send].spacing(8).align_y(Alignment::Center);
         let mut inside: Column<'_, Msg> = column![];
         if !self.attachments.is_empty() { inside = inside.push(container(self.attach_cards(&self.attachments, true)).padding(Padding { top: 2.0, left: 4.0, right: 4.0, bottom: 4.0 })); }
         let card = container(inside.push(ctx(Target::Editor(Editor::Composer), editor)).push(gap(0.0, 8.0)).push(bottom)).padding(pad(10.0, 10.0)).style(theme::floating(hex(0x181C23), 26.0));
@@ -695,6 +695,12 @@ impl App {
         if let Some(m) = self.monitor_strip() { stacked = stacked.push(m); }
         if let Some(c) = &self.pending { stacked = stacked.push(self.approval_dock(c)); }
         container(stacked.push(card)).padding(pad(10.0, 24.0)).center_x(Length::Fill).into()
+    }
+
+    /// The globe beside the shield: web search on or off for this chat.
+    fn web_toggle(&self, on: bool) -> El<'_> {
+        let look = Look { base: alpha(SURFACE3, 0.0), hover: SURFACE3, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(9.0, 9.0), width: Length::Shrink };
+        self.tap("web", icon("globe", 16.0, if on { PRIMARY } else { MUTED }), Some(Msg::TogglePerm("web")), look)
     }
 
     /// Green +added / red -removed line counts.
@@ -788,7 +794,7 @@ impl App {
         let p = self.perms();
         let has_ws = self.cur_ws().is_some();
         let mut t: Column<'_, Msg> = column![].spacing(8);
-        for (k, label, ic, on, needs_ws) in [("read", "Read files", "file", p.read, true), ("write", "Write files", "pencil", p.write, true), ("shell", "Run commands", "terminal", p.shell, true), ("browser", "Browser control", "globe", p.browser, false), ("computer", "PC control", "monitor", p.computer, false), ("mcp", "MCP tools", "plug", p.mcp, false)] {
+        for (k, label, ic, on, needs_ws) in [("read", "Read files", "file", p.read, true), ("write", "Write files", "pencil", p.write, true), ("shell", "Run commands", "terminal", p.shell, true), ("browser", "Browser control", "pointer", p.browser, false), ("computer", "PC control", "monitor", p.computer, false), ("mcp", "MCP tools", "plug", p.mcp, false)] {
             let dis = needs_ws && !has_ws;
             t = t.push(row![icon(ic, 15.0, if dis { FAINT } else { MUTED }), txt(label, 13.5, if dis { FAINT } else { TEXT }), fill(), if dis { txt("needs a space", 11.5, FAINT).into() } else { self.switch(k, on, Some(Msg::TogglePerm(k))) }].spacing(10).align_y(Alignment::Center));
         }

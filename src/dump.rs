@@ -13,12 +13,12 @@ pub fn write(path: &str) {
     store.add_fact("workspace", &ws.id, "This project builds with `cargo build --release`");
     store.upsert_skill("release-build", "Build and package the project for release", "## When to use\nUser asks to ship a build.\n\n## Steps\n1. run_command `cargo build --release`\n2. verify target/release exists\n\n## Pitfalls\nClose running instances first.", "global", "ai");
     store.add_message(&conv.id, "user", "Can you build the project and tell me if it passes?");
-    let mut p = Perms::workspace_default(); p.browser = true; p.computer = true;
+    let mut p = Perms::workspace_default(); p.browser = true; p.computer = true; p.web = true;
     let defs = tools::catalog(&p, true);
     let sk = tools::visible_skills(&store, Some(&ws.id));
     let base = format!("{}\n\nToday is <current date>.\nYou are working inside the workspace “{}” at {}. File and shell tools are confined to it.\n\n{}", settings.system_prompt, ws.name, ws.root, tools::prompt(&defs, &sk));
     // the same additions the app makes for a project chat
-    let base = format!("{base}\n## Task list\nFor any job with three or more steps, call todo_write with the plan before starting, and call it again whenever a step starts or finishes.\n\n{}\n{}", crate::guard::project_prompt(true, true, true, true), crate::guard::DIRECTIVE);
+    let base = format!("{base}\n## Task list\nFor any job with three or more steps, call todo_write with the plan before starting, and call it again whenever a step starts or finishes.\n\n{}\n{}\n\n{}", crate::guard::project_prompt(true, true, true, true, true), crate::guard::RESEARCH, crate::guard::DIRECTIVE);
     let mut with_skill = base.clone();
     for k in skills::relevant(&sk, "please do a release build") { with_skill.push_str(&format!("\n\n## Skill that applies to this request: {}\n{}\n(Follow it. It was saved earlier so you don't have to rediscover it.)", k.name, k.instructions)); }
     let convs = store.conversations();
@@ -35,7 +35,7 @@ Every turn Nightperch builds, in order, a single **system message** followed by 
 1. **Base persona** — editable in Settings → Persona.
 2. **Environment** — date, and the workspace name/path (or "free chat").
 3. **Tool contract** — only the tools the current space/chat permissions allow (see *Tool gate*), plus a skills index.
-4. **Coding instructions** — project chats get a brief for delivering complete, working software, matched to what the project allows.
+4. **Coding instructions** — project chats get a brief for delivering complete, working software, matched to what the project allows. Any chat with web search on also gets the research brief (several differently worded searches before answering).
 5. **Skills that match the request** — full instructions auto-injected (top 2 by name/meaning match).
 6. **Skill-creation directive** — only on turns where the user asked to save something as a skill.
 7. **Memory tiers** (added by the memory engine, budget-fitted to the context window): durable facts → rolling summary → recalled older snippets.
@@ -51,7 +51,8 @@ Tools are called with plain text (`<tool_call>{{…}}</tool_call>`), not a nativ
 | read | list_dir, read_file, search_files | workspace + Read |
 | write | write_file, edit_file | workspace + Write (asks first) |
 | shell | run_command | workspace + Shell (asks first) |
-| browser | web_search (bundled SearXNG), web_fetch, browser_* (CDP) | Browser toggle |
+| web | web_search (bundled SearXNG), web_fetch | Globe button in the composer |
+| browser | web_fetch, browser_* (CDP) | Browser toggle |
 | computer | screenshot, mouse_click, type_text, press_keys, … | PC control toggle (asks first) |
 | mcp | `mcp__<server>__<tool>` | MCP toggle (asks first) |
 

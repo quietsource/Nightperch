@@ -18,7 +18,7 @@ pub const OLD_KEYS: &[&str] = &["old", "old_string", "old_text"];
 pub const NEW_KEYS: &[&str] = &["new", "new_string", "new_text"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Class { Memory, Read, Write, Shell, Browser, Computer, Mcp }
+pub enum Class { Memory, Read, Write, Shell, Web, Browser, Computer, Mcp }
 
 #[derive(Clone, Debug)]
 pub struct ToolDef { pub name: String, pub desc: String, pub args: String, pub class: Class, pub mutating: bool }
@@ -66,9 +66,14 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
         v.push(d("edit_file", "Replace exact text in a workspace file. 'old' must be copied from the file and match one place (or set replace_all).", r#"{"path":"a.txt","old":"...","new":"...","replace_all":false}"#, Write, true));
     }
     if has_ws && perms.shell { v.push(d("run_command", "Run a PowerShell command with the workspace as working directory (60s limit).", r#"{"command":"git status"}"#, Shell, true)); }
+    if perms.web {
+        v.push(d("web_search", "Search the web. Returns titles, addresses and short extracts; read a page with web_fetch.", r#"{"query":"...","time_range":"day|week|month|year (optional)"}"#, Web, false));
+    }
+    // reading a page belongs to searching as much as to driving a browser
+    if perms.web || perms.browser {
+        v.push(d("web_fetch", "Fetch a URL and return its readable text.", r#"{"url":"https://..."}"#, Web, false));
+    }
     if perms.browser {
-        v.push(d("web_search", "Search the web. Returns titles, addresses and short extracts; read a page with web_fetch.", r#"{"query":"...","time_range":"day|week|month|year (optional)"}"#, Browser, false));
-        v.push(d("web_fetch", "Fetch a URL and return its readable text.", r#"{"url":"https://..."}"#, Browser, false));
         v.push(d("browser_open", "Open a URL in the controlled browser.", r#"{"url":"https://..."}"#, Browser, true));
         v.push(d("browser_read", "Read the current page text and links.", "{}", Browser, false));
         v.push(d("browser_click", "Click an element by CSS selector or visible text.", r#"{"target":"button.submit or Sign in"}"#, Browser, true));
@@ -145,7 +150,133 @@ fn parse_json(raw: &str) -> Result<Value, serde_json::Error> {
     first(raw).or_else(|e| first(&escape_controls(raw)).map_err(|_| e))
 }
 
+// ---- native call syntax ---------------------------------------------------------
+// Gemma-family models answer in the format they were trained on, whatever the prompt asks:
+// <|tool_call>call:web_search{query:<|"|>text<|"|>}<tool_call|>   (quotes are often plain ones)
+
+/// A call written in a model's own syntax, and where it sits in the reply.
+pub struct Native { pub name: String, pub args: Value, pub closed: bool, pub span: std::ops::Range<usize> }
+
+const QUOTE: &str = "<|\"|>";
+
+struct Loose<'a> { s: &'a str, i: usize }
+impl Loose<'_> {
+    fn rest(&self) -> &str { &self.s[self.i..] }
+    fn peek(&self) -> Option<char> { self.rest().chars().next() }
+    fn space(&mut self) { self.i = self.s.len() - self.rest().trim_start().len(); }
+    fn eat(&mut self, t: &str) -> bool { let ok = self.rest().starts_with(t); if ok { self.i += t.len(); } ok }
+
+    /// A string in either kind of quotes; the text so far if it has not been closed.
+    fn quoted(&mut self) -> Option<String> {
+        if self.eat(QUOTE) {
+            let end = self.rest().find(QUOTE);
+            let out = self.rest()[..end.unwrap_or(self.rest().len())].to_string();
+            self.i += out.len() + if end.is_some() { QUOTE.len() } else { 0 };
+            return Some(out);
+        }
+        if !self.eat("\"") { return None; }
+        let mut out = String::new();
+        while let Some(c) = self.peek() {
+            self.i += c.len_utf8();
+            match c {
+                // as elsewhere, a quote only ends the string when what follows can follow one
+                '"' => {
+                    if matches!(self.rest().trim_start().chars().next(), None | Some(',' | '}' | ']' | ':')) { break; }
+                    out.push('"');
+                }
+                '\\' => {
+                    let Some(e) = self.peek() else { break };
+                    self.i += e.len_utf8();
+                    match e { 'n' => out.push('\n'), 't' => out.push('\t'), 'r' => {} '"' | '\\' | '/' => out.push(e), other => { out.push('\\'); out.push(other); } }
+                }
+                c => out.push(c),
+            }
+        }
+        Some(out)
+    }
+
+    /// The next value, and whether it was finished.
+    fn value(&mut self, depth: u8) -> (Value, bool) {
+        self.space();
+        match self.peek() {
+            None => (Value::Null, false),
+            Some(open @ ('{' | '[')) if depth < 12 => {
+                self.i += 1;
+                let (mut map, mut list) = (serde_json::Map::new(), vec![]);
+                let closed = loop {
+                    self.space();
+                    if self.eat(",") { continue; }
+                    if self.eat(if open == '{' { "}" } else { "]" }) { break true; }
+                    if self.peek().is_none() { break false; }
+                    let at = self.i;
+                    if open == '{' {
+                        let key = self.quoted().unwrap_or_else(|| {
+                            let k = self.rest().split([':', ',', '}']).next().unwrap_or("").to_string();
+                            self.i += k.len();
+                            k.trim().to_string()
+                        });
+                        self.space();
+                        if !self.eat(":") { break false; }
+                        let (v, done) = self.value(depth + 1);
+                        map.insert(key, v);
+                        if !done { break false; }
+                    } else {
+                        let (v, done) = self.value(depth + 1);
+                        list.push(v);
+                        if !done { break false; }
+                    }
+                    if self.i == at { break false; }
+                };
+                (if open == '{' { Value::Object(map) } else { Value::Array(list) }, closed)
+            }
+            _ => {
+                if let Some(t) = self.quoted() {
+                    let done = self.s[..self.i].ends_with('"') || self.s[..self.i].ends_with(QUOTE);
+                    return (Value::String(t), done);
+                }
+                let word = self.rest().split([',', '}', ']', '\n']).next().unwrap_or("").to_string();
+                self.i += word.len();
+                let word = word.trim();
+                (serde_json::from_str(word).unwrap_or_else(|_| Value::String(word.to_string())), self.peek().is_some())
+            }
+        }
+    }
+}
+
+/// Calls in native syntax. The tag, or else a known tool name at the start of a line, marks one.
+pub fn native_calls(text: &str) -> Vec<Native> {
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?:<\|tool_call>\s*call:(?:\w+:)?([\w.\-]+)|(?m:^)[ \t]*call:({}|mcp__\w+))\s*\{{", KNOWN.join("|"))).unwrap());
+    let (mut out, mut from) = (vec![], 0);
+    while let Some(c) = HEAD.captures_at(text, from) {
+        let head = c.get(0).unwrap();
+        let name = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str().to_string()).unwrap_or_default();
+        let mut p = Loose { s: text, i: head.end() - 1 };
+        let (args, closed) = p.value(0);
+        let mut end = if closed { p.i } else { text.len() };
+        let after = text[end..].trim_start();
+        if after.starts_with("<tool_call|>") { end = text.len() - after.len() + "<tool_call|>".len(); }
+        out.push(Native { name, args, closed, span: head.start()..end });
+        from = end.max(head.end());
+        if from >= text.len() { break; }
+    }
+    out
+}
+
+/// The text without its native calls, or anything the model went on to make up as their results.
+fn strip_native(text: &str) -> String {
+    let text = text.split("<|tool_response>").next().unwrap_or(text);
+    let (mut out, mut at) = (String::new(), 0);
+    for n in native_calls(text) { out.push_str(&text[at..n.span.start]); at = n.span.end; }
+    out.push_str(&text[at..]);
+    out
+}
+
 pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
+    let text = text.split("<|tool_response>").next().unwrap_or(text);
+    let native = native_calls(text);
+    if !native.is_empty() {
+        return native.into_iter().map(|n| if n.closed { Ok(ToolCall { name: n.name, args: n.args }) } else { Err("the tool call was cut off before it was finished, so nothing was run. Send it again.".to_string()) }).collect();
+    }
     let mut out = vec![];
     for c in CALL.captures_iter(text) {
         let closed = !c[2].is_empty();
@@ -259,6 +390,7 @@ pub fn repair_args(raw: &str) -> Option<Value> {
 pub fn strip_calls(text: &str) -> String {
     static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?m)^[\s`>*-]*(?:{}|mcp__\w+)\s*[:(]?\s*\{{.*$", KNOWN.join("|"))).unwrap());
     static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)```(?:json)?\s*\{\s*"name".*?```"#).unwrap());
+    let text = &strip_native(text);
     // nearly every message has no braces at all: skip the work
     if !text.contains('{') && !text.contains("<tool_call>") { return text.trim().to_string(); }
     let t = CALL.replace_all(text, "");
@@ -592,7 +724,7 @@ pub async fn execute(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, St
             Ok(format!("Saved {} (screen {})", f.display(), o.trim()))
         }
         "list_windows" => ps("Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object { \"$($_.ProcessName): $($_.MainWindowTitle)\" }", None, 15).await,
-        "open_app" => ps(&format!("Start-Process '{}' -ErrorAction Stop; 'launched'", psq(&need(&["target", "app", "url", "path"])?)), None, 15).await,
+        "open_app" => ps_flags(&format!("Start-Process '{}' -ErrorAction Stop; 'launched'", psq(&need(&["target", "app", "url", "path"])?)), None, 15, crate::contain::OUTSIDE).await,
         "mouse_click" => {
             let at = |k: &str| a[k].as_f64().or_else(|| a[k].as_str().and_then(|s| s.trim().parse().ok())).map(|v| v.round() as i64).ok_or_else(|| format!("'{k}' is required"));
             let (x, y) = (at("x")?, at("y")?);
@@ -654,11 +786,14 @@ impl Drop for Tree {
     }
 }
 
-pub async fn ps(script: &str, cwd: Option<&Path>, secs: u64) -> Result<String, String> {
+pub async fn ps(script: &str, cwd: Option<&Path>, secs: u64) -> Result<String, String> { ps_flags(script, cwd, secs, 0).await }
+
+/// `ps` with extra process creation flags.
+async fn ps_flags(script: &str, cwd: Option<&Path>, secs: u64, flags: u32) -> Result<String, String> {
     use std::process::Stdio;
     let script = format!("$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $false; $OutputEncoding=[Console]::OutputEncoding }} catch {{}}\n{script}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}");
     let mut cmd = tokio::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).creation_flags(0x08000000);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).creation_flags(0x08000000 | flags);
     if let Some(c) = cwd { cmd.current_dir(c); }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let mut tree = Tree(child.id());

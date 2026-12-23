@@ -57,7 +57,6 @@ pub fn engine_models_dir() -> PathBuf {
     data::adopt(m.join("cypher-engine"), m.join("nightperch-engine"))
 }
 fn config_file() -> PathBuf { data::home().join("engine-models.json") }
-fn pid_file() -> PathBuf { data::home().join("engine.pid") }
 
 /// System RAM the engine leaves to the OS and other programs when the buffer is switched on.
 const HOST_RAM_RESERVE: u64 = 3 << 30;
@@ -100,7 +99,6 @@ pub fn start_blocking() -> Result<Handle, String> {
     cmd.env("PERCHCORE_CONTEXT_EXTEND_FILE", extend_file());
     hidden(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("couldn't start the engine: {e}"))?;
-    let _ = std::fs::write(pid_file(), child.id().to_string());
     let stdin = child.stdin.take();
     let out = child.stdout.take().ok_or("engine produced no output")?;
     *CHILD.lock().unwrap() = Some((child, stdin));
@@ -164,15 +162,6 @@ fn context_step(want: u32, native: u32) -> u32 {
 
 pub fn stop() {
     if let Some((mut c, stdin)) = CHILD.lock().unwrap().take() { drop(stdin); std::thread::sleep(std::time::Duration::from_millis(150)); let _ = c.kill(); let _ = c.wait(); }
-    let _ = std::fs::remove_file(pid_file());
-}
-
-/// Lock-free kill used on exit (by pid file).
-pub fn kill_now() {
-    if let Ok(s) = std::fs::read_to_string(pid_file()) {
-        if let Ok(pid) = s.trim().parse::<u32>() { let mut c = Command::new("taskkill"); c.args(["/PID", &pid.to_string(), "/F", "/T"]); hidden(&mut c); let _ = c.output(); }
-    }
-    let _ = std::fs::remove_file(pid_file());
 }
 
 // ------------------------------------------------------------------ REST client

@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-mod anim; mod app; mod art; mod cfg; mod gguf; mod browser; mod chat; mod data; mod dump; mod engine; mod guard; mod monitor; mod hf; mod icons; mod livecall; mod llm; mod mcp; mod memory; mod menu; mod neural; mod runtime; mod search; mod skills; mod slash; mod attach; mod squeeze; mod store; mod theme; mod tools; mod tray; mod ui; mod ui2; mod ui3;
+mod anim; mod app; mod art; mod cfg; mod gguf; mod browser; mod chat; mod contain; mod data; mod dump; mod engine; mod guard; mod monitor; mod hf; mod icons; mod livecall; mod llm; mod mcp; mod memory; mod menu; mod neural; mod runtime; mod search; mod skills; mod slash; mod attach; mod squeeze; mod store; mod theme; mod tools; mod tray; mod ui; mod ui2; mod ui3;
 
 use app::{App, Msg};
 use iced::{window, Size, Task};
@@ -8,7 +8,8 @@ fn update(app: &mut App, m: Msg) -> Task<Msg> {
     let quiet = matches!(m, Msg::Frame(_) | Msg::Hover(_) | Msg::Unhover(_) | Msg::HoverMsg(_) | Msg::UnhoverMsg(_) | Msg::Scrolled(_) | Msg::ThinkScrolled(_) | Msg::ScrubHover(_) | Msg::ScrubLeave(_) | Msg::SampleUsage | Msg::Usage(_));
     let t = app.update(m);
     if !quiet { app.after_update(); }
-    if app.take_scan() { Task::batch([t, App::scan_task()]) } else { t }
+    let t = if app.take_scan() { Task::batch([t, App::scan_task()]) } else { t };
+    Task::batch([t, app.take_headers()])
 }
 
 fn main() -> iced::Result {
@@ -17,6 +18,8 @@ fn main() -> iced::Result {
         dump::write(&out);
         return Ok(());
     }
+    // before anything can be started
+    contain::contain();
     // a second launch just brings the running window forward
     if !tray::claim() { return Ok(()); }
     iced::application(App::boot, update, App::view)

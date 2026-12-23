@@ -142,10 +142,10 @@ impl App {
                 }, |r| Msg::Ui(Act::Exported(r)));
             }
             Act::Exported(r) => match r { Ok(p) => { if !p.is_empty() { self.toast("Chat exported.", false); } } Err(e) => self.toast(format!("Couldn't export: {e}"), true) },
-            Act::ShowFolder(p) => { if p.is_dir() { let _ = std::process::Command::new("explorer").arg(p).spawn(); } else { self.toast("That folder is no longer there.", true); } }
+            Act::ShowFolder(p) => { if p.is_dir() { let _ = crate::contain::open_outside(std::process::Command::new("explorer").arg(p)); } else { self.toast("That folder is no longer there.", true); } }
             Act::Reveal(p) => {
                 use std::os::windows::process::CommandExt;
-                if p.exists() { let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display().to_string().replace('/', "\\"))).spawn(); }
+                if p.exists() { let _ = crate::contain::open_outside(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display().to_string().replace('/', "\\")))); }
                 else { self.toast("That file is no longer there.", true); }
             }
             Act::OpenUrl(u) => return self.update(Msg::Link(u.into())),

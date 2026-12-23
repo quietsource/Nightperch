@@ -18,7 +18,7 @@ Windows SmartScreen may warn you the first time.
 - **Projects and gated tools** – file, shell, browser, PC-control and MCP tools, confined per project, with ask-first approvals.
 - **Private web search** – a bundled [SearXNG](https://github.com/searxng/searxng) starts when the model searches and is
   torn down when its turn ends. It listens on 127.0.0.1 only, on a random port, behind a per-session key. Nothing to
-  install; turn on the Browser toggle to use it.
+  install; click the globe in the composer to use it.
 - **Live tool activity** – file edits, commands and the task list appear while the model is still writing them.
 - **Memory** – full message log with search; each turn's context is budgeted from facts, summary, recent turns and recall.
 - **Skills and MCP** – reusable `.md` skills, plus stdio and HTTP MCP servers.

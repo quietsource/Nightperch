@@ -215,28 +215,7 @@ static SERVER: Mutex<Option<tokio::process::Child>> = Mutex::new(None);
 
 pub fn stop() {
     if let Some(mut c) = SERVER.lock().unwrap().take() { let _ = c.start_kill(); }
-    let _ = std::fs::remove_file(data::pid_file());
 }
-/// Kill a llama-server left over from a crashed session.
-pub fn kill_stale() {
-    if let Ok(s) = std::fs::read_to_string(data::pid_file()) {
-        if let Ok(pid) = s.trim().parse::<u32>() { let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).hidden().output(); }
-        let _ = std::fs::remove_file(data::pid_file());
-    }
-}
-
-/// Fast, lock-free shutdown used on exit: kills the model + embedding servers by pid file.
-pub fn kill_children_now() {
-    crate::search::stop();
-    crate::engine::kill_now();
-    for f in [data::pid_file(), data::home().join("embed.pid")] {
-        if let Ok(s) = std::fs::read_to_string(&f) {
-            if let Ok(pid) = s.trim().parse::<u32>() { let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).hidden().output(); }
-        }
-        let _ = std::fs::remove_file(&f);
-    }
-}
-
 pub fn free_port() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").map(|l| l.local_addr().unwrap().port()).unwrap_or(18080) }
 
 pub async fn start(exe: String, model: String, cfg: ModelCfg) -> Result<u16, String> {
@@ -250,7 +229,6 @@ pub async fn start(exe: String, model: String, cfg: ModelCfg) -> Result<u16, Str
     cmd.stdout(log).stderr(log2).kill_on_drop(true).creation_flags(0x08000000);
     if let Some(d) = Path::new(&exe).parent() { cmd.current_dir(d); }
     let child = cmd.spawn().map_err(|e| format!("could not launch llama-server: {e}"))?;
-    if let Some(pid) = child.id() { let _ = std::fs::write(data::pid_file(), pid.to_string()); }
     *SERVER.lock().unwrap() = Some(child);
     let client = reqwest::Client::new();
     for _ in 0..900 {

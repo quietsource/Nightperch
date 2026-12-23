@@ -18,14 +18,17 @@ pub struct Perms {
     pub computer: bool,
     #[serde(default)]
     pub mcp: bool,
+    /// Web search and page reading, apart from driving a browser.
+    #[serde(default)]
+    pub web: bool,
     pub approval: Approval,
 }
 impl Perms {
     pub fn workspace_default() -> Self {
-        Perms { read: true, write: true, shell: true, browser: false, computer: false, mcp: true, approval: Approval::Ask }
+        Perms { read: true, write: true, shell: true, browser: false, computer: false, mcp: true, web: false, approval: Approval::Ask }
     }
     pub fn free_default() -> Self {
-        Perms { read: false, write: false, shell: false, browser: false, computer: false, mcp: false, approval: Approval::Ask }
+        Perms { read: false, write: false, shell: false, browser: false, computer: false, mcp: false, web: false, approval: Approval::Ask }
     }
 }
 
