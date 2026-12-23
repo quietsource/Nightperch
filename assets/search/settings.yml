@@ -1,0 +1,25 @@
+# The bundled SearXNG, as Nightperch runs it: a private JSON search service for one session.
+use_default_settings: true
+general:
+  debug: false
+  instance_name: "Nightperch Search"
+  enable_metrics: false
+search:
+  safe_search: 0
+  autocomplete: ""
+  favicon_resolver: ""
+  formats:
+    - html
+    - json
+server:
+  # replaced by a fresh random value on every start (SEARXNG_SECRET)
+  secret_key: "set-at-start"
+  bind_address: "127.0.0.1"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+valkey:
+  url: false
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 8.0

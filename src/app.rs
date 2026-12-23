@@ -1437,6 +1437,8 @@ impl App {
         if chat { Task::batch([show, iced::widget::operation::focus(COMPOSER)]) } else { show }
     }
     pub fn after_update(&mut self) {
+        // the search engine lives only as long as the turn that is using it
+        if !self.working() { crate::search::stop(); }
         self.sync_bars();
         let p = self.perms();
         for (k, v) in [("read", p.read), ("write", p.write), ("shell", p.shell), ("browser", p.browser), ("computer", p.computer), ("mcp", p.mcp), ("approval", p.approval == Approval::Ask), ("rambuf", self.settings.ram_buffer)] {

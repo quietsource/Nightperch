@@ -114,7 +114,7 @@ pub fn partial_json(raw: &str) -> (Value, bool) {
 // ---- finding calls in a reply that is still arriving ----------------------------
 
 const TAG: &str = "<tool_call>";
-static BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[\s`>*-]*((?:todo_write|write_file|edit_file|read_file|list_dir|search_files|run_command|web_fetch|skill_create|remember|recall|browser_\w+|mcp__\w+))\s*[:(]?\s*\{").unwrap());
+static BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[\s`>*-]*((?:todo_write|write_file|edit_file|read_file|list_dir|search_files|run_command|web_search|web_fetch|skill_create|remember|recall|browser_\w+|mcp__\w+))\s*[:(]?\s*\{").unwrap());
 static FENCED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"```(?:json|tool_call)?\s*(\{\s*"name")"#).unwrap());
 
 fn call_from(name: &str, mut args: Value, closed: bool) -> LiveCall {
@@ -225,6 +225,7 @@ fn headline(c: &LiveCall) -> (&'static str, String) {
         "search_files" => ("search", with("Searching for", first(a, &["pattern", "query"]))),
         "run_command" => ("terminal", "Running a command".into()),
         "todo_write" => ("check", "Updating the task list".into()),
+        "web_search" => ("search", with("Searching the web for", first(a, &["query", "q"]))),
         "web_fetch" => ("globe", with("Fetching", first(a, &["url"]))),
         "skill_create" => ("sparkles", with("Saving the skill", first(a, &["name"]))),
         "" => ("wrench", "Preparing a tool call".into()),
@@ -244,7 +245,7 @@ pub fn card<'a>(c: &LiveCall, changes: Option<El<'a>>, spinner: Option<El<'a>>) 
     let mut col = column![head].spacing(8);
     match c.name.as_str() {
         "run_command" => { let cmd = first(a, &["command"]); if !cmd.is_empty() { col = col.push(code(tail(cmd, 8), MUTED)); } }
-        "write_file" | "edit_file" | "skill_create" | "todo_write" | "read_file" | "list_dir" | "search_files" | "web_fetch" | "" => {}
+        "write_file" | "edit_file" | "skill_create" | "todo_write" | "read_file" | "list_dir" | "search_files" | "web_search" | "web_fetch" | "" => {}
         _ => { if a.as_object().is_some_and(|o| !o.is_empty()) { col = col.push(txt(short(&a.to_string(), 140), 12.0, FAINT).font(Font::MONOSPACE)); } }
     }
     container(col).padding(pad(10.0, 14.0)).width(Length::Fill).style(theme::card_plain(hex(0x171B21), 14.0)).into()

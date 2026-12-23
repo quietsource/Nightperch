@@ -33,6 +33,8 @@ RestartApplications=no
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
 
 [InstallDelete]
+; the search bundle is replaced whole, so nothing from an older one is left to be loaded
+Type: filesandordirs; Name: "{app}\search"
 ; what the app left behind under its old name (its data is elsewhere and is carried over by the app)
 Type: filesandordirs; Name: "{localappdata}\Programs\Cypher"
 Type: files; Name: "{autoprograms}\Cypher.lnk"
@@ -42,6 +44,7 @@ Type: files; Name: "{autodesktop}\Cypher.lnk"
 Source: "..\.tools\target\release\nightperch.exe"; DestDir: "{app}"; DestName: "Nightperch.exe"; Flags: ignoreversion
 Source: "..\Prompt.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\search\*"; DestDir: "{app}\search"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\engine\*"; DestDir: "{app}\engine"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

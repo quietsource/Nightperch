@@ -51,7 +51,7 @@ Tools are called with plain text (`<tool_call>{{…}}</tool_call>`), not a nativ
 | read | list_dir, read_file, search_files | workspace + Read |
 | write | write_file, edit_file | workspace + Write (asks first) |
 | shell | run_command | workspace + Shell (asks first) |
-| browser | web_fetch, browser_* (CDP) | Browser toggle |
+| browser | web_search (bundled SearXNG), web_fetch, browser_* (CDP) | Browser toggle |
 | computer | screenshot, mouse_click, type_text, press_keys, … | PC control toggle (asks first) |
 | mcp | `mcp__<server>__<tool>` | MCP toggle (asks first) |
 

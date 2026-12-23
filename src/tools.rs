@@ -67,6 +67,7 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
     }
     if has_ws && perms.shell { v.push(d("run_command", "Run a PowerShell command with the workspace as working directory (60s limit).", r#"{"command":"git status"}"#, Shell, true)); }
     if perms.browser {
+        v.push(d("web_search", "Search the web. Returns titles, addresses and short extracts; read a page with web_fetch.", r#"{"query":"...","time_range":"day|week|month|year (optional)"}"#, Browser, false));
         v.push(d("web_fetch", "Fetch a URL and return its readable text.", r#"{"url":"https://..."}"#, Browser, false));
         v.push(d("browser_open", "Open a URL in the controlled browser.", r#"{"url":"https://..."}"#, Browser, true));
         v.push(d("browser_read", "Read the current page text and links.", "{}", Browser, false));
@@ -177,7 +178,7 @@ pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
     out
 }
 
-const KNOWN: &[&str] = &["todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_fetch", "browser_open", "browser_read", "browser_click", "browser_type", "browser_eval", "browser_screenshot", "screenshot", "list_windows", "open_app", "mouse_click", "type_text", "press_keys"];
+const KNOWN: &[&str] = &["todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_click", "browser_type", "browser_eval", "browser_screenshot", "screenshot", "list_windows", "open_app", "mouse_click", "type_text", "press_keys"];
 
 /// Small models often drop the <tool_call> wrapper: accept `tool_name {json}` lines and bare
 /// `{"name":..,"arguments":..}` objects (also inside code fences), for known tool names only.
@@ -578,6 +579,10 @@ pub async fn execute(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, St
         "run_command" => {
             let r = root()?;
             ps(&need(&["command", "cmd"])?, Some(&r), 60).await
+        }
+        "web_search" => {
+            let count = arg(a, &["count", "max_results"]).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(8);
+            crate::search::search(&need(&["query", "q"])?, &s("time_range"), count as usize).await
         }
         "web_fetch" => web_fetch(&s("url")).await,
         n if n.starts_with("browser_") => crate::browser::run(n, a).await,

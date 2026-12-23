@@ -227,6 +227,7 @@ pub fn kill_stale() {
 
 /// Fast, lock-free shutdown used on exit: kills the model + embedding servers by pid file.
 pub fn kill_children_now() {
+    crate::search::stop();
     crate::engine::kill_now();
     for f in [data::pid_file(), data::home().join("embed.pid")] {
         if let Ok(s) = std::fs::read_to_string(&f) {
