@@ -19,6 +19,7 @@ pub fn write(path: &str) {
     let base = format!("{}\n\nToday is <current date>.\nYou are working inside the workspace “{}” at {}. File and shell tools are confined to it.\n\n{}", settings.system_prompt, ws.name, ws.root, tools::prompt(&defs, &sk));
     // the same additions the app makes for a project chat
     let base = format!("{base}\n## Task list\nFor any job with three or more steps, call todo_write with the plan before starting, and call it again whenever a step starts or finishes.\n\n{}\n{}\n\n{}", crate::guard::project_prompt(true, true, true, true, true), crate::guard::RESEARCH, crate::guard::DIRECTIVE);
+    let base = format!("{base}\n\n{}", crate::guard::COMPUTER);
     let mut with_skill = base.clone();
     for k in skills::relevant(&sk, "please do a release build") { with_skill.push_str(&format!("\n\n## Skill that applies to this request: {}\n{}\n(Follow it. It was saved earlier so you don't have to rediscover it.)", k.name, k.instructions)); }
     let convs = store.conversations();
@@ -52,8 +53,8 @@ Tools are called with plain text (`<tool_call>{{…}}</tool_call>`), not a nativ
 | write | write_file, edit_file | workspace + Write (asks first) |
 | shell | run_command | workspace + Shell (asks first) |
 | web | web_search (bundled SearXNG), web_fetch | Globe button in the composer |
-| browser | web_fetch, browser_* (CDP) | Browser toggle |
-| computer | screenshot, mouse_click, type_text, press_keys, … | PC control toggle (asks first) |
+| browser | web_fetch, browser_* (a separate browser, over CDP) | Browser toggle |
+| computer | look, click, type_text, press_keys, scroll, drag, do_steps, point, … | PC control toggle (asks first; sending, paying and deleting always ask) |
 | mcp | `mcp__<server>__<tool>` | MCP toggle (asks first) |
 
 File paths are canonicalised and rejected if they escape the workspace root. The gate is enforced again at execution time, not just in the prompt.
@@ -64,6 +65,12 @@ File paths are canonicalised and rejected if they escape the workspace root. The
 
 ```text
 {base}
+```
+
+## Live voice conversations (added while one is open)
+
+```text
+{spoken}
 ```
 
 ## 4. Auto-injected skill (appended when a request matches)
@@ -112,7 +119,7 @@ New messages to fold in:
 {trail}
 ```
 "#,
-        base = base, directive = skills::creation_directive(trail).trim_start(), extract = skills::extraction_prompt("<recent transcript>"),
+        base = base, spoken = crate::guard::SPOKEN, directive = skills::creation_directive(trail).trim_start(), extract = skills::extraction_prompt("<recent transcript>"),
         sys = rep.sys_tok, facts = rep.facts_tok, summ = rep.summary_tok, ret = rep.retrieved_tok,
         full = msgs.first().map(|m| m.content.clone()).unwrap_or_default(), trail = trail);
     let _ = std::fs::write(path, md);

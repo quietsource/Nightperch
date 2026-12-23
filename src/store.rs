@@ -58,13 +58,16 @@ pub struct Settings {
     pub active_remote: Option<(String, String)>,
     /// per local model file: which engine runs it (`nightperch` or `llama`); unset = automatic
     pub engine_pref: std::collections::HashMap<String, String>,
+    /// live conversation: which voice, and how fast it talks
+    pub voice: u8,
+    pub voice_speed: f32,
 }
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             cfg: Default::default(), model_cfgs: Default::default(),
             system_prompt: "You are Nightperch, a precise, warm and capable local AI assistant. Be direct, think carefully, and prefer concrete answers over filler.".into(),
-            tray_close: true, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(),
+            tray_close: true, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0,
         }
     }
 }

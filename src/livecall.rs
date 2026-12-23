@@ -114,7 +114,7 @@ pub fn partial_json(raw: &str) -> (Value, bool) {
 // ---- finding calls in a reply that is still arriving ----------------------------
 
 const TAG: &str = "<tool_call>";
-static BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[\s`>*-]*((?:todo_write|write_file|edit_file|read_file|list_dir|search_files|run_command|web_search|web_fetch|skill_create|remember|recall|browser_\w+|mcp__\w+))\s*[:(]?\s*\{").unwrap());
+static BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[\s`>*-]*((?:todo_write|write_file|edit_file|read_file|list_dir|search_files|run_command|web_search|web_fetch|skill_create|remember|recall|browser_\w+|click|type_text|press_keys|do_steps|open_app|focus_window|mcp__\w+))\s*[:(]?\s*\{").unwrap());
 static FENCED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"```(?:json|tool_call)?\s*(\{\s*"name")"#).unwrap());
 
 fn call_from(name: &str, mut args: Value, closed: bool) -> LiveCall {
@@ -237,9 +237,27 @@ fn headline(c: &LiveCall) -> (&'static str, String) {
         "web_fetch" => ("globe", with("Fetching", first(a, &["url"]))),
         "skill_create" => ("sparkles", with("Saving the skill", first(a, &["name"]))),
         "" => ("wrench", "Preparing a tool call".into()),
+        "look" => ("monitor", "Looking at the screen".into()),
+        "click" => ("pointer", "Clicking".into()),
+        "type_text" => ("pencil", with("Typing", first(a, &["text"]))),
+        "press_keys" => ("terminal", with("Pressing", first(a, &["keys"]))),
+        "scroll" => ("pointer", "Scrolling".into()),
+        "drag" => ("pointer", "Dragging".into()),
+        "do_steps" => ("pointer", "Working through steps".into()),
+        "open_app" => ("monitor", with("Opening", first(a, &["target", "app", "url", "path"]))),
+        "focus_window" => ("monitor", with("Switching to", first(a, &["title"]))),
+        "list_windows" => ("monitor", "Checking open windows".into()),
+        "point" => ("pointer", "Pointing it out".into()),
+        "wait" => ("monitor", "Waiting".into()),
         n if n.starts_with("browser_") => ("globe", with(&n.replace('_', " "), first(a, &["url", "target", "selector"]))),
         n => ("wrench", n.trim_start_matches("mcp__").replace("__", " · ").replace('_', " ")),
     }
+}
+
+/// The same line, for the on-screen bar.
+pub fn headline_of(c: &crate::tools::ToolCall) -> String {
+    let live = LiveCall { name: c.name.clone(), args: c.args.clone(), closed: true };
+    headline(&live).1
 }
 
 /// File calls show only how many lines change; commands show what will run.

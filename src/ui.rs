@@ -545,7 +545,7 @@ impl App {
                 let ok = !first.contains("status=\"error\"") && !first.contains("status=\"denied\"");
                 let name = m.content.split("name=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("tool").to_string();
                 // only the start is ever shown: do not copy a whole file every frame
-                let body: String = m.content.lines().skip(1).flat_map(|l| l.chars().chain([' '])).take(2000).collect::<String>().replace("</tool_result>", "");
+                let body: String = crate::attach::typed(&m.content).lines().skip(1).flat_map(|l| l.chars().chain([' '])).take(2000).collect::<String>().replace("</tool_result>", "");
                 let open = self.expanded.contains(&m.id);
                 let shown = if open { body.chars().take(1800).collect::<String>() } else { short(body.trim(), 100) };
                 let mut head = row![icon(if ok { "check" } else { "x" }, 12.0, if ok { TEAL } else { RED }), txt(name.replace('_', " "), 12.5, TEXT)].spacing(9).align_y(Alignment::Center);
@@ -686,7 +686,7 @@ impl App {
                 let send = if busy { self.tap("stop", icon("stop", 16.0, TEXT), Some(Msg::Stop), Look { base: hex(0x7A2F3C), hover: hex(0x94384A), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(10.0, 10.0), width: Length::Shrink }) }
             else { self.tap("send", icon("send", 17.0, if has_text { ON_PRIMARY } else { FAINT }), if has_text { Some(Msg::Send) } else { None }, Look { base: if has_text { PRIMARY } else { SURFACE3 }, hover: if has_text { hex(0xB6C4FF) } else { SURFACE3 }, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(10.0, 10.0), width: Length::Shrink }) };
         let shield_col = MUTED; // same quiet tone as the other composer controls
-        let bottom = row![circle("attach", "plus", MUTED, Some(Msg::OpenPop(Pop::Attach))), circle("gate", "shield", shield_col, Some(Msg::OpenPop(Pop::Shield))), self.web_toggle(p.web), self.proj_chip(), fill(), self.composer_extras(), model, send].spacing(8).align_y(Alignment::Center);
+        let bottom = row![circle("attach", "plus", MUTED, Some(Msg::OpenPop(Pop::Attach))), circle("gate", "shield", shield_col, Some(Msg::OpenPop(Pop::Shield))), self.web_toggle(p.web), self.voice_button(), self.proj_chip(), fill(), self.composer_extras(), model, send].spacing(8).align_y(Alignment::Center);
         let mut inside: Column<'_, Msg> = column![];
         if !self.attachments.is_empty() { inside = inside.push(container(self.attach_cards(&self.attachments, true)).padding(Padding { top: 2.0, left: 4.0, right: 4.0, bottom: 4.0 })); }
         let card = container(inside.push(ctx(Target::Editor(Editor::Composer), editor)).push(gap(0.0, 8.0)).push(bottom)).padding(pad(10.0, 10.0)).style(theme::floating(hex(0x181C23), 26.0));
@@ -694,6 +694,7 @@ impl App {
         if let Some(t) = self.todo_card() { stacked = stacked.push(t); }
         if let Some(m) = self.monitor_strip() { stacked = stacked.push(m); }
         if let Some(c) = &self.pending { stacked = stacked.push(self.approval_dock(c)); }
+        if self.talk.on { stacked = stacked.push(self.voice_strip()); }
         container(stacked.push(card)).padding(pad(10.0, 24.0)).center_x(Length::Fill).into()
     }
 
@@ -701,6 +702,30 @@ impl App {
     fn web_toggle(&self, on: bool) -> El<'_> {
         let look = Look { base: alpha(SURFACE3, 0.0), hover: SURFACE3, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(9.0, 9.0), width: Length::Shrink };
         self.tap("web", icon("globe", 16.0, if on { PRIMARY } else { MUTED }), Some(Msg::TogglePerm("web")), look)
+    }
+
+    /// Start or end a spoken conversation.
+    fn voice_button(&self) -> El<'_> {
+        let on = self.talk.on;
+        let look = Look { base: if on { alpha(PRIMARY, 0.18) } else { alpha(SURFACE3, 0.0) }, hover: SURFACE3, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(9.0, 9.0), width: Length::Shrink };
+        self.tap("mic", icon("mic", 16.0, if on { PRIMARY } else { MUTED }), Some(Msg::VoiceToggle), look)
+    }
+
+    /// The conversation's state, above the message box.
+    fn voice_strip(&self) -> El<'_> {
+        let t = &self.talk;
+        let (state, col, line) = if !t.ready { ("Getting ready", AMBER, String::new()) }
+            else if t.muted { ("Muted", MUTED, String::new()) }
+            else if t.hearing { ("Listening", TEAL, String::new()) }
+            else if t.speaking { ("Speaking", PRIMARY, t.said.clone()) }
+            else if self.working() { ("Thinking", AMBER, t.heard.clone()) }
+            else { ("Listening", TEAL, if t.heard.is_empty() { "Just start talking".into() } else { t.heard.clone() }) };
+        let size = 9.0 + t.level * 9.0;
+        let orb = container(container(space()).width(Length::Fixed(size)).height(Length::Fixed(size)).style(theme::card_plain(col, size / 2.0))).width(20).height(20).center_x(20).center_y(20);
+        let body = row![orb, bold(state, 13.0, col), txt(short(&line, 70), 12.5, MUTED), fill(),
+            self.btn("vmute", None, if t.muted { "Unmute" } else { "Mute" }, Some(Msg::VoiceMute), Look::tonal().p(pad(5.0, 12.0)), TEXT),
+            self.btn("vend", None, "End", Some(Msg::VoiceToggle), Look::tonal().p(pad(5.0, 12.0)), TEXT)].spacing(10).align_y(Alignment::Center);
+        container(body).padding(pad(6.0, 14.0)).width(Length::Fill).style(theme::floating(hex(0x181C23), 18.0)).into()
     }
 
     /// Green +added / red -removed line counts.

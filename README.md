@@ -5,6 +5,8 @@ tools scoped to a project folder, and let them remember and learn.
 
 ![Chat: the model writing a file, with live line counts and its task list](docs/chat.png)
 
+![Voice: pick how your assistant sounds](docs/voice.png)
+
 ![Models: recommendations for this PC from the Nightperch Engine](docs/models.png)
 
 ## Download
@@ -16,6 +18,15 @@ Windows SmartScreen may warn you the first time.
 - **Model browser** – search Hugging Face, see per-quantization sizes and fit hints, download with pause and resume.
 - **Per-model settings** – context, GPU offload, batching, KV cache quantization, sampling and more.
 - **Projects and gated tools** – file, shell, browser, PC-control and MCP tools, confined per project, with ask-first approvals.
+- **Live voice conversations** – press the microphone (or Ctrl+Alt+Space from anywhere) and just talk. It answers aloud in
+  one of 28 voices, waits for you to finish your thought, and stops when you talk over it. Nightperch installs the voice
+  engine for you (about 1 GB, once); audio never leaves your PC.
+- **PC control** – it sees your screen and the controls on it, works your own apps and browser with real clicks and typing
+  while you watch, and can be steered by voice as it goes. It can also just point things out and let you do them. A bar at
+  the top of the screen shows what it is doing; press Stop or Esc twice to end it, and move the mouse to pause it.
+  Sending, paying and deleting always wait for your yes, and it never types into password fields. Use a vision model so
+  it can see the screen; other models work from the list of controls.
+- **Browser control** – a separate, clean browser it can read and drive for research.
 - **Private web search** – a bundled [SearXNG](https://github.com/searxng/searxng) starts when the model searches and is
   torn down when its turn ends. It listens on 127.0.0.1 only, on a random port, behind a per-session key. Nothing to
   install; click the globe in the composer to use it.
@@ -63,6 +74,12 @@ Nightperch is licensed under the [GNU General Public License v3.0](LICENSE).
 The engine in `engine/` is a modified fork of an Apache License 2.0 project and remains under Apache-2.0; see
 [engine/LICENSE](engine/LICENSE) and [engine/NOTICE](engine/NOTICE). Other bundled third-party code keeps its own
 license notices.
+
+Voice is downloaded on request: [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0),
+[Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voices (Apache-2.0),
+[Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) speech recognition (CC-BY-4.0, NVIDIA),
+[Smart Turn](https://github.com/pipecat-ai/smart-turn) (BSD-2-Clause) and
+[LiveKit](https://github.com/livekit/python-sdks) audio processing (Apache-2.0).
 
 The installer also carries, as separate programs: [SearXNG](https://github.com/searxng/searxng) (AGPL-3.0, shipped as
 unmodified source), [uv](https://github.com/astral-sh/uv) (MIT or Apache-2.0) and

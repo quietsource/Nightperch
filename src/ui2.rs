@@ -471,9 +471,10 @@ impl App {
 
     pub fn settings_view(&self) -> El<'_> {
         let s = &self.settings;
-        let tabs = self.tabs("st", ["General", "Generation", "Hardware"].iter().enumerate().map(|(i, l)| (l.to_string(), self.set_tab == i as u8, Msg::SetTab(i as u8))).collect());
+        let tabs = self.tabs("st", ["General", "Generation", "Hardware", "Voice"].iter().enumerate().map(|(i, l)| (l.to_string(), self.set_tab == i as u8, Msg::SetTab(i as u8))).collect());
         let body: El<'_> = match self.set_tab {
             1 => self.cfg_panel(),
+            3 => self.voice_settings(),
             2 => {
                 let mut backends = row![].spacing(4);
                 for (v, l) in [("auto", "Auto"), ("cpu", "CPU"), ("vulkan", "Vulkan"), ("cuda", "CUDA")] { backends = backends.push(self.tap(&format!("be{v}"), txt(l, 12.5, if s.backend == v { TEXT } else { MUTED }), Some(Msg::SetBackend(v.into())), Look::chip(s.backend == v).p(pad(6.0, 13.0)))); }
@@ -495,6 +496,36 @@ impl App {
     }
 }
 
+
+impl App {
+    fn voice_settings(&self) -> El<'_> {
+        let s = &self.settings;
+        if !self.talk.installed {
+            let action: El<'_> = match &self.talk.installing {
+                Some((p, what)) => column![txt(format!("{:.0}% · {what}", p * 100.0), 12.5, MUTED), self.bar(*p, PRIMARY, 6.0)].spacing(6).width(Length::Fixed(260.0)).into(),
+                None => self.btn("vinstall", Some("download"), "Install voice", Some(Msg::VoiceInstall), Look::primary(), ON_PRIMARY),
+            };
+            return column![list(vec![self.setting("Live voice", "Talk with your model out loud: it listens, answers in a natural voice, and you can interrupt. Everything runs on this PC.", action)]),
+                txt(format!("Downloads {} once: speech recognition, turn taking and 28 voices.", crate::voice::SIZE), 12.0, FAINT)].spacing(12).into();
+        }
+        let mut speeds = row![].spacing(4);
+        for (v, l) in [(0.85, "Slower"), (1.0, "Normal"), (1.15, "Faster"), (1.3, "Fastest")] {
+            let on = (s.voice_speed - v).abs() < 0.01;
+            speeds = speeds.push(self.tap(&format!("vs{l}"), txt(l, 12.0, if on { TEXT } else { MUTED }), Some(Msg::VoiceSpeed(v)), Look::chip(on).p(pad(5.0, 10.0))));
+        }
+        let mut voices: Vec<El<'_>> = vec![];
+        for (id, name, about) in crate::voice::VOICES {
+            let on = s.voice == id;
+            let pick: El<'_> = if on { txt("In use", 12.0, PRIMARY).into() } else { self.btn(&format!("vp{id}"), None, "Use", Some(Msg::VoicePick(id)), Look::tonal().p(pad(5.0, 14.0)), TEXT) };
+            let play = self.tap(&format!("vh{id}"), icon("play", 14.0, TEXT), Some(Msg::VoiceSample(id)), Look::tonal().p(pad(7.0, 7.0)));
+            voices.push(self.setting(name, about, row![play, pick].spacing(10).align_y(Alignment::Center).into()));
+        }
+        column![list(vec![
+                self.setting("Talk", "The microphone beside the message box, or Ctrl+Alt+Space from anywhere.", self.btn("vtalk", Some("mic"), if self.talk.on { "End conversation" } else { "Start talking" }, Some(Msg::VoiceToggle), Look::primary(), ON_PRIMARY)),
+                self.setting("Speaking speed", "Press a voice's play button to hear it.", speeds.into()),
+            ]), group("Voice", list(voices).into())].spacing(22).into()
+    }
+}
 
 trait IntoCatalog<'a> { fn into_catalog(self, id: String) -> El<'a>; }
 impl<'a, T: Into<El<'a>>> IntoCatalog<'a> for T { fn into_catalog(self, id: String) -> El<'a> { ctx(Target::CatalogModel(id), self) } }

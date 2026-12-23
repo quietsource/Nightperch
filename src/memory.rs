@@ -241,7 +241,7 @@ pub fn build(store: &Store, conv: &Conversation, ws: Option<&Workspace>, base_sy
             // near-duplicate turns (same template, different numbers) take one slot, not ten
             let sig: String = m.content.chars().filter(|c| !c.is_ascii_digit() && !c.is_whitespace() && *c != '#' && *c != '(' && *c != ')').take(70).collect::<String>().to_lowercase();
             if sig.len() >= 40 && !seen_sig.insert(sig) { continue; }
-            let text = clip(&m.content, 420);
+            let text = clip(crate::attach::typed(&m.content), 420);
             let line = match &from_chat {
                 Some(t) => format!("• [{} in “{}”] {}\n", m.role, t, text),
                 None => format!("• [earlier {} #{}] {}\n", m.role, m.id, text),

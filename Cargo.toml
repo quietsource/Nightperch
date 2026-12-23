@@ -1,6 +1,6 @@
 [package]
 name = "nightperch"
-version = "0.1.0"
+version = "0.2.0"
 license = "GPL-3.0-only"
 authors = ["quietsource"]
 edition = "2021"
@@ -24,7 +24,9 @@ anyhow = "1"
 rfd = "0.15"
 base64 = "0.22"
 tungstenite = "0.24"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_SystemInformation"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Variant", "Win32_UI_Accessibility"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 
 [build-dependencies]

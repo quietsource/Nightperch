@@ -40,6 +40,8 @@ pub enum Msg {
     ToggleInspector, ToggleThink(i64), Link(markdown::Uri), Suggest(String),
     // chat
     Composer(text_editor::Action), Send, Stop, Llm(LlmEvent), ToolDone(String, Result<String, String>), Approve(bool), Deny,
+    // live conversation and the on-screen bar
+    Voice(crate::voice::Event), Overlay(crate::overlay::Event), VoiceToggle, VoiceMute, VoiceInstall, VoicePick(u8), VoiceSample(u8), VoiceSpeed(f32),
     TogglePerm(&'static str), ToggleApproval, ToggleRamBuffer,
     // runtime & server
     RtInstall, Rt(RtEvent), ServerStarted(Result<u16, String>), LoadModel(PathBuf), Unload,
@@ -118,7 +120,7 @@ pub struct App {
     pub conn_tab: bool, pub ep_kind: String, pub ep_name: String, pub ep_base: String, pub ep_key: String, pub ep_models: String, pub ep_ctx: String, pub ep_busy: HashSet<String>, pub ep_err: std::collections::HashMap<String, String>,
     pub cache_last: Option<(u32, u32)>, pub prefill: Option<(u32, u32, u32)>, pub cache_total: (u64, u64), pub dl_panel: bool, pub rt_seen: bool, pub rt_handle: Option<task::Handle>, pub loaded_ctx: u32, pub want_scan: bool, pub scan_toast: bool, pub diff_tot: (u32, u32), pub ctx_mark: i64, pub show_all: bool, pub last_parse: Instant, pub hmsg: Option<i64>, pub stats: HashMap<i64, Stat>, pub last_stat: Option<Stat>,
     pub follow: bool, pub think_follow: bool, pub scroll_y: f32, pub scroll_h: f32, pub think_y: f32, pub jump: Option<(f32, f32, Instant)>, pub marks: Vec<(i64, f32)>, pub scrub: Option<i64>, pub scrub_at: Option<i64>, pub last_measure: Instant,
-    pub sk_open: bool, pub conn_add: Option<bool>, pub set_tab: u8, pub collapsed: HashSet<String>, pub attachments: Vec<crate::attach::Item>, pub slash_sel: usize, pub slash_closed: bool,
+    pub talk: crate::live::Talk, pub sk_open: bool, pub conn_add: Option<bool>, pub set_tab: u8, pub collapsed: HashSet<String>, pub attachments: Vec<crate::attach::Item>, pub slash_sel: usize, pub slash_closed: bool,
     pub todos: Vec<crate::tools::Todo>, pub todos_hidden: bool, pub todos_folded: bool, pub fixups: u8, pub nudges: u8, pub menu: Option<(crate::menu::Target, iced::Point)>, pub dialog: Option<crate::menu::Dialog>, pub hidden: bool, pub tray_told: bool, pub usage: Option<crate::monitor::Usage>,
     pub new_ws: Option<String>, pub proj_menu: bool, pub sidebar_open: bool, pub maximized: bool,
     pub hw: Hardware, pub cfg_for: Option<String>, pub cfg_edit: HashMap<String, String>, pub cfg_dirty: bool, pub gguf: HashMap<String, Option<GgufInfo>>, pub gguf_want: Vec<String>,
@@ -158,7 +160,7 @@ impl App {
             mcp_name: String::new(), mcp_cmd: String::new(), mcp_args: String::new(), mcp_env: String::new(), mcp_url: String::new(), mcp_http: false, mcp_busy: HashSet::new(),
             toast: None, pop: None, eng_state: EngState::Off, eng: None, eng_paused: vec![], eng_warm: 0, eng_models: vec![], eng_dismissed: vec![], eng_hw: None, eng_recs: vec![], eng_dls: vec![], eng_have: HashSet::new(), eng_loading: None, eng_loaded: None, eng_tab: false, eng_polling: false, eng_cataloging: false, eng_local: Default::default(), eng_all: false, eng_cat_err: None,
             conn_tab: false, ep_kind: "openai".into(), ep_name: String::new(), ep_base: String::new(), ep_key: String::new(), ep_models: String::new(), ep_ctx: "128000".into(), ep_busy: HashSet::new(), ep_err: Default::default(),
-            cache_last: None, prefill: None, cache_total: (0, 0), dl_panel: false, rt_seen: false, rt_handle: None, loaded_ctx: 0, want_scan: false, scan_toast: false, diff_tot: (0, 0), ctx_mark: 0, show_all: false, last_parse: Instant::now(), hmsg: None, stats: HashMap::new(), last_stat: None, follow: true, think_follow: true, scroll_y: 0.0, scroll_h: 0.0, think_y: 0.0, jump: None, marks: vec![], scrub: None, scrub_at: None, last_measure: Instant::now(), sk_open: false, conn_add: None, set_tab: 0, collapsed: HashSet::new(), attachments: vec![], slash_sel: 0, slash_closed: false, todos: vec![], todos_hidden: false, todos_folded: false, fixups: 0, nudges: 0, menu: None, dialog: None, hidden: false, tray_told: false, usage: None, new_ws: None, proj_menu: false, sidebar_open: true, maximized: false, hw: Hardware::default(), cfg_for: None, cfg_edit: HashMap::new(), cfg_dirty: false, gguf: HashMap::new(), gguf_want: vec![], store,
+            cache_last: None, prefill: None, cache_total: (0, 0), dl_panel: false, rt_seen: false, rt_handle: None, loaded_ctx: 0, want_scan: false, scan_toast: false, diff_tot: (0, 0), ctx_mark: 0, show_all: false, last_parse: Instant::now(), hmsg: None, stats: HashMap::new(), last_stat: None, follow: true, think_follow: true, scroll_y: 0.0, scroll_h: 0.0, think_y: 0.0, jump: None, marks: vec![], scrub: None, scrub_at: None, last_measure: Instant::now(), sk_open: false, conn_add: None, set_tab: 0, collapsed: HashSet::new(), attachments: vec![], slash_sel: 0, slash_closed: false, talk: Default::default(), todos: vec![], todos_hidden: false, todos_folded: false, fixups: 0, nudges: 0, menu: None, dialog: None, hidden: false, tray_told: false, usage: None, new_ws: None, proj_menu: false, sidebar_open: true, maximized: false, hw: Hardware::default(), cfg_for: None, cfg_edit: HashMap::new(), cfg_dirty: false, gguf: HashMap::new(), gguf_want: vec![], store,
         };
         if let Some(r) = app.remote() { app.server = Server::On { port: 0, model: r.model.clone() }; app.loaded_ctx = r.ep.ctx.max(1024); }
         app.anims.snap("enter", 0.0, 1.0);
@@ -166,6 +168,7 @@ impl App {
         if let Ok(s) = std::env::var("NIGHTPERCH_SCREEN") {
             if let Some(sc) = Screen::ALL.iter().find(|x| x.label().eq_ignore_ascii_case(&s)) { app.screen = *sc; app.anims.snap("enter", 1.0, 1.0); }
             if s == "installed" { app.screen = Screen::Models; app.installed_tab = true; app.installed = hf::installed(); app.anims.snap("enter", 1.0, 1.0); }
+            if s == "voice" { app.screen = Screen::Settings; app.set_tab = 3; app.anims.snap("enter", 1.0, 1.0); }
             if s == "engine" { app.screen = Screen::Models; app.eng_tab = true; app.anims.snap("enter", 1.0, 1.0); }
             if s == "cfg" { app.screen = Screen::Models; app.installed_tab = true; app.installed = hf::installed(); if let Some((_, p, _)) = app.installed.first().cloned() { let ps = p.to_string_lossy().to_string(); app.ensure_gguf(&ps); app.cfg_for = Some(ps); app.anims.snap("sheet", 1.0, 1.0); } }
         }
@@ -204,6 +207,8 @@ impl App {
         if app.screen == Screen::Models && !app.installed_tab { app.hf_loading = true; tasks.push(Task::perform(hf::search(String::new()), Msg::HfResults)); }
         if let Some(p) = app.settings.active_model.clone() { app.ensure_gguf(&p); }
         crate::tray::start(&app.settings.hotkey);
+        crate::overlay::start();
+        app.talk.installed = crate::voice::installed();
         if eng_boot { tasks.push(Self::engine_task()); }
         if std::env::var("NIGHTPERCH_DEMO_DL").is_err() { tasks.extend(app.restore_downloads()); }
         if matches!(app.rt, RtState::Missing) && app.settings.auto_runtime && demo.is_none() { tasks.push(app.start_install()); }
@@ -252,7 +257,8 @@ impl App {
             || self.downloads.iter().any(|d| !d.finished && d.err.is_none()) || self.hf_loading || self.hf_opening.is_some() || !self.mcp_busy.is_empty()
     }
     pub fn subscription(&self) -> Subscription<Msg> {
-        let mut s = vec![window::close_requests().map(|_| Msg::CloseRequested), crate::tray::subscription()];
+        let mut s = vec![window::close_requests().map(|_| Msg::CloseRequested), crate::tray::subscription(), crate::voice::subscription(), crate::overlay::subscription()];
+        if self.hud_lingering() || (self.talk.acting && self.talk.on_screen) { s.push(iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick)); }
         s.push(iced::event::listen_with(|e, _, _| match e {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => { crate::menu::track_cursor(position); None }
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. }) => Some(Msg::Ui(crate::menu::Act::Cancel)),
@@ -299,6 +305,8 @@ impl App {
     fn engine_effort(&self, id: &str) -> String {
         let (levels, off) = self.engine_levels(id);
         let pick = match self.settings.reasoning.as_str() {
+            // thinking out loud takes too long to hold a conversation
+            _ if self.talk.on && off => return "off".into(),
             "off" if off => return "off".into(),
             "low" => levels.first(), "medium" => levels.get(levels.len() / 2), "high" => levels.last(),
             _ => None,
@@ -367,7 +375,7 @@ impl App {
     fn read_todos(&self, cid: &str) -> Vec<crate::tools::Todo> { self.store.kv_get(&format!("todos:{cid}")).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default() }
     pub fn working(&self) -> bool { self.live.is_some() || self.busy_tool.is_some() || self.pending.is_some() }
     /// End whatever the model is doing in the open chat, keeping what it already wrote.
-    fn abort_turn(&mut self) {
+    pub(crate) fn abort_turn(&mut self) {
         if let Some(h) = self.live.as_mut().and_then(|l| l.handle.take()) { h.abort(); }
         if let Some((cid, raw, _)) = self.take_live_raw() {
             if !raw.trim().is_empty() && self.cur.as_deref() == Some(&cid) { self.push_msg("assistant", raw.trim()); self.attach_stat(); }
@@ -379,6 +387,7 @@ impl App {
         if let Some(t) = self.busy_tool.take() { let name = t.split(' ').next().unwrap_or("tool").to_string(); self.push_msg("tool", &stopped(&name)); }
         if let Some(c) = self.pending.take() { self.push_msg("tool", &stopped(&c.name)); }
         self.queue.clear(); self.resume_after_start = false; self.compaction = None; self.prefill = None;
+        self.end_action();
     }
     fn load_conv(&mut self, id: &str) {
         if self.cur.as_deref() != Some(id) { self.abort_turn(); }
@@ -537,7 +546,7 @@ impl App {
         let c = self.store.new_conversation(self.new_ws.as_deref());
         self.refresh(); self.load_conv(&c.id); c.id
     }
-    fn send(&mut self) -> Task<Msg> {
+    pub(crate) fn send(&mut self) -> Task<Msg> {
         let text = self.composer.text().trim().to_string();
         if (text.is_empty() && self.attachments.is_empty()) || self.live.is_some() || self.busy_tool.is_some() || self.pending.is_some() { return Task::none(); }
         let note = match self.slash_note(&text) { Ok(n) => n, Err(why) => { self.toast(why, true); return Task::none(); } };
@@ -592,6 +601,8 @@ impl App {
         if ws.is_some() && (perms.read || perms.write || perms.shell) { sys.push('\n'); sys.push_str(&crate::guard::project_prompt(perms.read, perms.write, perms.shell, perms.web, self.ctx_window() >= ROOMY_CTX)); }
         if perms.web { sys.push('\n'); sys.push_str(crate::guard::RESEARCH); sys.push('\n'); }
         if self.settings.full_code { sys.push('\n'); sys.push_str(crate::guard::DIRECTIVE); }
+        if perms.computer { sys.push_str("\n\n"); sys.push_str(crate::guard::COMPUTER); }
+        if self.talk.on { sys.push_str("\n\n"); sys.push_str(crate::guard::SPOKEN); }
         let last_user = self.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
         // a skill called by name is already in the message; matching again would only repeat it
         let auto = if last_user.contains("<nightperch-command>") || last_user.contains(crate::slash::OLD_MARK) { "" } else { crate::slash::visible(&last_user) };
@@ -605,6 +616,7 @@ impl App {
         let cid = conv.id.clone();
         self.ctx_mark = self.messages.last().map(|m| m.id).unwrap_or(0);
         self.think_follow = true; self.think_y = 0.0;
+        self.new_reply();
         self.live = Some(Live { conv_id: conv.id, text: String::new(), think: String::new(), handle: None, items: vec![], calls: vec![], before: HashMap::new(), dirty: false, first: None, last: Instant::now(), ntok: 0, think_t0: None, think_end: None });
         // memory assembly (DB + embeddings) runs off the UI thread so sending never hitches the window
         Task::perform(async move {
@@ -624,6 +636,7 @@ impl App {
         Some((live.conv_id, raw, live.text))
     }
     fn on_done(&mut self) -> Task<Msg> {
+        self.speak(true);
         let Some((cid, raw, text)) = self.take_live_raw() else { return Task::none() };
         if raw.trim().is_empty() { self.toast("The model returned an empty reply.", true); return self.finish_turn(); }
         if self.cur.as_deref() == Some(&cid) { self.push_msg("assistant", raw.trim()); self.attach_stat(); }
@@ -655,6 +668,12 @@ impl App {
         self.next_tool()
     }
     fn next_tool(&mut self) -> Task<Msg> {
+        if !self.talk.steer.is_empty() {
+            let said = std::mem::take(&mut self.talk.steer).join(" ");
+            self.queue.clear();
+            self.push_msg("user", &said);
+            return Task::batch([self.generate(), self.scroll_end()]);
+        }
         while !self.queue.is_empty() {
             match self.queue.remove(0) {
                 Err(e) => self.push_msg("tool", &format!("<tool_result status=\"error\">\n{e}\n</tool_result>")),
@@ -671,7 +690,8 @@ impl App {
                         continue;
                     }
                     let cls = class_key(def.class);
-                    if tools::needs_approval(def, &perms) && !self.session_allow.contains(cls) {
+                    // sending, paying and deleting wait for a yes whatever the setting is
+                    if (tools::needs_approval(def, &perms) && !self.session_allow.contains(cls)) || crate::pc::risk(&call.name, &call.args).is_some() {
                         self.pending = Some(call); self.anims.snap("approve", 0.0, 1.0);
                         return self.scroll_end();
                     }
@@ -687,6 +707,7 @@ impl App {
         self.busy_tool = Some(tools::describe(&call));
         self.running = Some(call.clone());
         let perms = self.perms();
+        if let Some(d) = tools::catalog(&perms, self.cur_ws().is_some()).iter().find(|d| d.name == call.name) { self.note_action(d.class); }
         let cx = tools::Ctx { root: self.cur_ws().map(|w| PathBuf::from(&w.root)), ws_id: self.cur_ws().map(|w| w.id.clone()), conv_id: self.cur.clone().unwrap_or_default(), store: self.store.clone() };
         let name = call.name.clone();
         tools::set_read_budget(self.ctx_window());
@@ -696,6 +717,9 @@ impl App {
     }
     fn finish_turn(&mut self) -> Task<Msg> { self.in_flight.clear();
         self.live = None;
+        // something said during the last action that has not been answered yet
+        if !self.talk.steer.is_empty() { self.end_action(); let said = std::mem::take(&mut self.talk.steer).join(" "); return self.send_spoken(said); }
+        self.end_action();
         let mut ts = vec![self.scroll_end()];
         self.refresh();
         let Some(engine) = self.engine() else { return Task::batch(ts) };
@@ -734,6 +758,8 @@ impl App {
             }
             Msg::Focus(f) => self.focused = f,
             Msg::Tick => {
+                self.hud_tick();
+                if self.talk.acting { self.sync_hud(); }
                 if let Some((_, _, t)) = &self.toast {
                     if t.elapsed() > Duration::from_millis(3800) { self.anims.set("toast", 0.0); }
                     if t.elapsed() > Duration::from_millis(4400) { self.toast = None; }
@@ -830,8 +856,11 @@ impl App {
                 if self.selected_eng().is_some_and(|m| !self.settings.model_cfgs.contains_key(&self.eng_cfg_key(m))) {
                     if let Some(o) = samp.as_object_mut() { for k in ["top_k", "min_p", "repeat_penalty"] { o.remove(k); } }
                 }
-                if matches!(engine, llm::Engine::Local(_)) { if let Some(m) = &self.settings.active_model { if llm::supports_reasoning(m, &self.settings.think_seen) { llm::apply_reasoning(&mut samp, &self.settings.reasoning); } } }
+                if matches!(engine, llm::Engine::Local(_)) { if let Some(m) = &self.settings.active_model { if llm::supports_reasoning(m, &self.settings.think_seen) { llm::apply_reasoning(&mut samp, if self.talk.on { "off" } else { &self.settings.reasoning }); } } }
                 if !self.sees_images() { for m in &mut msgs { m.content = crate::attach::blind(&m.content); } }
+                // only the latest screenshots are worth their room
+                let mut shots = 0;
+                for m in msgs.iter_mut().rev() { if m.content.contains("|screen-") { shots += 1; if shots > 2 { m.content = crate::attach::stale(&m.content); } } }
                 let (t, h) = Task::run(llm::stream_engine(engine, msgs, samp), Msg::Llm).abortable();
                 if let Some(l) = &mut self.live { l.handle = Some(h); l.last = Instant::now(); }
                 return t;
@@ -935,7 +964,15 @@ impl App {
             }
             Msg::SlashClose => self.slash_closed = true,
             Msg::Send => return self.send(),
-            Msg::Stop => { if self.working() { self.abort_turn(); self.refresh(); return self.scroll_end(); } }
+            Msg::Stop => { if self.talk.on { crate::voice::send(serde_json::json!({"cmd": "hush"})); } if self.working() { self.abort_turn(); self.refresh(); return self.scroll_end(); } }
+            Msg::Voice(e) => return self.on_voice(e),
+            Msg::Overlay(e) => return self.on_overlay(e),
+            Msg::VoiceToggle => return self.voice_toggle(),
+            Msg::VoiceMute => self.voice_mute(),
+            Msg::VoiceSample(v) => crate::voice::sample(v, self.settings.voice_speed),
+            Msg::VoiceInstall => { if self.talk.installing.is_none() { self.talk.installing = Some((0.0, "starting".into())); crate::voice::install(); } }
+            Msg::VoicePick(v) => { self.settings.voice = v; self.save_settings(); crate::voice::sample(v, self.settings.voice_speed); }
+            Msg::VoiceSpeed(v) => { self.settings.voice_speed = v; self.save_settings(); crate::voice::sample(self.settings.voice, v); }
             Msg::Llm(ev) => match ev {
                 LlmEvent::Token(t) => { self.prefill = None; if let Some(l) = &mut self.live {
                     let now = Instant::now();
@@ -944,7 +981,7 @@ impl App {
                     l.text.push_str(&t); l.dirty = true;
                     if l.think_t0.is_none() && l.text.contains("<think>") { l.think_t0 = Some(now); }
                     if l.think_t0.is_some() && l.think_end.is_none() && (!l.think.is_empty() || l.text.contains("</think>")) { l.think_end = Some(now); }
-                } return self.refresh_live(Instant::now()); }
+                } self.speak(false); return self.refresh_live(Instant::now()); }
                 LlmEvent::Reasoning(t) => { if let Some(l) = &mut self.live {
                     let now = Instant::now();
                     if l.first.is_none() { l.first = Some(now); }
@@ -961,6 +998,7 @@ impl App {
                     if let Some(c) = self.cur.clone() { self.todos = self.read_todos(&c); }
                     if let Some((cid, raw, _)) = self.take_live_raw() { if !raw.trim().is_empty() && self.cur.as_deref() == Some(&cid) { self.push_msg("assistant", raw.trim()); self.attach_stat(); } }
                     self.resume_after_start = false; self.prefill = None; self.toast(e, true);
+                    self.end_action();
                 }
             },
             Msg::ToolDone(name, r) => {
@@ -1432,7 +1470,7 @@ impl App {
         window::latest().and_then(|id| window::set_mode(id, window::Mode::Hidden))
     }
     /// Bring the window to the front with the message box ready for typing.
-    fn show_window(&mut self) -> Task<Msg> {
+    pub(crate) fn show_window(&mut self) -> Task<Msg> {
         self.hidden = false; self.focused = true;
         let chat = matches!(self.screen, Screen::Chat | Screen::Board);
         let maximized = self.maximized;
@@ -1443,8 +1481,10 @@ impl App {
         if chat { Task::batch([show, iced::widget::operation::focus(COMPOSER)]) } else { show }
     }
     pub fn after_update(&mut self) {
+        self.sync_hud();
         // the search engine lives only as long as the turn that is using it
         if !self.working() { crate::search::stop(); }
+        if !self.talk.on && self.screen != Screen::Settings { crate::voice::stop(); }
         self.sync_bars();
         let p = self.perms();
         for (k, v) in [("read", p.read), ("write", p.write), ("shell", p.shell), ("browser", p.browser), ("computer", p.computer), ("mcp", p.mcp), ("web", p.web), ("approval", p.approval == Approval::Ask), ("rambuf", self.settings.ram_buffer)] {

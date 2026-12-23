@@ -29,6 +29,16 @@ impl Item {
 /// The text a person typed, without what was attached to it.
 pub fn typed(content: &str) -> &str { content.split(D).next().unwrap_or(content).trim_end() }
 
+/// Drop an old screenshot from what is sent, saying that there was one.
+pub fn stale(content: &str) -> String { content.replace(&format!("{D}image|"), &format!("{D}stale|")) }
+
+/// Puts a picture in a message (a tool's screenshot), for models that can see.
+pub fn image_marker(path: &Path) -> String {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    format!("\n\n{D}image|{size}|{name}|{}{D}", path.display())
+}
+
 pub fn encode(items: &[Item]) -> String {
     items.iter().map(|i| format!("\n\n{D}{}|{}|{}|{}{D}{}", i.kind, i.size, i.name, i.path, i.body)).collect()
 }
@@ -72,6 +82,7 @@ pub fn wire(content: &str, anthropic: bool) -> Value {
         let (kind, path) = (h.next().unwrap_or(""), h.nth(2).unwrap_or(""));
         match kind {
             "blind" => text.push_str("(You cannot see this image: the loaded model has no vision.)"),
+            "stale" => text.push_str("(an earlier screenshot)"),
             "image" => match std::fs::read(path) {
                 Ok(b) => {
                     let data = base64::engine::general_purpose::STANDARD.encode(b);

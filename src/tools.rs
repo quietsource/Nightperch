@@ -74,20 +74,29 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
         v.push(d("web_fetch", "Fetch a URL and return its readable text.", r#"{"url":"https://..."}"#, Web, false));
     }
     if perms.browser {
-        v.push(d("browser_open", "Open a URL in the controlled browser.", r#"{"url":"https://..."}"#, Browser, true));
-        v.push(d("browser_read", "Read the current page text and links.", "{}", Browser, false));
-        v.push(d("browser_click", "Click an element by CSS selector or visible text.", r#"{"target":"button.submit or Sign in"}"#, Browser, true));
-        v.push(d("browser_type", "Type into an input by CSS selector; optionally press Enter.", r#"{"selector":"input[name=q]","text":"...","submit":true}"#, Browser, true));
+        v.push(d("browser_open", "Open a URL in the browser Nightperch controls (its own profile, not the user's sign-ins).", r#"{"url":"https://...","new_tab":false}"#, Browser, true));
+        v.push(d("browser_look", "See the page: numbered controls, its text, and a picture.", "{}", Browser, false));
+        v.push(d("browser_click", "Click a control by its number from browser_look (or by visible text).", r#"{"element":3}"#, Browser, true));
+        v.push(d("browser_type", "Replace the text of a field (or pick a dropdown option); submit presses Enter.", r#"{"element":5,"text":"...","submit":true}"#, Browser, true));
+        v.push(d("browser_key", "Press a key: enter, tab, escape, up, down, pagedown...", r#"{"key":"escape"}"#, Browser, true));
+        v.push(d("browser_scroll", "Scroll the page by screens.", r#"{"direction":"down|up","amount":1}"#, Browser, false));
+        v.push(d("browser_back", "Go back one page.", "{}", Browser, false));
+        v.push(d("browser_tab", "Switch to another open tab by number.", r#"{"number":2}"#, Browser, false));
         v.push(d("browser_eval", "Evaluate JavaScript in the page.", r#"{"js":"document.title"}"#, Browser, true));
-        v.push(d("browser_screenshot", "Save a screenshot of the page; returns the file path.", "{}", Browser, false));
     }
     if perms.computer {
-        v.push(d("screenshot", "Capture the screen to a PNG; returns path and screen size.", "{}", Computer, false));
+        v.push(d("look", "See the screen: a screenshot plus numbered controls of the front window. Every action below already returns this afterwards.", "{}", Computer, false));
+        v.push(d("click", "Click a control by number, or a point in the screenshot.", r#"{"element":4}  or  {"x":640,"y":300,"button":"left|right","double":false}"#, Computer, true));
+        v.push(d("type_text", "Type with the keyboard, into a control if given. enter presses Enter after; replace selects all first.", r#"{"element":2,"text":"hello","enter":false,"replace":false}"#, Computer, true));
+        v.push(d("press_keys", "Press keys or shortcuts; separate several with commas.", r#"{"keys":"ctrl+l"}"#, Computer, true));
+        v.push(d("scroll", "Scroll the front window or over a control.", r#"{"direction":"down|up|left|right","amount":4,"element":7}"#, Computer, false));
+        v.push(d("drag", "Drag from one control or point to another.", r#"{"from":3,"to":9}  or  {"from_x":10,"from_y":10,"to_x":200,"to_y":200}"#, Computer, true));
+        v.push(d("do_steps", "Do several actions in a row and look once at the end. Much faster: use it whenever you already know the next moves.", r#"{"steps":[{"action":"click","element":3},{"action":"type","text":"hi","enter":true},{"action":"wait","seconds":1}]}"#, Computer, true));
+        v.push(d("open_app", "Launch an application or open a file or web address in the user's own apps.", r#"{"target":"notepad"}"#, Computer, true));
+        v.push(d("focus_window", "Bring an open window to the front by part of its title or program name.", r#"{"title":"chrome"}"#, Computer, false));
         v.push(d("list_windows", "List open windows.", "{}", Computer, false));
-        v.push(d("open_app", "Launch an application or open a file/URL.", r#"{"target":"notepad"}"#, Computer, true));
-        v.push(d("mouse_click", "Click at screen coordinates.", r#"{"x":100,"y":200,"button":"left|right","double":false}"#, Computer, true));
-        v.push(d("type_text", "Type text into the focused window.", r#"{"text":"hello"}"#, Computer, true));
-        v.push(d("press_keys", "Send keys in SendKeys syntax, e.g. ^c (Ctrl+C), %{F4}, {ENTER}.", r#"{"keys":"^s"}"#, Computer, true));
+        v.push(d("point", "Show the user where something is by drawing on their screen, without touching it: teach them, don't do it for them.", r#"{"element":4,"shape":"circle|box|arrow","note":"click here"}  or  {"clear":true}"#, Computer, false));
+        v.push(d("wait", "Wait for something to load or finish, then look.", r#"{"seconds":3}"#, Computer, false));
     }
     if perms.mcp {
         for t in mcp::tools() {
@@ -309,7 +318,7 @@ pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
     out
 }
 
-const KNOWN: &[&str] = &["todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_click", "browser_type", "browser_eval", "browser_screenshot", "screenshot", "list_windows", "open_app", "mouse_click", "type_text", "press_keys"];
+const KNOWN: &[&str] = &["todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_back", "browser_tab", "browser_eval", "look", "list_windows", "open_app", "click", "type_text", "press_keys", "scroll", "drag", "do_steps", "focus_window", "point", "wait"];
 
 /// Small models often drop the <tool_call> wrapper: accept `tool_name {json}` lines and bare
 /// `{"name":..,"arguments":..}` objects (also inside code fences), for known tool names only.
@@ -541,18 +550,6 @@ fn apply_edit(text: &str, old: &str, new: &str, all: bool) -> Result<(String, us
 /// Text safe inside a single-quoted PowerShell string (it treats curly quotes as quotes too).
 fn psq(s: &str) -> String { s.chars().map(|c| if "'\u{2018}\u{2019}\u{201A}\u{201B}".contains(c) { format!("{c}{c}") } else { c.to_string() }).collect() }
 
-const DPI: &str = "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();' -Name D -Namespace W; [void][W.D]::SetProcessDPIAware(); ";
-
-/// SendKeys text: special characters braced, line breaks and tabs sent as the keys.
-fn send_keys_text(t: &str) -> String {
-    t.replace("\r\n", "\n").chars().map(|c| match c {
-        '\n' | '\r' => "{ENTER}".to_string(),
-        '\t' => "{TAB}".to_string(),
-        c if "+^%~(){}[]".contains(c) => format!("{{{c}}}"),
-        c => c.to_string(),
-    }).collect()
-}
-
 fn search(root: &Path, base: &Path, re: &Regex) -> String {
     let (mut out, mut scanned) = (vec![], 0usize);
     let walk = walkdir::WalkDir::new(base).sort_by_file_name().into_iter()
@@ -718,23 +715,12 @@ pub async fn execute(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, St
         }
         "web_fetch" => web_fetch(&s("url")).await,
         n if n.starts_with("browser_") => crate::browser::run(n, a).await,
-        "screenshot" => {
-            let f = data::shots_dir().join(format!("screen-{}.png", data::now()));
-            let o = ps(&format!("{DPI}Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $bmp.Save('{}'); \"$($b.Width)x$($b.Height)\"", psq(&f.to_string_lossy())), None, 20).await?;
-            Ok(format!("Saved {} (screen {})", f.display(), o.trim()))
+        "open_app" => {
+            ps_flags(&format!("Start-Process '{}' -ErrorAction Stop; 'launched'", psq(&need(&["target", "app", "url", "path"])?)), None, 15, crate::contain::OUTSIDE).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+            computer("look", a.clone()).await.map(|seen| format!("Launched.\n\n{seen}"))
         }
-        "list_windows" => ps("Get-Process | Where-Object {$_.MainWindowTitle} | ForEach-Object { \"$($_.ProcessName): $($_.MainWindowTitle)\" }", None, 15).await,
-        "open_app" => ps_flags(&format!("Start-Process '{}' -ErrorAction Stop; 'launched'", psq(&need(&["target", "app", "url", "path"])?)), None, 15, crate::contain::OUTSIDE).await,
-        "mouse_click" => {
-            let at = |k: &str| a[k].as_f64().or_else(|| a[k].as_str().and_then(|s| s.trim().parse().ok())).map(|v| v.round() as i64).ok_or_else(|| format!("'{k}' is required"));
-            let (x, y) = (at("x")?, at("y")?);
-            let right = s("button") == "right";
-            let (dn, up) = if right { (8, 16) } else { (2, 4) };
-            let times = if a["double"].as_bool().unwrap_or(false) { 2 } else { 1 };
-            ps(&format!("{DPI}Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int x,int y); [DllImport(\"user32.dll\")] public static extern void mouse_event(int f,int x,int y,int d,int e);' -Name U -Namespace W; [W.U]::SetCursorPos({x},{y}); Start-Sleep -Milliseconds 60; 1..{times} | % {{ [W.U]::mouse_event({dn},0,0,0,0); [W.U]::mouse_event({up},0,0,0,0); Start-Sleep -Milliseconds 70 }}; 'clicked'"), None, 15).await
-        }
-        "type_text" => ps(&format!("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{}'); 'typed'", psq(&send_keys_text(&need(&["text"])?))), None, 30).await,
-        "press_keys" => ps(&format!("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{}'); 'sent'", psq(&need(&["keys"])?)), None, 15).await,
+        "look" | "list_windows" | "click" | "type_text" | "press_keys" | "scroll" | "drag" | "do_steps" | "focus_window" | "point" | "wait" => computer(c.name.as_str(), a.clone()).await,
         n if n.starts_with("mcp__") => {
             let rest = &n[5..];
             let tool = mcp::tools().into_iter().find(|t| format!("{}__{}", sanitize(&t.server), t.name) == rest).ok_or("unknown MCP tool")?;
@@ -784,6 +770,12 @@ impl Drop for Tree {
         use std::os::windows::process::CommandExt;
         if let Some(pid) = self.0 { let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).creation_flags(0x08000000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status(); }
     }
+}
+
+/// Computer tools block on windows and input, so they run on a thread of their own.
+async fn computer(name: &str, args: Value) -> Result<String, String> {
+    let name = name.to_string();
+    tokio::task::spawn_blocking(move || crate::pc::run(&name, &args)).await.map_err(|e| e.to_string())?
 }
 
 pub async fn ps(script: &str, cwd: Option<&Path>, secs: u64) -> Result<String, String> { ps_flags(script, cwd, secs, 0).await }

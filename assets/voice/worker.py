@@ -1,0 +1,437 @@
+"""Nightperch live voice: microphone, echo cancelling, speech detection, turn taking,
+speech-to-text and text-to-speech, all on this PC.
+
+Speaks JSON lines: commands arrive on stdin, events leave on stdout. Nothing listens on the network.
+"""
+import collections
+import ctypes
+import json
+import msvcrt
+import os
+import queue
+import re
+import sys
+import threading
+import time
+
+ROOT = sys.argv[1]
+sys.path.insert(0, os.path.join(ROOT, "site"))
+MODELS = os.path.join(ROOT, "models")
+
+_out_lock = threading.Lock()
+
+
+def emit(ev, **kw):
+    kw["ev"] = ev
+    with _out_lock:
+        sys.stdout.write(json.dumps(kw) + "\n")
+        sys.stdout.flush()
+
+
+try:
+    # every native library loads before stdin is touched
+    import numpy as np
+    import onnxruntime as ort
+    import sherpa_onnx
+    import sounddevice as sd
+    from livekit import rtc
+except Exception as e:  # noqa: BLE001
+    emit("fatal", message=f"a voice component could not be loaded: {e}")
+    sys.exit(1)
+
+RATE = 48000          # sound card and echo canceller
+FRAME = RATE // 100   # 10 ms
+ASR_RATE = 16000
+WINDOW = 512          # speech detector step (32 ms)
+THREADS = max(2, min(8, (os.cpu_count() or 8) // 2))
+
+
+def path(*p):
+    return os.path.join(MODELS, *p)
+
+
+# ------------------------------------------------------------ is the sentence finished?
+def mel_filters():
+    def to_mel(f):
+        return np.where(f < 1000.0, f * 3.0 / 200.0, 15.0 + np.log(np.maximum(f, 1.0) / 1000.0) * 27.0 / np.log(6.4))
+
+    def to_hz(m):
+        return np.where(m < 15.0, m * 200.0 / 3.0, 1000.0 * np.exp((m - 15.0) * np.log(6.4) / 27.0))
+
+    freqs = np.linspace(0, ASR_RATE / 2, 201)
+    edges = to_hz(np.linspace(0.0, float(to_mel(np.float64(ASR_RATE / 2))), 82))
+    out = np.zeros((80, 201), dtype=np.float32)
+    for i in range(80):
+        lo, mid, hi = edges[i], edges[i + 1], edges[i + 2]
+        up = (freqs - lo) / (mid - lo)
+        down = (hi - freqs) / (hi - mid)
+        out[i] = np.maximum(0.0, np.minimum(up, down)) * (2.0 / (hi - lo))
+    return out
+
+
+class Turn:
+    def __init__(self):
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 2
+        self.net = ort.InferenceSession(path("smart-turn.onnx"), so, providers=["CPUExecutionProvider"])
+        self.name = self.net.get_inputs()[0].name
+        self.filters = mel_filters()
+        self.window = np.hanning(401)[:-1].astype(np.float32)
+
+    def finished(self, audio):
+        n = 8 * ASR_RATE
+        a = audio[-n:]
+        if len(a) < n:
+            a = np.concatenate([np.zeros(n - len(a), np.float32), a])
+        a = (a - a.mean()) / np.sqrt(a.var() + 1e-7)
+        a = np.pad(a, 200, mode="reflect")
+        frames = np.lib.stride_tricks.sliding_window_view(a, 400)[::160][:800]
+        power = np.abs(np.fft.rfft(frames * self.window, axis=1)) ** 2
+        mel = np.log10(np.maximum(self.filters @ power.T, 1e-10))
+        mel = (np.maximum(mel, mel.max() - 8.0) + 4.0) / 4.0
+        out = self.net.run(None, {self.name: mel[None].astype(np.float32)})[0]
+        return float(np.ravel(out)[0])
+
+
+# ------------------------------------------------------------ speaking
+class Speaker:
+    def __init__(self):
+        self.tts = None
+        self.stream = None
+        self.lock = threading.Lock()
+        self.pending = collections.deque()   # (samples, text)
+        self.played = queue.Queue()          # what went to the speakers, for the echo canceller
+        self.text = queue.Queue()
+        self.epoch = 0
+        self.busy = 0
+        self.spoken = []
+        self.voice, self.speed = 3, 1.0
+        self.was_speaking = False
+        self.quiet_since = 0.0
+        threading.Thread(target=self._synth, daemon=True).start()
+
+    def load(self):
+        if self.tts is None:
+            k = "kokoro-multi-lang-v1_0"
+            cfg = sherpa_onnx.OfflineTtsConfig(
+                model=sherpa_onnx.OfflineTtsModelConfig(
+                    kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                        model=path(k, "model.onnx"), voices=path(k, "voices.bin"), tokens=path(k, "tokens.txt"),
+                        data_dir=path(k, "espeak-ng-data"), lexicon=path(k, "lexicon-us-en.txt"),
+                        lang="en-us"),
+                    num_threads=THREADS, provider="cpu"),
+                max_num_sentences=1)
+            self.tts = sherpa_onnx.OfflineTts(cfg)
+
+    def open(self):
+        if self.stream is None:
+            self.stream = open_stream(sd.OutputStream, self._callback)
+
+    def _callback(self, out, frames, _time, _status):
+        out.fill(0)
+        with self.lock:
+            done = 0
+            while done < frames and self.pending:
+                samples, text = self.pending[0]
+                n = min(frames - done, len(samples))
+                out[done:done + n, 0] = samples[:n]
+                done += n
+                if n == len(samples):
+                    self.pending.popleft()
+                    if text:
+                        self.spoken.append(text)
+                else:
+                    self.pending[0] = (samples[n:], text)
+        self.played.put(out[:, 0].copy())
+        while self.played.qsize() > 200:
+            self.played.get_nowait()
+
+    def speaking(self):
+        with self.lock:
+            return bool(self.pending) or self.busy > 0 or not self.text.empty()
+
+    def say(self, text):
+        self.text.put((self.epoch, text))
+
+    def stop(self):
+        with self.lock:
+            self.epoch += 1
+            self.pending.clear()
+            heard, self.spoken = " ".join(self.spoken), []
+        while not self.text.empty():
+            self.text.get_nowait()
+        return heard
+
+    def _synth(self):
+        while True:
+            epoch, text = self.text.get()
+            if epoch != self.epoch:
+                continue
+            with self.lock:
+                self.busy += 1
+            try:
+                self.load()
+                self.open()
+                audio = self.tts.generate(text, sid=self.voice, speed=self.speed)
+                s = np.asarray(audio.samples, dtype=np.float32)
+                if len(s):
+                    n = int(len(s) * RATE / audio.sample_rate)
+                    s = np.interp(np.linspace(0, len(s) - 1, n), np.arange(len(s)), s).astype(np.float32)
+                    with self.lock:
+                        if epoch == self.epoch:
+                            self.pending.append((s, text))
+            except Exception as e:  # noqa: BLE001
+                emit("error", message=f"could not speak: {e}")
+            finally:
+                with self.lock:
+                    self.busy -= 1
+
+
+def open_stream(kind, callback):
+    """Prefer Windows' modern audio path; fall back to the default one."""
+    want = "input" if kind is sd.InputStream else "output"
+    tries = []
+    for api in sd.query_hostapis():
+        dev = api.get(f"default_{want}_device", -1)
+        if "WASAPI" in api["name"] and dev >= 0:
+            tries.append({"device": dev, "extra_settings": sd.WasapiSettings(auto_convert=True)})
+    tries.append({})
+    err = None
+    for extra in tries:
+        try:
+            s = kind(samplerate=RATE, blocksize=FRAME, channels=1, dtype="float32", callback=callback, **extra)
+            s.start()
+            return s
+        except Exception as e:  # noqa: BLE001
+            err = e
+    raise RuntimeError(f"no {want} audio device could be opened: {err}")
+
+
+# ------------------------------------------------------------ listening
+def words(s):
+    return re.findall(r"[a-z0-9']+", s.lower())
+
+
+def is_echo(heard, said):
+    """True when what the microphone picked up is just our own words coming back."""
+    h, s = words(heard), " ".join(words(said))
+    return len(h) >= 2 and " ".join(h) in s
+
+
+class Listener:
+    def __init__(self, speaker):
+        self.speaker = speaker
+        self.frames = queue.Queue()
+        self.stream = None
+        self.asr = None
+        self.muted = False
+        self.on = False
+        self.recent_speech = ""
+        self.engaged = False  # the assistant is answering, so talking over it interrupts
+
+    def load(self):
+        if self.asr is not None:
+            return
+        p = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+        self.asr = sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=path(p, "encoder.int8.onnx"), decoder=path(p, "decoder.int8.onnx"),
+            joiner=path(p, "joiner.int8.onnx"), tokens=path(p, "tokens.txt"),
+            num_threads=THREADS, model_type="nemo_transducer")
+        v = sherpa_onnx.VadModelConfig(
+            silero_vad=sherpa_onnx.SileroVadModelConfig(
+                model=path("silero_vad.onnx"), threshold=0.5, min_silence_duration=0.15, min_speech_duration=0.1),
+            sample_rate=ASR_RATE)
+        self.vad = sherpa_onnx.VoiceActivityDetector(v, buffer_size_in_seconds=30)
+        self.turn = Turn()
+        self.apm = rtc.AudioProcessingModule(echo_cancellation=True, noise_suppression=True,
+                                             high_pass_filter=True, auto_gain_control=True)
+
+    def start(self):
+        self.load()
+        if self.stream is None:
+            self.speaker.open()
+            self.stream = open_stream(sd.InputStream, lambda i, *_: self.frames.put(i[:, 0].copy()))
+            try:
+                delay = int((self.stream.latency + self.speaker.stream.latency) * 1000)
+                self.apm.set_stream_delay_ms(max(0, min(500, delay)))
+            except Exception:  # noqa: BLE001
+                pass
+        if not self.on:
+            self.on = True
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.on = False
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+
+    def _frame(self, f):
+        pcm = (np.clip(f, -1, 1) * 32767).astype(np.int16)
+        return rtc.AudioFrame(bytearray(pcm.tobytes()), RATE, 1, FRAME)
+
+    def transcribe(self, audio):
+        s = self.asr.create_stream()
+        s.accept_waveform(ASR_RATE, audio)
+        self.asr.decode_stream(s)
+        return s.result.text.strip()
+
+    def _run(self):
+        pre = collections.deque(maxlen=14)    # 450 ms from before the detector noticed
+        buf, rest = [], np.zeros(0, np.float32)
+        talking = checked = barged = False
+        speech = silence = 0
+        level_at = 0.0
+        while self.on:
+            try:
+                f = self.frames.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                while not self.speaker.played.empty():
+                    self.apm.process_reverse_stream(self._frame(self.speaker.played.get_nowait()))
+                frame = self._frame(f)
+                self.apm.process_stream(frame)
+                clean = np.frombuffer(bytes(frame.data), dtype=np.int16).astype(np.float32) / 32768.0
+            except Exception as e:  # noqa: BLE001
+                emit("error", message=f"audio processing failed: {e}")
+                clean = f
+            if self.muted:
+                clean = np.zeros_like(clean)
+            now = time.time()
+            if now - level_at > 0.08:
+                level_at = now
+                emit("level", v=round(float(np.sqrt(np.mean(clean ** 2))), 4))
+            rest = np.concatenate([rest, clean.reshape(-1, 3).mean(axis=1)])
+            while len(rest) >= WINDOW:
+                w, rest = rest[:WINDOW], rest[WINDOW:]
+                self.vad.accept_waveform(w)
+                voiced = self.vad.is_speech_detected()
+                while not self.vad.empty():
+                    self.vad.pop()
+                if not talking:
+                    pre.append(w)
+                    if voiced:
+                        talking, checked, barged, speech, silence = True, False, False, 0, 0
+                        buf = list(pre)
+                    continue
+                buf.append(w)
+                if voiced:
+                    speech, silence, checked = speech + 32, 0, False
+                else:
+                    silence += 32
+                speaking = self.speaker.speaking()
+                # talking over the assistant: longer than a cough, and not our own voice
+                if not barged and speech >= (380 if speaking else 250) and (speaking or self.engaged):
+                    early = self.transcribe(np.concatenate(buf))
+                    if early and not is_echo(early, self.recent_speech):
+                        barged = True
+                        emit("barge_in", heard=self.speaker.stop())
+                    elif speaking:
+                        speech = 0
+                done = False
+                if silence >= 256 and not checked:
+                    checked = True
+                    done = self.turn.finished(np.concatenate(buf)) > 0.5
+                if silence >= 1500 or len(buf) * WINDOW > 30 * ASR_RATE:
+                    done = True
+                if done:
+                    if speech >= 150:
+                        t0 = time.time()
+                        text = self.transcribe(np.concatenate(buf))
+                        if text and not (self.speaker.speaking() and is_echo(text, self.recent_speech)):
+                            emit("utterance", text=text, ms=int((time.time() - t0) * 1000))
+                    talking, buf = False, []
+                    pre.clear()
+                    emit("idle")
+                elif voiced and speech == 160:
+                    emit("hearing")
+
+
+# ------------------------------------------------------------ commands
+def commands():
+    """Lines from stdin, read only when some are waiting: a blocked read can stall library loading."""
+    peek = ctypes.windll.kernel32.PeekNamedPipe
+    handle = msvcrt.get_osfhandle(0)
+    data = b""
+    while True:
+        avail = ctypes.c_ulong(0)
+        if not peek(ctypes.c_void_p(handle), None, 0, None, ctypes.byref(avail), None):
+            return  # Nightperch went away
+        if avail.value:
+            chunk = os.read(0, avail.value)
+            if not chunk:
+                return
+            data += chunk
+            while b"\n" in data:
+                line, data = data.split(b"\n", 1)
+                yield line
+        else:
+            yield None
+            time.sleep(0.03)
+
+
+def main():
+    speaker = Speaker()
+    ears = Listener(speaker)
+    emit("ready")
+    for line in commands():
+        now = speaker.speaking()
+        if now != speaker.was_speaking:
+            speaker.was_speaking = now
+            emit("speaking", on=now)
+        if line is None:
+            continue
+        try:
+            c = json.loads(line)
+            cmd = c.get("cmd")
+            if "voice" in c:
+                speaker.voice = int(c["voice"])
+            if "speed" in c:
+                speaker.speed = float(c["speed"])
+            if cmd == "listen":
+                speaker.load()
+                ears.start()
+                emit("listening")
+            elif cmd == "deafen":
+                ears.stop()
+                speaker.stop()
+            elif cmd == "say":
+                ears.recent_speech = (ears.recent_speech + " " + c["text"])[-1500:]
+                speaker.say(c["text"])
+            elif cmd == "hush":
+                speaker.stop()
+            elif cmd == "engaged":
+                ears.engaged = bool(c.get("on"))
+            elif cmd == "mute":
+                ears.muted = bool(c.get("on"))
+            elif cmd == "hear":  # transcribe a sound file (used to check the install)
+                import wave
+                ears.load()
+                with wave.open(c["file"]) as wf:
+                    pcm = np.frombuffer(wf.readframes(wf.getnframes()), np.int16).astype(np.float32) / 32768.0
+                    rate = wf.getframerate()
+                n = int(len(pcm) * ASR_RATE / rate)
+                pcm = np.interp(np.linspace(0, len(pcm) - 1, n), np.arange(len(pcm)), pcm).astype(np.float32)
+                emit("utterance", text=ears.transcribe(pcm), finished=ears.turn.finished(pcm))
+            elif cmd == "render":  # speak into a file instead of the speakers
+                import wave
+                speaker.load()
+                a = speaker.tts.generate(c["text"], sid=speaker.voice, speed=speaker.speed)
+                with wave.open(c["file"], "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(a.sample_rate)
+                    wf.writeframes((np.clip(np.asarray(a.samples), -1, 1) * 32767).astype(np.int16).tobytes())
+                emit("rendered", file=c["file"])
+            elif cmd == "quit":
+                break
+        except Exception as e:  # noqa: BLE001
+            emit("error", message=str(e))
+    ears.stop()
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

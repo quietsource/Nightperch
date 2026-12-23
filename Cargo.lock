@@ -2772,7 +2772,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nightperch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2781,6 +2781,7 @@ dependencies = [
  "embed-resource",
  "futures",
  "iced",
+ "image",
  "regex",
  "reqwest",
  "rfd",
@@ -2792,6 +2793,7 @@ dependencies = [
  "tungstenite",
  "uuid",
  "walkdir",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
  "zip",
 ]
