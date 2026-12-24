@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 const WORKER: &str = include_str!("../assets/voice/worker.py");
@@ -30,6 +31,8 @@ pub const VOICES: [(u8, &str, &str); 28] = [
 #[derive(Clone, Debug)]
 pub enum Event {
     Listening,
+    /// "Hey <name>" was said.
+    Wake,
     Level(f32),
     /// How loud the reply being spoken is right now.
     Out(f32),
@@ -56,6 +59,8 @@ pub enum Event {
 }
 
 static SINK: Mutex<Option<UnboundedSender<Event>>> = Mutex::new(None);
+/// Counts deliberate stops, so only a worker that died by itself is reported.
+static STOPS: AtomicU32 = AtomicU32::new(0);
 static WORKING: Mutex<Option<(Child, ChildStdin)>> = Mutex::new(None);
 
 fn emit(e: Event) { if let Some(s) = SINK.lock().unwrap().as_ref() { let _ = s.unbounded_send(e); } }
@@ -128,6 +133,7 @@ fn parse(line: &str) -> Option<Event> {
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     Some(match v["ev"].as_str()? {
         "listening" => Event::Listening,
+        "wake" => Event::Wake,
         "level" => Event::Level(v["v"].as_f64().unwrap_or(0.0) as f32),
         "out" => Event::Out(v["v"].as_f64().unwrap_or(0.0) as f32),
         "hearing" => Event::Hearing,
@@ -153,9 +159,10 @@ fn start() -> Result<(Child, ChildStdin), String> {
     let mut child = command(&py).args(["-I", "-B", "-u"]).arg(home().join("worker.py")).arg(home()).spawn().map_err(|e| format!("could not start the voice engine: {e}"))?;
     let stdin = child.stdin.take().ok_or("no voice input pipe")?;
     let out = child.stdout.take().ok_or("no voice output pipe")?;
+    let born = STOPS.load(Ordering::SeqCst);
     std::thread::spawn(move || {
         for line in BufReader::new(out).lines().map_while(Result::ok) { if let Some(e) = parse(&line) { emit(e); } }
-        emit(Event::Gone);
+        if STOPS.load(Ordering::SeqCst) == born { emit(Event::Gone); }
     });
     Ok((child, stdin))
 }
@@ -174,6 +181,7 @@ pub fn send(cmd: Value) {
 
 /// End the voice engine and free its memory.
 pub fn stop() {
+    STOPS.fetch_add(1, Ordering::SeqCst);
     if let Some((mut c, i)) = WORKING.lock().unwrap().take() { drop(i); let _ = c.kill(); let _ = c.wait(); }
 }
 
@@ -186,6 +194,25 @@ pub fn sample(voice: u8, speed: f32, speaker: &str) {
     let name = VOICES.iter().find(|v| v.0 == voice).map(|v| v.1).unwrap_or("your assistant");
     send(json!({"cmd": "hush"}));
     send(json!({"cmd": "say", "voice": voice, "speed": speed, "speaker": speaker, "text": format!("Hi, I'm {name}. Here's how I sound when we talk. What would you like to do today?")}));
+}
+
+/// Wait for "Hey <name>" and nothing else; an empty name stops waiting.
+pub fn wake(name: &str, mic: &str) { send(json!({"cmd": "wake", "name": name, "mic": mic})); }
+
+/// A name the wake-word model can spell: plain letters and single spaces.
+pub fn clean_name(s: &str) -> Option<String> {
+    let kept: String = s.chars().filter(|c| c.is_ascii_alphabetic() || *c == ' ' || *c == '\'').collect();
+    let name = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    ((2..=20).contains(&name.len())).then_some(name)
+}
+
+/// The names offered: two favourites and two drawn at random.
+pub fn name_choices() -> Vec<String> {
+    let mut pool = vec!["Nova", "Echo", "Atlas", "Juno", "Orion", "Pixel", "Willow", "Marlow", "Ziggy", "Juniper", "Comet", "Indigo", "Sable", "Clover"];
+    let dice = uuid::Uuid::new_v4().into_bytes();
+    let mut out = vec!["Perch".to_string(), "Jarvis".to_string()];
+    for d in &dice[..2] { out.push(pool.remove(*d as usize % pool.len()).to_string()); }
+    out
 }
 
 /// The part of a reply worth saying aloud: no code, markup, links or symbols.
@@ -230,4 +257,19 @@ pub fn piece_end(text: &str, first: bool) -> Option<usize> {
         if end { return Some(i + c.len_utf8()); }
     }
     None
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn names_the_wake_model_can_spell() {
+        assert_eq!(clean_name("  Mr   Jeeves ").as_deref(), Some("Mr Jeeves"));
+        assert_eq!(clean_name("R2!"), None);
+        assert_eq!(clean_name(""), None);
+        let four = name_choices();
+        assert_eq!((four.len(), four[0].as_str(), four[1].as_str()), (4, "Perch", "Jarvis"));
+        assert_ne!(four[2], four[3]);
+    }
 }

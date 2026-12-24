@@ -28,6 +28,22 @@ pub struct Talk {
     stepped: bool,
     /// the first-run voice offer is up
     pub setup: bool,
+    /// ...and it is at the step where the assistant gets a name
+    pub naming: bool,
+    /// start talking once the name is settled
+    then_talk: bool,
+    pub name_choices: Vec<String>,
+    pub name_pick: String,
+    /// a name the user is typing
+    pub name_typed: String,
+    /// the conversation was called up without the window, so it ends without one
+    pub hands_free: bool,
+    /// what the voice engine was last told to listen for: (name, microphone)
+    wake_sent: Option<(String, String)>,
+    /// it died while waiting this many times
+    pub wake_fails: u8,
+    /// the voice engine has more than the wake word loaded
+    heavy: bool,
     /// a voice conversation is open
     pub on: bool,
     /// the microphone is open (the models take a few seconds to load)
@@ -85,9 +101,32 @@ impl App {
             self.talk.setup = true;
             return self.show_window();
         }
+        self.start_talk(true)
+    }
+
+    /// "Hey <name>", or Start voice in the tray: a conversation that leaves the window where it is.
+    pub(crate) fn call_up(&mut self) -> Task<Msg> {
+        if self.talk.on {
+            if self.hidden || !self.focused { self.talk.away = true; self.sync_hud(); }
+            return Task::none();
+        }
+        if !voice::installed() { return self.voice_toggle(); }
+        let t = self.start_talk(!self.hidden && self.focused);
+        self.sync_hud();
+        t
+    }
+
+    /// Open the microphone. With `show` off, the card on the desktop stands in for the window.
+    fn start_talk(&mut self, show: bool) -> Task<Msg> {
         if self.settings.active_model.is_none() && self.settings.active_remote.is_none() {
             self.toast("Pick a model first, then start talking.", true);
             self.go(Screen::Models);
+            return self.show_window();
+        }
+        if !self.settings.name_asked {
+            self.ask_name();
+            self.talk.setup = true;
+            self.talk.then_talk = true;
             return self.show_window();
         }
         let t = &mut self.talk;
@@ -96,13 +135,55 @@ impl App {
         voice::listen(self.settings.voice, self.settings.voice_speed, &self.settings.mic, &self.settings.speaker);
         voice::devices(&self.settings.speaker);
         self.go(Screen::Live);
-        self.show_window()
+        if show { return self.show_window(); }
+        self.talk.away = true; self.talk.hands_free = true;
+        Task::none()
+    }
+
+    /// Show the step that names the assistant.
+    pub(crate) fn ask_name(&mut self) {
+        let t = &mut self.talk;
+        t.naming = true;
+        t.name_choices = voice::name_choices();
+        t.name_typed.clear();
+        t.name_pick = if self.settings.assistant_name.is_empty() { "Perch".into() } else { self.settings.assistant_name.clone() };
+    }
+
+    /// Keep the chosen name, or go without one (`None`).
+    pub(crate) fn set_name(&mut self, name: Option<String>) -> Task<Msg> {
+        self.settings.name_asked = true;
+        self.settings.wake_word = name.is_some();
+        if let Some(n) = name { self.settings.assistant_name = n; }
+        self.talk.wake_fails = 0;
+        if self.talk.naming { self.talk.naming = false; self.talk.setup = false; self.settings.voice_setup = true; }
+        self.talk.name_typed.clear();
+        self.save_settings();
+        if std::mem::take(&mut self.talk.then_talk) { self.voice_toggle() } else { Task::none() }
+    }
+
+    /// Keep the voice engine doing what the moment needs: waiting for the name, or nothing.
+    pub(crate) fn wake_sync(&mut self) {
+        if self.talk.on { self.talk.wake_sent = None; self.talk.heavy = true; return; }
+        // voices are being sampled or devices listed: leave the engine be
+        let busy = self.talk.setup || self.screen == Screen::Settings;
+        if busy { self.talk.heavy = true; }
+        else if self.talk.heavy { voice::stop(); self.talk.heavy = false; self.talk.wake_sent = None; }
+        let s = &self.settings;
+        let want = (s.wake_word && !s.assistant_name.is_empty() && self.talk.installed && self.talk.installing.is_none() && !self.talk.setup && self.talk.wake_fails < 3)
+            .then(|| (s.assistant_name.clone(), s.mic.clone()));
+        match want {
+            Some(w) => if self.talk.wake_sent.as_ref() != Some(&w) { voice::wake(&w.0, &w.1); self.talk.wake_sent = Some(w); },
+            None => {
+                let was = self.talk.wake_sent.take().is_some();
+                if !busy { voice::stop(); } else if was { voice::wake("", ""); }
+            }
+        }
     }
 
     /// Close the microphone and the voice engine. A reply being written carries on in the chat.
     pub(crate) fn end_talk(&mut self) {
         let t = &mut self.talk;
-        t.on = false; t.away = false; t.ready = false; t.hearing = false; t.speaking = false; t.silent = false; t.level = 0.0; t.picker = None;
+        t.on = false; t.hands_free = false; t.away = false; t.ready = false; t.hearing = false; t.speaking = false; t.silent = false; t.level = 0.0; t.picker = None;
         t.steer.clear(); t.partial.clear();
         voice::stop();
     }
@@ -152,6 +233,8 @@ impl App {
             }
             voice::Event::Using(mic, name) => if mic { self.talk.mic_now = name } else { self.talk.speaker_now = name },
             voice::Event::Silent(on) => self.talk.silent = on,
+            voice::Event::Wake => return self.call_up(),
+            voice::Event::Gone if !self.talk.on => if self.talk.wake_sent.take().is_some() { self.talk.wake_fails += 1; },
             voice::Event::Gone => if self.talk.on && self.talk.ready { self.end_talk(); self.go(Screen::Chat); self.toast("The voice engine stopped.", true); },
             _ if !self.talk.on => if let voice::Event::Speaking(on) = e { self.talk.speaking = on },
             voice::Event::Listening => self.talk.ready = true,
@@ -254,7 +337,11 @@ impl App {
             overlay::Event::Click(overlay::Button::Deny) => self.update(Msg::Deny),
             overlay::Event::Click(overlay::Button::Mute) => self.update(Msg::VoiceMute),
             overlay::Event::Click(overlay::Button::Quiet) => self.update(Msg::VoiceOutput),
-            overlay::Event::Click(overlay::Button::End) => if self.talk.on { let t = self.voice_toggle(); Task::batch([t, self.show_window()]) } else { Task::none() },
+            overlay::Event::Click(overlay::Button::End) => if self.talk.on {
+                let quiet = self.talk.hands_free;
+                let t = self.voice_toggle();
+                if quiet { t } else { Task::batch([t, self.show_window()]) }
+            } else { Task::none() },
             overlay::Event::Click(overlay::Button::Open) => { self.talk.away = false; self.show_window() }
         }
     }

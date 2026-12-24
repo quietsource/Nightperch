@@ -28,6 +28,9 @@ Windows SmartScreen may warn you the first time.
   it reads its opening words and its final answer aloud, not the working in between, and can be silenced. Pick the model, microphone, speakers and voice on the live screen. Audio never leaves your PC.
   PC and browser control are on there: when it starts working, the window steps aside and the bird moves to a small
   card in the corner, still listening and talking while you watch.
+- **Wake word** – name your assistant (Perch, Jarvis or anything you type) and say "Hey <name>" to start talking, even while
+  Nightperch is in the tray; **Start voice** on the tray icon does the same. A small model listens for those words only,
+  so the microphone stays open while it is on. Turn it off in Settings → Voice.
 - **PC control** – it opens, closes and arranges your apps by name, controls volume and music, sees your screen and the controls on it, works your own apps and browser with real clicks and typing
   while you watch, and can be steered by voice as it goes. It can also just point things out and let you do them. While it works, a
   card in the corner shows what it is doing; press Stop or Esc twice to end it, and move the mouse to pause it.
@@ -42,7 +45,7 @@ Windows SmartScreen may warn you the first time.
 - **Memory** – full message log with search; each turn's context is budgeted from facts, summary, recent turns and recall.
 - **Skills and MCP** – reusable `.md` skills, plus stdio and HTTP MCP servers.
 - **API endpoints** – OpenAI-compatible and Anthropic-compatible servers, if you want them.
-- **Always close by** – system tray and a global hotkey (Ctrl+Alt+N).
+- **Always close by** – system tray and a global hotkey (Ctrl+Alt+N). Put away in the tray, it unloads the model once its work is done and loads it again when you next need it.
 
 ## Build
 You need Rust (MSVC toolchain) and the Visual Studio C++ build tools.
@@ -86,6 +89,8 @@ license notices.
 Voice is downloaded on request: [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0),
 [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voices (Apache-2.0),
 [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) speech recognition (CC-BY-4.0, NVIDIA),
+[a sherpa-onnx keyword-spotting model](https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models) for the wake word,
+[SentencePiece](https://github.com/google/sentencepiece) (Apache-2.0),
 [Smart Turn](https://github.com/pipecat-ai/smart-turn) (BSD-2-Clause) and
 [LiveKit](https://github.com/livekit/python-sdks) audio processing (Apache-2.0).
 

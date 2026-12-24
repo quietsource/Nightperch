@@ -54,8 +54,8 @@ const KEY: COLORREF = 0x00FF00FF;
 const GLIDE_MS: u128 = 170;
 
 fn now() -> u64 { static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now); T0.elapsed().as_millis() as u64 + 10_000 }
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF { r as u32 | (g as u32) << 8 | (b as u32) << 16 }
+pub(crate) fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+pub(crate) fn rgb(r: u8, g: u8, b: u8) -> COLORREF { r as u32 | (g as u32) << 8 | (b as u32) << 16 }
 fn emit(e: Event) { if let Some(s) = SINK.lock().unwrap().as_ref() { let _ = s.unbounded_send(e); } }
 fn post(at: &AtomicIsize, msg: u32, wp: usize) { let w = at.load(Ordering::SeqCst); if w != 0 { unsafe { PostMessageW(w as HWND, msg, wp, 0); } } }
 
@@ -112,11 +112,11 @@ pub fn clear_marks() { MARKS.lock().unwrap().clear(); post(&HOST, DRAW, 0); }
 
 fn scale() -> f32 { unsafe { GetDpiForSystem() as f32 / 96.0 } }
 
-unsafe fn font(px: i32, weight: i32) -> HFONT {
+pub(crate) unsafe fn font(px: i32, weight: i32) -> HFONT {
     CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Segoe UI").as_ptr())
 }
 unsafe fn fill(dc: HDC, r: RECT, color: COLORREF) { let b = CreateSolidBrush(color); FillRect(dc, &r, b); DeleteObject(b as _); }
-unsafe fn round(dc: HDC, r: RECT, radius: i32, fill: COLORREF, line: COLORREF, width: i32) {
+pub(crate) unsafe fn round(dc: HDC, r: RECT, radius: i32, fill: COLORREF, line: COLORREF, width: i32) {
     let b = CreateSolidBrush(fill);
     let p = CreatePen(PS_SOLID, width, line);
     let (ob, op) = (SelectObject(dc, b as _), SelectObject(dc, p as _));
@@ -124,7 +124,7 @@ unsafe fn round(dc: HDC, r: RECT, radius: i32, fill: COLORREF, line: COLORREF, w
     SelectObject(dc, ob); SelectObject(dc, op);
     DeleteObject(b as _); DeleteObject(p as _);
 }
-unsafe fn text(dc: HDC, s: &str, mut r: RECT, f: HFONT, color: COLORREF, flags: u32) {
+pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, f: HFONT, color: COLORREF, flags: u32) {
     // an empty string has no address to give, and DrawText reads it anyway
     if s.is_empty() { return; }
     let old = SelectObject(dc, f as _);
@@ -136,7 +136,7 @@ unsafe fn text(dc: HDC, s: &str, mut r: RECT, f: HFONT, color: COLORREF, flags: 
 }
 
 /// Paint through a memory bitmap so nothing flickers.
-unsafe fn buffered(w: HWND, draw: impl FnOnce(HDC, RECT)) {
+pub(crate) unsafe fn buffered(w: HWND, draw: impl FnOnce(HDC, RECT)) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(w, &mut ps);
     let mut r: RECT = std::mem::zeroed();

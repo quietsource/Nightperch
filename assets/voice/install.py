@@ -22,6 +22,8 @@ FILES = [
      "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6", None, "speech detection"),
     ("smart-turn.onnx", "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx",
      8679182, "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f", None, "turn taking"),
+    ("kws.tar.bz2", SHERPA + "kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2", 17626723,
+     "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a", "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01", "the wake word"),
     ("parakeet.tar.bz2", SHERPA + "asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2", 488251891,
      "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "speech recognition"),
     ("kokoro.tar.bz2", SHERPA + "tts-models/kokoro-multi-lang-v1_0.tar.bz2", 349886476,

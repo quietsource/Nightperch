@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,12 @@ static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static START: Once = Once::new();
+/// Closed to the tray: no model server of ours stays up.
+static RESTING: AtomicBool = AtomicBool::new(false);
+pub fn rest(on: bool) {
+    if on == RESTING.swap(on, Ordering::SeqCst) { return; }
+    if on { stop(); } else { wake(); }
+}
 
 pub fn model_path() -> PathBuf { data::embed_dir().join(FILE) }
 pub fn status() -> String { STATUS.lock().unwrap().clone() }
@@ -72,8 +78,11 @@ fn worker() {
             *g = false;
         }
         let Some(store) = STORE.lock().unwrap().clone() else { continue };
+        if RESTING.load(Ordering::SeqCst) { continue; }
         if !ready() {
             match rt.block_on(ensure_server()) { Ok(()) => { backoff = 0; } Err(e) => { set_status(&e); backoff = (backoff + 4).min(20); continue; } }
+            // put away while it was starting
+            if RESTING.load(Ordering::SeqCst) { stop(); continue; }
         }
         let port = PORT.load(Ordering::Relaxed);
         loop {

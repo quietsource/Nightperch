@@ -486,6 +486,15 @@ pub async fn load(h: &Handle, model: &str, ctx: Option<u32>) -> Result<String, S
     result
 }
 
+/// Every model asked for since the engine started, so they can all be let go again.
+static INSTANCES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Free the memory of whatever the engine has loaded. The engine itself stays, ready to load again.
+pub async fn unload(h: &Handle) {
+    let ids = std::mem::take(&mut *INSTANCES.lock().unwrap());
+    for id in ids { let _ = req(h, reqwest::Method::POST, &format!("/api/v1/instances/{id}/stop"), None).await; }
+}
+
 fn too_big(e: &str) -> bool { e.contains("more memory than this computer") }
 
 async fn load_at(h: &Handle, model: &str, ctx: Option<u32>) -> Result<String, String> {
@@ -494,6 +503,7 @@ async fn load_at(h: &Handle, model: &str, ctx: Option<u32>) -> Result<String, St
     set_context(h, model, ctx.map(|t| context_step(t, native))).await?;
     let v = req(h, reqwest::Method::POST, "/api/v1/instances", Some(json!({"modelId": model}))).await?;
     let id = v["id"].as_str().unwrap_or("").to_string();
+    INSTANCES.lock().unwrap().push(id.clone());
     for _ in 0..1800 {
         let st = req(h, reqwest::Method::GET, &format!("/api/v1/instances/{id}"), None).await?;
         let tag = st["lifecycle"]["_tag"].as_str().unwrap_or("");

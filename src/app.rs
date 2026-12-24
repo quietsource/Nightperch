@@ -41,7 +41,7 @@ pub enum Msg {
     // chat
     Composer(text_editor::Action), Send, Stop, Llm(LlmEvent), ToolDone(String, Result<String, String>), Approve(bool), Deny,
     // live conversation and the on-screen bar
-    Voice(crate::voice::Event), Overlay(crate::overlay::Event), VoiceToggle, VoiceMute, VoiceOutput, VoiceInstall, VoicePick(u8), VoiceSample(u8), VoiceSpeed(f32), LiveControl, LiveAsk, LivePick(Option<crate::live::Pick>), SetMic(String), Projectors(Result<Vec<(String, String, u64)>, String>), SetSpeaker(String), SetupDone,
+    Voice(crate::voice::Event), Overlay(crate::overlay::Event), VoiceToggle, VoiceMute, VoiceOutput, VoiceInstall, VoicePick(u8), VoiceSample(u8), VoiceSpeed(f32), LiveControl, LiveAsk, LivePick(Option<crate::live::Pick>), SetMic(String), Projectors(Result<Vec<(String, String, u64)>, String>), SetSpeaker(String), SetupDone, NamePick(String), NameType(String), NameSave, NameSkip, ToggleWake,
     TogglePerm(&'static str), ToggleApproval, ToggleRamBuffer,
     // runtime & server
     RtInstall, Rt(RtEvent), ServerStarted(Result<u16, String>), LoadModel(PathBuf), Unload,
@@ -209,9 +209,15 @@ impl App {
         crate::tray::start(&app.settings.hotkey);
         crate::overlay::start();
         app.talk.installed = crate::voice::installed();
+        // the wake word has to work from the tray, so an older voice install is brought up to date now
+        if crate::voice::outdated() && app.settings.wake_word && !app.settings.assistant_name.is_empty() {
+            app.talk.installing = Some((0.0, "updating the voice engine".into()));
+            crate::voice::install();
+        }
         // once: offer live voice (NIGHTPERCH_SCREEN is for looking at one screen)
         let shot = std::env::var("NIGHTPERCH_SCREEN").ok();
         app.talk.setup = shot.as_deref() == Some("setup") || (shot.is_none() && !app.settings.voice_setup);
+        if shot.as_deref() == Some("name") { app.talk.setup = true; app.ask_name(); }
         if shot.as_deref() == Some("live") { app.demo_live(); }
         if eng_boot { tasks.push(Self::engine_task()); }
         if std::env::var("NIGHTPERCH_DEMO_DL").is_err() { tasks.extend(app.restore_downloads()); }
@@ -622,6 +628,7 @@ impl App {
         }
         if self.talk.on {
             sys.push_str("\n\n"); sys.push_str(crate::guard::SPOKEN);
+            if !self.settings.assistant_name.is_empty() { sys.push_str(&format!("\n- The user has named you {}; answer to it.", self.settings.assistant_name)); }
             if perms.computer { sys.push_str("\n- When asked to do something on the PC, call the tool right away; never just say you will try."); }
         }
         let last_user = self.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
@@ -826,6 +833,7 @@ impl App {
             }
             Msg::Tray(e) => match e {
                 crate::tray::Event::Show => return self.show_window(),
+                crate::tray::Event::Voice => return self.call_up(),
                 // the shortcut puts the app away again when it is already in front
                 crate::tray::Event::Summon => return if self.focused && !self.hidden {
                     if self.settings.tray_close && crate::tray::available() { self.hide_window() } else { self.focused = false; window::latest().and_then(|id| window::minimize(id, true)) }
@@ -1003,7 +1011,24 @@ impl App {
             Msg::LiveAsk => { self.settings.live_ask = !self.settings.live_ask; self.save_settings(); }
             Msg::SetMic(name) => self.set_mic(name),
             Msg::SetSpeaker(name) => self.set_speaker(name),
-            Msg::SetupDone => { self.talk.setup = false; self.talk.picker = None; self.settings.voice_setup = true; self.save_settings(); }
+            Msg::SetupDone => {
+                self.talk.picker = None;
+                // the voice is chosen; next comes the name it answers to
+                if self.talk.setup && self.talk.installed && !self.talk.naming && !self.settings.name_asked { self.ask_name(); }
+                else { self.talk.setup = false; self.settings.voice_setup = true; self.save_settings(); }
+            }
+            Msg::NamePick(n) => { self.talk.name_pick = n; self.talk.name_typed.clear(); }
+            Msg::NameType(v) => self.talk.name_typed = v.chars().filter(|c| c.is_ascii_alphabetic() || *c == ' ' || *c == '\'').take(20).collect(),
+            Msg::NameSave => {
+                let typed = self.talk.name_typed.trim();
+                let chosen = if !typed.is_empty() { typed.to_string() } else if self.talk.naming { self.talk.name_pick.clone() } else { return Task::none() };
+                match crate::voice::clean_name(&chosen) {
+                    Some(n) => return self.set_name(Some(n)),
+                    None => self.toast("Use a name of two letters or more.", true),
+                }
+            }
+            Msg::NameSkip => return self.set_name(None),
+            Msg::ToggleWake => { self.settings.wake_word = !self.settings.wake_word; self.talk.wake_fails = 0; self.save_settings(); }
             Msg::VoiceInstall => { if self.talk.installing.is_none() { self.talk.installing = Some((0.0, "starting".into())); crate::voice::install(); } }
             Msg::VoicePick(v) => { self.settings.voice = v; self.talk.picker = None; self.save_settings(); crate::voice::sample(v, self.settings.voice_speed, &self.settings.speaker); }
             Msg::VoiceSpeed(v) => { self.settings.voice_speed = v; self.save_settings(); crate::voice::sample(self.settings.voice, v, &self.settings.speaker); }
@@ -1538,6 +1563,7 @@ impl App {
     /// Bring the window to the front with the message box ready for typing.
     pub(crate) fn show_window(&mut self) -> Task<Msg> {
         self.hidden = false; self.focused = true;
+        self.talk.away = false; self.talk.hands_free = false;
         let chat = matches!(self.screen, Screen::Chat | Screen::Board);
         let maximized = self.maximized;
         let show = window::latest().and_then(move |id| Task::batch([
@@ -1546,14 +1572,33 @@ impl App {
         ]));
         if chat { Task::batch([show, iced::widget::operation::focus(COMPOSER)]) } else { show }
     }
-    pub fn after_update(&mut self) {
+    /// Closed to the tray with nothing left to do: give the model's memory back. The next
+    /// message loads it again.
+    fn rest_in_tray(&mut self) -> Task<Msg> {
+        let idle = self.hidden && !self.working() && !self.talk.on;
+        crate::neural::rest(idle);
+        if !idle || self.eng_loading.is_some() || matches!(self.server, Server::Starting(_)) { return Task::none(); }
+        // a model served by someone else's endpoint is not ours to unload
+        let local = self.port().is_some();
+        let ours = self.eng_loaded.take().is_some();
+        if !local && !ours { return Task::none(); }
+        if local || self.selected_eng().is_some() { self.server = Server::Off; }
+        self.loaded_ctx = 0;
+        runtime::stop();
+        match self.eng.clone().filter(|_| ours) {
+            Some(h) => Task::perform(async move { crate::engine::unload(&h).await }, |_| Msg::Noop),
+            None => Task::none(),
+        }
+    }
+    pub fn after_update(&mut self) -> Task<Msg> {
+        let resting = self.rest_in_tray();
         self.sync_hud();
         // the search engine lives only as long as the turn that is using it
         if !self.working() { crate::search::stop(); }
         // a conversation is its own screen: leaving it ends it
         if self.talk.on && self.screen != Screen::Live { self.end_talk(); }
         if !self.talk.on && self.screen == Screen::Live { self.go(Screen::Chat); }
-        if !self.talk.on && !self.talk.setup && self.screen != Screen::Settings { crate::voice::stop(); }
+        self.wake_sync();
         self.sync_bars();
         let p = self.perms();
         for (k, v) in [("read", p.read), ("write", p.write), ("shell", p.shell), ("browser", p.browser), ("computer", p.computer), ("mcp", p.mcp), ("web", p.web), ("approval", p.approval == Approval::Ask), ("rambuf", self.settings.ram_buffer)] {
@@ -1565,6 +1610,7 @@ impl App {
             let key = format!("tg:cfg-{k}"); let tv = if v { 1.0 } else { 0.0 };
             if self.anims.has(&key) { self.anims.set(&key, tv) } else { self.anims.snap(&key, tv, tv) }
         }
+        resting
     }
     pub fn active_cfg(&self) -> ModelCfg { self.settings.cfg_for(self.cfg_key().as_deref()) }
     pub fn ensure_gguf(&mut self, path: &str) { if !path.starts_with(ENG_KEY) && !self.gguf.contains_key(path) { self.gguf.insert(path.to_string(), None); self.gguf_want.push(path.to_string()); } }

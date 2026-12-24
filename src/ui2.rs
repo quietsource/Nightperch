@@ -520,7 +520,18 @@ impl App {
             let play = self.tap(&format!("vh{id}"), icon("play", 14.0, TEXT), Some(Msg::VoiceSample(id)), Look::tonal().p(pad(7.0, 7.0)));
             voices.push(self.setting(name, about, row![play, pick].spacing(10).align_y(Alignment::Center).into()));
         }
+        let name = {
+            let held = if s.assistant_name.is_empty() { "Not named" } else { s.assistant_name.as_str() };
+            let input = text_input(held, &self.talk.name_typed).on_input(Msg::NameType).on_submit(Msg::NameSave).padding(pad(8.0, 12.0)).size(13.5).font(sans()).style(theme::input_style).width(Length::Fixed(180.0));
+            row![input, self.btn("vname", None, "Save", Some(Msg::NameSave), Look::tonal().p(pad(7.0, 14.0)), TEXT)].spacing(8).align_y(Alignment::Center)
+        };
+        let wake = {
+            let on = s.wake_word && !s.assistant_name.is_empty();
+            self.btn("vwake", None, if on { "On" } else { "Off" }, (!s.assistant_name.is_empty()).then_some(Msg::ToggleWake), Look::chip(on).p(pad(6.0, 16.0)), if on { TEXT } else { MUTED })
+        };
         column![list(vec![
+                self.setting("Name", "What your assistant answers to.", name.into()),
+                self.setting("Wake word", "Say “Hey” and the name to start talking, also from the tray. The microphone stays open while this is on; the sound never leaves this PC.", wake),
                 self.setting("Talk", "Opens the live screen. Also the microphone beside the message box, or Ctrl+Alt+Space from anywhere.", self.btn("vtalk", Some("mic"), if self.talk.on { "End conversation" } else { "Start talking" }, Some(Msg::VoiceToggle), Look::primary(), ON_PRIMARY)),
                 self.setting("Microphone", "Automatic skips virtual devices that carry no sound.", self.device_chip(crate::live::Pick::Mic)),
                 self.setting("Speakers", "", self.device_chip(crate::live::Pick::Speaker)),

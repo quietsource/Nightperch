@@ -153,7 +153,22 @@ impl App {
         let t = &self.talk;
         let later = |label: &str| self.btn("setup-later", None, label, Some(Msg::SetupDone), Look::tonal().p(pad(9.0, 18.0)), TEXT);
         let mut body: Column<'_, Msg> = column![].spacing(14);
-        if t.installed {
+        if t.naming {
+            let typed = t.name_typed.trim();
+            let mut names = row![].spacing(8);
+            for n in &t.name_choices {
+                let on = typed.is_empty() && &t.name_pick == n;
+                names = names.push(self.btn(&format!("nm-{n}"), None, n, Some(Msg::NamePick(n.clone())), Look::chip(on).p(pad(9.0, 16.0)), if on { TEXT } else { MUTED }));
+            }
+            let own = iced::widget::text_input("Or type your own name", &t.name_typed).on_input(Msg::NameType).on_submit(Msg::NameSave).padding(pad(11.0, 14.0)).size(14).font(crate::ui::sans()).style(theme::input_style);
+            let said = if typed.is_empty() { t.name_pick.as_str() } else { typed };
+            body = body.push(bold("Name your assistant", 18.0, TEXT))
+                .push(txt("Say “Hey” and the name to start talking, even while Nightperch is in the tray.", 13.5, MUTED))
+                .push(names.wrap())
+                .push(own)
+                .push(txt(format!("You'll say “Hey {said}”. To hear it, Nightperch keeps the microphone open while it runs; the sound is checked on this PC and not saved."), 12.0, FAINT))
+                .push(row![space().width(Length::Fill), self.btn("nm-skip", None, "No wake word", Some(Msg::NameSkip), Look::tonal().p(pad(9.0, 18.0)), TEXT), self.btn("nm-done", None, "Done", Some(Msg::NameSave), Look::primary().p(pad(9.0, 24.0)), ON_PRIMARY)].spacing(10).align_y(Alignment::Center));
+        } else if t.installed {
             let mut voices: Column<'_, Msg> = column![].spacing(2);
             for (id, name, about) in voice::VOICES {
                 let on = self.settings.voice == id;
@@ -164,7 +179,7 @@ impl App {
             body = body.push(bold("Choose a voice", 18.0, TEXT))
                 .push(txt("Press play to hear one. You can change it any time.", 13.0, MUTED))
                 .push(container(scrollable(container(voices).padding(Padding { right: 14.0, ..Padding::ZERO })).style(theme::scroll_style)).height(Length::Fixed(300.0)))
-                .push(row![txt("Microphone", 13.0, MUTED), self.device_chip(Pick::Mic), space().width(Length::Fill), self.btn("setup-done", None, "Done", Some(Msg::SetupDone), Look::primary().p(pad(9.0, 24.0)), ON_PRIMARY)].spacing(10).align_y(Alignment::Center));
+                .push(row![txt("Microphone", 13.0, MUTED), self.device_chip(Pick::Mic), space().width(Length::Fill), self.btn("setup-done", None, if self.settings.name_asked { "Done" } else { "Next" }, Some(Msg::SetupDone), Look::primary().p(pad(9.0, 24.0)), ON_PRIMARY)].spacing(10).align_y(Alignment::Center));
         } else {
             body = body.push(bold("Talk with Nightperch", 18.0, TEXT))
                 .push(txt("A spoken conversation with your model: it listens, answers in a natural voice and stops when you talk over it. Everything runs on this PC.", 13.5, MUTED));

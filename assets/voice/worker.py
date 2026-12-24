@@ -423,6 +423,105 @@ class Listener:
                     emit("hearing")
 
 
+# ------------------------------------------------------------ waiting to be called
+KWS = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+
+
+class Wake:
+    """Listens for "Hey <name>" and nothing else, with a model of a few megabytes. The speech
+    recogniser is not loaded and no words are written down."""
+
+    def __init__(self):
+        self.frames = queue.Queue()
+        self.stream = None
+        self.spotter = None
+        self.name, self.device = "", ""
+        self.on = False
+        self.thread = None
+
+    def build(self, name):
+        import sentencepiece
+        pieces = sentencepiece.SentencePieceProcessor(model_file=path(KWS, "bpe.model")).encode("HEY " + name.upper(), out_type=str)
+        keywords = os.path.join(ROOT, "wake.txt")
+        with open(keywords, "w", encoding="utf-8") as f:
+            f.write(" ".join(pieces) + " @WAKE\n")
+        part = "-epoch-12-avg-2-chunk-16-left-64.onnx"
+        self.spotter = sherpa_onnx.KeywordSpotter(
+            tokens=path(KWS, "tokens.txt"), encoder=path(KWS, "encoder" + part), decoder=path(KWS, "decoder" + part),
+            joiner=path(KWS, "joiner" + part), keywords_file=keywords, num_threads=1,
+            keywords_score=1.0, keywords_threshold=0.25)
+        self.name = name
+
+    def heard(self, stream, audio):
+        """Feed sound in; true when the words went by."""
+        stream.accept_waveform(ASR_RATE, audio)
+        hit = False
+        while self.spotter.is_ready(stream):
+            self.spotter.decode_stream(stream)
+            if self.spotter.get_result(stream):
+                self.spotter.reset_stream(stream)
+                hit = True
+        return hit
+
+    def start(self, name, device):
+        if self.on and (name, device) == (self.name, self.device):
+            return
+        self.stop()
+        if name != self.name or self.spotter is None:
+            self.build(name)
+        self.device, self.on = device, True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.on = False
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+            self.thread = None
+
+    def _open(self):
+        self.stream = open_stream(sd.InputStream, lambda i, *_: self.frames.put(i[:, 0].copy()), self.device)
+
+    def _close(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.stream = None
+
+    def _run(self):
+        ears, last, quiet_until, told = None, time.time(), 0.0, False
+        while self.on:
+            try:
+                if self.stream is None:
+                    self._open()
+                    ears, last, told = self.spotter.create_stream(), time.time(), False
+                try:
+                    f = self.frames.get(timeout=0.2)
+                except queue.Empty:
+                    # unplugged, or the PC slept: look for the microphone again
+                    if time.time() - last > 5.0:
+                        self._close()
+                        sd._terminate()
+                        sd._initialize()
+                    continue
+                last = time.time()
+                if self.heard(ears, f[:len(f) // 3 * 3].reshape(-1, 3).mean(axis=1)) and last > quiet_until:
+                    quiet_until = last + 2.0
+                    emit("wake")
+            except Exception as e:  # noqa: BLE001
+                if not told:
+                    emit("error", message=f"listening for the wake word failed: {e}")
+                    told = True
+                self._close()
+                time.sleep(3.0)
+        self._close()
+        while not self.frames.empty():
+            self.frames.get_nowait()
+
+
 # ------------------------------------------------------------ commands
 def commands():
     """Lines from stdin, read only when some are waiting: a blocked read can stall library loading."""
@@ -449,6 +548,7 @@ def commands():
 def main():
     speaker = Speaker()
     ears = Listener(speaker)
+    wake = Wake()
     emit("ready")
     shown = 0.0
     for line in commands():
@@ -471,16 +571,39 @@ def main():
             if "speaker" in c:
                 speaker.use(c["speaker"])
             if cmd == "devices":
-                if ears.stream is None and speaker.stream is None:
+                if ears.stream is None and speaker.stream is None and wake.stream is None:
                     sd._terminate()  # pick up anything plugged in since the last look
                     sd._initialize()
                 i, o = devices("input"), devices("output")
                 emit("devices", inputs=i[0], outputs=o[0], input=i[1], output=o[1])
+            elif cmd == "wake":
+                if c.get("name"):
+                    ears.stop()
+                    wake.start(c["name"], c.get("mic", ""))
+                else:
+                    wake.stop()
+            elif cmd == "spot":  # look for the wake word in a sound file (used to check the install)
+                import wave
+                if c["name"] != wake.name or wake.spotter is None:
+                    wake.build(c["name"])
+                with wave.open(c["file"]) as wf:
+                    pcm = np.frombuffer(wf.readframes(wf.getnframes()), np.int16).astype(np.float32) / 32768.0
+                    rate = wf.getframerate()
+                n = int(len(pcm) * ASR_RATE / rate)
+                pcm = np.interp(np.linspace(0, len(pcm) - 1, n), np.arange(len(pcm)), pcm).astype(np.float32)
+                pcm = np.concatenate([np.zeros(ASR_RATE // 2, np.float32), pcm, np.zeros(ASR_RATE, np.float32)])
+                s = wake.spotter.create_stream()
+                hit = False
+                for i in range(0, len(pcm), 160):
+                    hit = wake.heard(s, pcm[i:i + 160]) or hit
+                emit("spotted", file=c["file"], hit=hit)
             elif cmd == "listen":
+                wake.stop()
                 speaker.load()
                 ears.start(c.get("mic", ""))
                 emit("listening")
             elif cmd == "deafen":
+                wake.stop()
                 ears.stop()
                 speaker.stop()
             elif cmd == "say":
@@ -515,6 +638,7 @@ def main():
                 break
         except Exception as e:  # noqa: BLE001
             emit("error", message=str(e))
+    wake.stop()
     ears.stop()
     os._exit(0)
 

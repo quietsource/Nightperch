@@ -1,13 +1,18 @@
 //! The tray icon, the system-wide shortcut that calls Nightperch up, and the guard that
 //! keeps one copy running per data folder. Plain Win32 on its own thread.
 use crate::app::Msg;
+use crate::overlay::{buffered, font, rgb, round, text};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_SPACE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, TrackMouseEvent, UnregisterHotKey, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_SPACE};
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 /// The balloon under the pointer was clicked (`shellapi.h`).
@@ -23,7 +28,7 @@ const HOTKEY_ID: i32 = 1;
 pub const HOTKEYS: [(&str, &str); 5] = [("ctrl+alt+n", "Ctrl+Alt+N"), ("ctrl+shift+space", "Ctrl+Shift+Space"), ("alt+shift+space", "Alt+Shift+Space"), ("win+shift+n", "Win+Shift+N"), ("off", "Off")];
 
 #[derive(Clone, Debug)]
-pub enum Event { Show, Summon, NewChat, Quit, Hotkey(Result<(), String>) }
+pub enum Event { Show, Voice, Summon, NewChat, Quit, Hotkey(Result<(), String>) }
 
 static SINK: Mutex<Option<UnboundedSender<Event>>> = Mutex::new(None);
 static EARLY: Mutex<Vec<Event>> = Mutex::new(Vec::new());
@@ -124,8 +129,8 @@ unsafe fn icon_data(w: HWND) -> NOTIFYICONDATAW {
 }
 unsafe fn add_icon(w: HWND) {
     let mut d = icon_data(w);
-    // no hover tooltip: Windows can leave one stranded on the desktop, even after the app has gone
-    d.uFlags = NIF_MESSAGE | NIF_ICON;
+    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    put(&mut d.szTip, "Nightperch");
     d.uCallbackMessage = TRAY;
     // resource 1 is the app icon compiled into the executable
     d.hIcon = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as *const u16, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0) as HICON;
@@ -142,23 +147,136 @@ pub fn notice() {
 
 pub fn remove_icon() {
     let w = WINDOW.load(Ordering::SeqCst);
-    if w != 0 && ICON_UP.swap(false, Ordering::SeqCst) { unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(w as HWND)); } }
+    if w != 0 && ICON_UP.swap(false, Ordering::SeqCst) {
+        unsafe {
+            // empty the tooltip first, so Windows has nothing left on screen to strand
+            let mut d = icon_data(w as HWND);
+            d.uFlags = NIF_TIP;
+            Shell_NotifyIconW(NIM_MODIFY, &d);
+            Shell_NotifyIconW(NIM_DELETE, &icon_data(w as HWND));
+        }
+    }
 }
 
-unsafe fn show_menu(w: HWND) {
-    let m = CreatePopupMenu();
-    for (id, label) in [(1, "Open Nightperch"), (2, "New chat"), (0, ""), (3, "Quit")] {
-        if id == 0 { AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null()); }
-        else { AppendMenuW(m, MF_STRING, id, wide(label).as_ptr()); }
+// The right-click menu is our own window, so that it looks like the rest of Nightperch.
+/// (action, label); 0 is a dividing line.
+const MENU: [(usize, &str); 5] = [(1, "Open Nightperch"), (4, "Start voice"), (2, "New chat"), (0, ""), (3, "Quit")];
+static POPUP: AtomicIsize = AtomicIsize::new(0);
+static HOVER: AtomicIsize = AtomicIsize::new(-1);
+
+fn px(v: i32) -> i32 { unsafe { v * GetDpiForSystem() as i32 / 96 } }
+/// Top and height of each row, and the height of the whole menu.
+fn rows() -> (Vec<(i32, i32)>, i32) {
+    let mut y = px(6);
+    let out = MENU.iter().map(|(id, _)| { let h = px(if *id == 0 { 11 } else { 34 }); let top = y; y += h; (top, h) }).collect();
+    (out, y + px(6))
+}
+fn row_at(y: i32) -> isize {
+    rows().0.iter().enumerate().find(|(i, (top, h))| MENU[*i].0 != 0 && y >= *top && y < top + h).map(|(i, _)| i as isize).unwrap_or(-1)
+}
+
+unsafe fn paint_menu(dc: HDC, r: RECT) {
+    let bg = CreateSolidBrush(rgb(29, 33, 39));
+    FillRect(dc, &r, bg);
+    DeleteObject(bg as _);
+    let plain = font(px(14), 400);
+    let hover = HOVER.load(Ordering::SeqCst);
+    for (i, ((id, label), (top, h))) in MENU.iter().zip(rows().0).enumerate() {
+        if *id == 0 {
+            let line = CreateSolidBrush(rgb(43, 48, 56));
+            FillRect(dc, &RECT { left: px(14), top: top + h / 2, right: r.right - px(14), bottom: top + h / 2 + 1 }, line);
+            DeleteObject(line as _);
+            continue;
+        }
+        let at = RECT { left: px(6), top, right: r.right - px(6), bottom: top + h };
+        if hover == i as isize { let c = rgb(39, 44, 52); round(dc, at, px(16), c, c, 1); }
+        let color = if *id == 3 { rgb(255, 128, 151) } else { rgb(231, 234, 241) };
+        text(dc, label, RECT { left: at.left + px(12), ..at }, plain, color, DT_VCENTER | DT_SINGLELINE);
     }
-    SetMenuDefaultItem(m, 1, 0);
+    DeleteObject(plain as _);
+}
+
+unsafe fn close_menu() {
+    let m = POPUP.swap(0, Ordering::SeqCst);
+    if m != 0 { DestroyWindow(m as HWND); }
+}
+
+unsafe fn pick(row: isize) {
+    let Some(id) = usize::try_from(row).ok().and_then(|i| MENU.get(i)).map(|m| m.0) else { return };
+    close_menu();
+    match id { 1 => send(Event::Show), 2 => send(Event::NewChat), 3 => send(Event::Quit), 4 => send(Event::Voice), _ => {} }
+}
+
+unsafe fn hover(w: HWND, row: isize) {
+    if HOVER.swap(row, Ordering::SeqCst) != row { InvalidateRect(w, std::ptr::null(), 0); }
+}
+
+/// The next row that does something, going up or down from the highlighted one.
+fn step(from: isize, down: bool) -> isize {
+    let n = MENU.len() as isize;
+    let mut i = if from < 0 { if down { -1 } else { n } } else { from };
+    loop {
+        i = (i + if down { 1 } else { -1 }).rem_euclid(n);
+        if MENU[i as usize].0 != 0 { return i; }
+    }
+}
+
+unsafe extern "system" fn menu_proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+    match msg {
+        WM_PAINT => buffered(w, |dc, r| paint_menu(dc, r)),
+        WM_MOUSEMOVE => {
+            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: w, dwHoverTime: 0 };
+            TrackMouseEvent(&mut t);
+            hover(w, row_at(y));
+        }
+        WM_MOUSELEAVE => hover(w, -1),
+        WM_LBUTTONUP | WM_RBUTTONUP => pick(row_at(y)),
+        WM_KEYDOWN => match wp as u16 {
+            VK_ESCAPE => close_menu(),
+            VK_UP => hover(w, step(HOVER.load(Ordering::SeqCst), false)),
+            VK_DOWN => hover(w, step(HOVER.load(Ordering::SeqCst), true)),
+            VK_RETURN => pick(HOVER.load(Ordering::SeqCst)),
+            _ => {}
+        },
+        // a click anywhere else puts it away
+        WM_ACTIVATE if (wp & 0xFFFF) as u32 == WA_INACTIVE => close_menu(),
+        _ => return DefWindowProcW(w, msg, wp, lp),
+    }
+    0
+}
+
+unsafe fn show_menu() {
+    close_menu();
+    HOVER.store(-1, Ordering::SeqCst);
+    let class = wide("NightperchMenu");
+    let instance = GetModuleHandleW(std::ptr::null());
+    let mut wc: WNDCLASSW = std::mem::zeroed();
+    wc.lpfnWndProc = Some(menu_proc);
+    wc.hInstance = instance;
+    wc.lpszClassName = class.as_ptr();
+    wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+    RegisterClassW(&wc);
     let mut p = POINT { x: 0, y: 0 };
     GetCursorPos(&mut p);
+    let mut screen: MONITORINFO = std::mem::zeroed();
+    screen.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut screen);
+    let area = screen.rcWork;
+    // up and to the right of the pointer, kept on the screen
+    let (width, height) = (px(212), rows().1);
+    let x = p.x.min(area.right - width - px(8)).max(area.left);
+    let y = (p.y.min(area.bottom) - height).max(area.top);
+    let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, class.as_ptr(), std::ptr::null(), WS_POPUP, x, y, width, height, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
+    if w.is_null() { return; }
+    // rounded, with the app's hairline around it (Windows 11; older versions keep square corners)
+    let round_corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round_corners as *const _ as *const _, 4);
+    let edge = rgb(58, 66, 84);
+    DwmSetWindowAttribute(w, DWMWA_BORDER_COLOR as u32, &edge as *const _ as *const _, 4);
+    POPUP.store(w as isize, Ordering::SeqCst);
+    ShowWindow(w, SW_SHOW);
     SetForegroundWindow(w);
-    let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, w, std::ptr::null());
-    PostMessageW(w, WM_NULL, 0, 0);
-    DestroyMenu(m);
-    match picked { 1 => send(Event::Show), 2 => send(Event::NewChat), 3 => send(Event::Quit), _ => {} }
 }
 
 unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -167,7 +285,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     match msg {
         TRAY => match lp as u32 {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK | BALLOON_CLICK => send(Event::Show),
-            WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(w),
+            WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(),
             _ => {}
         },
         WM_HOTKEY => send(Event::Summon),
