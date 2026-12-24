@@ -135,6 +135,7 @@ impl App {
         if !self.maximized { layers.push(self.resize_edges()); }
         if let Some(s) = self.setup_layer() { layers.push(s); }
         if let Some(p) = self.picker_layer() { layers.push(p); }
+        if let Some(p) = self.update_layer() { layers.push(p); }
         if let Some(d) = self.dialog_layer() { layers.push(d); }
         if let Some(m) = self.menu_layer() { layers.push(m); }
         // anything with no menu of its own gets the general one
@@ -315,6 +316,7 @@ impl App {
         }
         let mut col = column![top, gap(0.0, 8.0), scrollable(list).style(theme::scroll_style).height(Length::Fill)].spacing(8);
         if let Some(ind) = self.dl_indicator() { col = col.push(ind); }
+        if let Some(b) = self.update_button() { col = col.push(b); }
         let col = col.push(bottom).padding(pad(12.0, 12.0)).width(Length::Fixed(224.0)).height(Length::Fill);
         container(col).style(move |_| container::Style { background: Some(Background::Color(alpha(hex(0x0B0D11), 0.35))), ..Default::default() }).into()
     }

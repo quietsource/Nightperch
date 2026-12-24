@@ -45,6 +45,9 @@ Windows SmartScreen may warn you the first time.
 - **Memory** – full message log with search; each turn's context is budgeted from facts, summary, recent turns and recall.
 - **Skills and MCP** – reusable `.md` skills, plus stdio and HTTP MCP servers.
 - **API endpoints** – OpenAI-compatible and Anthropic-compatible servers, if you want them.
+- **Updates itself** – once, when it starts, Nightperch asks GitHub whether this repository has a newer release. If so, a
+  button in the sidebar shows what changed; press **Update** and it downloads, checks the file against the release's SHA-256,
+  installs and reopens. Turn the check off in Settings.
 - **Always close by** – system tray and a global hotkey (Ctrl+Alt+N). Put away in the tray, it unloads the model once its work is done and loads it again when you next need it.
 
 ## Build

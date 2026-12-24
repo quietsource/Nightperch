@@ -42,6 +42,7 @@ pub enum Msg {
     Composer(text_editor::Action), Send, Stop, Llm(LlmEvent), ToolDone(String, Result<String, String>), Approve(bool), Deny,
     // live conversation and the on-screen bar
     Voice(crate::voice::Event), Overlay(crate::overlay::Event), VoiceToggle, VoiceMute, VoiceOutput, VoiceInstall, VoicePick(u8), VoiceSample(u8), VoiceSpeed(f32), LiveControl, LiveAsk, LivePick(Option<crate::live::Pick>), SetMic(String), Projectors(Result<Vec<(String, String, u64)>, String>), SetSpeaker(String), SetupDone, NamePick(String), NameType(String), NameSave, NameSkip, ToggleWake,
+    UpdateFound(Option<crate::update::Release>), UpdateOpen, UpdateClose, UpdateStart, UpdateCancel, Updating(crate::update::Event), ToggleUpdates,
     TogglePerm(&'static str), ToggleApproval, ToggleRamBuffer,
     // runtime & server
     RtInstall, Rt(RtEvent), ServerStarted(Result<u16, String>), LoadModel(PathBuf), Unload,
@@ -120,7 +121,7 @@ pub struct App {
     pub conn_tab: bool, pub ep_kind: String, pub ep_name: String, pub ep_base: String, pub ep_key: String, pub ep_models: String, pub ep_ctx: String, pub ep_busy: HashSet<String>, pub ep_err: std::collections::HashMap<String, String>,
     pub cache_last: Option<(u32, u32)>, pub prefill: Option<(u32, u32, u32)>, pub cache_total: (u64, u64), pub dl_panel: bool, pub rt_seen: bool, pub rt_handle: Option<task::Handle>, pub loaded_ctx: u32, pub want_scan: bool, pub scan_toast: bool, pub diff_tot: (u32, u32), pub ctx_mark: i64, pub show_all: bool, pub last_parse: Instant, pub hmsg: Option<i64>, pub stats: HashMap<i64, Stat>, pub last_stat: Option<Stat>,
     pub follow: bool, pub think_follow: bool, pub scroll_y: f32, pub scroll_h: f32, pub think_y: f32, pub jump: Option<(f32, f32, Instant)>, pub marks: Vec<(i64, f32)>, pub scrub: Option<i64>, pub scrub_at: Option<i64>, pub last_measure: Instant,
-    pub talk: crate::live::Talk, pub sk_open: bool, pub conn_add: Option<bool>, pub set_tab: u8, pub collapsed: HashSet<String>, pub attachments: Vec<crate::attach::Item>, pub slash_sel: usize, pub slash_closed: bool,
+    pub update: crate::update_ui::Update, pub talk: crate::live::Talk, pub sk_open: bool, pub conn_add: Option<bool>, pub set_tab: u8, pub collapsed: HashSet<String>, pub attachments: Vec<crate::attach::Item>, pub slash_sel: usize, pub slash_closed: bool,
     pub todos: Vec<crate::tools::Todo>, pub todos_hidden: bool, pub todos_folded: bool, pub fixups: u8, pub nudges: u8, pub menu: Option<(crate::menu::Target, iced::Point)>, pub dialog: Option<crate::menu::Dialog>, pub hidden: bool, pub tray_told: bool, pub usage: Option<crate::monitor::Usage>,
     pub new_ws: Option<String>, pub proj_menu: bool, pub sidebar_open: bool, pub maximized: bool,
     pub hw: Hardware, pub cfg_for: Option<String>, pub cfg_edit: HashMap<String, String>, pub cfg_dirty: bool, pub gguf: HashMap<String, Option<GgufInfo>>, pub gguf_want: Vec<String>,
@@ -158,7 +159,7 @@ impl App {
             mem_query: String::new(), mem_results: vec![], fact_input: String::new(),
             sk_name: String::new(), sk_desc: String::new(), sk_ins: text_editor::Content::new(), sk_global: true, sk_editing: None,
             mcp_name: String::new(), mcp_cmd: String::new(), mcp_args: String::new(), mcp_env: String::new(), mcp_url: String::new(), mcp_http: false, mcp_busy: HashSet::new(),
-            toast: None, pop: None, eng_state: EngState::Off, eng: None, eng_paused: vec![], eng_warm: 0, eng_models: vec![], eng_dismissed: vec![], eng_hw: None, eng_recs: vec![], eng_dls: vec![], eng_have: HashSet::new(), eng_loading: None, eng_loaded: None, eng_tab: false, eng_polling: false, eng_cataloging: false, eng_local: Default::default(), eng_all: false, eng_cat_err: None,
+            toast: None, pop: None, eng_state: EngState::Off, eng: None, eng_paused: vec![], eng_warm: 0, eng_models: vec![], eng_dismissed: vec![], eng_hw: None, eng_recs: vec![], eng_dls: vec![], eng_have: HashSet::new(), eng_loading: None, eng_loaded: None, eng_tab: false, eng_polling: false, eng_cataloging: false, eng_local: Default::default(), eng_all: false, eng_cat_err: None, update: Default::default(),
             conn_tab: false, ep_kind: "openai".into(), ep_name: String::new(), ep_base: String::new(), ep_key: String::new(), ep_models: String::new(), ep_ctx: "128000".into(), ep_busy: HashSet::new(), ep_err: Default::default(),
             cache_last: None, prefill: None, cache_total: (0, 0), dl_panel: false, rt_seen: false, rt_handle: None, loaded_ctx: 0, want_scan: false, scan_toast: false, diff_tot: (0, 0), ctx_mark: 0, show_all: false, last_parse: Instant::now(), hmsg: None, stats: HashMap::new(), last_stat: None, follow: true, think_follow: true, scroll_y: 0.0, scroll_h: 0.0, think_y: 0.0, jump: None, marks: vec![], scrub: None, scrub_at: None, last_measure: Instant::now(), sk_open: false, conn_add: None, set_tab: 0, collapsed: HashSet::new(), attachments: vec![], slash_sel: 0, slash_closed: false, talk: Default::default(), todos: vec![], todos_hidden: false, todos_folded: false, fixups: 0, nudges: 0, menu: None, dialog: None, hidden: false, tray_told: false, usage: None, new_ws: None, proj_menu: false, sidebar_open: true, maximized: false, hw: Hardware::default(), cfg_for: None, cfg_edit: HashMap::new(), cfg_dirty: false, gguf: HashMap::new(), gguf_want: vec![], store,
         };
@@ -207,6 +208,15 @@ impl App {
         if app.screen == Screen::Models && !app.installed_tab { app.hf_loading = true; tasks.push(Task::perform(hf::search(String::new()), Msg::HfResults)); }
         if let Some(p) = app.settings.active_model.clone() { app.ensure_gguf(&p); }
         crate::tray::start(&app.settings.hotkey);
+        crate::update::clean();
+        if app.settings.check_updates && crate::update::installed_copy() {
+            // said once, so it is never a surprise
+            if app.store.kv_get("update_told").is_none() {
+                app.store.kv_set("update_told", "1");
+                app.toast("Nightperch checks GitHub for a new version once each time it starts. You can turn that off in Settings.", false);
+            }
+            tasks.push(Task::perform(crate::update::check(), Msg::UpdateFound));
+        }
         crate::overlay::start();
         app.talk.installed = crate::voice::installed();
         // the wake word has to work from the tray, so an older voice install is brought up to date now
@@ -217,6 +227,10 @@ impl App {
         // once: offer live voice (NIGHTPERCH_SCREEN is for looking at one screen)
         let shot = std::env::var("NIGHTPERCH_SCREEN").ok();
         app.talk.setup = shot.as_deref() == Some("setup") || (shot.is_none() && !app.settings.voice_setup);
+        if shot.as_deref() == Some("update") {
+            app.update_found(crate::update::Release { version: "0.2.2".into(), notes: "## Example release\n\n- This is how the notes of a new version appear.\n- **Bold**, lists and [links](https://github.com/quietsource/Nightperch) work.".into(), url: String::new(), size: 152_000_000, sha256: String::new() });
+            app.update.open = true;
+        }
         if shot.as_deref() == Some("name") { app.talk.setup = true; app.ask_name(); }
         if shot.as_deref() == Some("live") { app.demo_live(); }
         if eng_boot { tasks.push(Self::engine_task()); }
@@ -1027,6 +1041,13 @@ impl App {
                     None => self.toast("Use a name of two letters or more.", true),
                 }
             }
+            Msg::UpdateFound(found) => if let Some(r) = found { self.update_found(r); },
+            Msg::UpdateOpen => self.update.open = true,
+            Msg::UpdateClose => self.update.open = false,
+            Msg::UpdateStart => return self.update_start(),
+            Msg::UpdateCancel => self.update_cancel(),
+            Msg::Updating(e) => return self.updating(e),
+            Msg::ToggleUpdates => { self.settings.check_updates = !self.settings.check_updates; self.save_settings(); }
             Msg::NameSkip => return self.set_name(None),
             Msg::ToggleWake => { self.settings.wake_word = !self.settings.wake_word; self.talk.wake_fails = 0; self.save_settings(); }
             Msg::VoiceInstall => { if self.talk.installing.is_none() { self.talk.installing = Some((0.0, "starting".into())); crate::voice::install(); } }
@@ -1601,7 +1622,7 @@ impl App {
         self.wake_sync();
         self.sync_bars();
         let p = self.perms();
-        for (k, v) in [("read", p.read), ("write", p.write), ("shell", p.shell), ("browser", p.browser), ("computer", p.computer), ("mcp", p.mcp), ("web", p.web), ("approval", p.approval == Approval::Ask), ("rambuf", self.settings.ram_buffer)] {
+        for (k, v) in [("read", p.read), ("write", p.write), ("shell", p.shell), ("browser", p.browser), ("computer", p.computer), ("mcp", p.mcp), ("web", p.web), ("approval", p.approval == Approval::Ask), ("rambuf", self.settings.ram_buffer), ("updates", self.settings.check_updates)] {
             let key = format!("tg:{k}"); let tv = if v { 1.0 } else { 0.0 };
             if self.anims.has(&key) { self.anims.set(&key, tv) } else { self.anims.snap(&key, tv, tv) }
         }
