@@ -50,11 +50,52 @@ pub async fn search(query: String) -> Result<Vec<HfModel>, String> {
     }).filter(|m| !m.id.is_empty()).collect())
 }
 
+/// The vision projector a repository offers, if its model can see: (file, bytes).
+fn projector_in(v: &Value) -> Option<(String, u64)> {
+    v["siblings"].as_array()?.iter().filter_map(|s| {
+        let f = s["rfilename"].as_str()?;
+        let low = f.to_lowercase();
+        (low.ends_with(".gguf") && low.contains("mmproj")).then(|| (f.to_string(), s["size"].as_u64().or_else(|| s["lfs"]["size"].as_u64()).unwrap_or(0)))
+    // half precision is as good as it needs to be; otherwise the smallest
+    }).min_by_key(|(f, size)| { let low = f.to_lowercase(); (!(low.contains("f16") || low.contains("bf16")), *size) })
+}
+
+/// Vision files missing beside models that are already downloaded: (repository, file, bytes).
+/// An error means the list could not be checked and is worth asking again another time.
+pub async fn missing_projectors() -> Result<Vec<(String, String, u64)>, String> {
+    let installed = tokio::task::spawn_blocking(installed).await.map_err(|e| e.to_string())?;
+    let mut repos: Vec<String> = installed.iter().filter(|(_, p, _)| crate::attach::mmproj_for(&p.to_string_lossy()).is_none())
+        .filter_map(|(_, p, _)| repo_of(p)).collect();
+    repos.sort();
+    repos.dedup();
+    let mut out = vec![];
+    for repo in repos {
+        let url = format!("https://huggingface.co/api/models/{repo}?blobs=true");
+        let r = reqwest::Client::new().get(url).header("User-Agent", "Nightperch/0.2").send().await.map_err(|e| e.to_string())?;
+        // a folder that is not a repository after all
+        if r.status().is_client_error() { continue; }
+        let v: Value = r.json().await.map_err(|e| e.to_string())?;
+        if let Some((file, size)) = projector_in(&v) { out.push((repo, file, size)); }
+    }
+    Ok(out)
+}
+
+/// "owner/name" for a model kept in a folder named after its repository.
+fn repo_of(model: &std::path::Path) -> Option<String> {
+    let dir = model.parent()?;
+    let name = dir.file_name()?.to_str()?;
+    if let Some((owner, repo)) = name.split_once("__") { return Some(format!("{owner}/{repo}")); }
+    let owner = dir.parent()?.file_name()?.to_str()?;
+    let root = dir.parent()?.parent()?;
+    (root == data::models_dir() || root == data::default_models_dir()).then(|| format!("{owner}/{name}"))
+}
+
 pub async fn detail(id: String) -> Result<Detail, String> {
     let url = format!("https://huggingface.co/api/models/{id}?blobs=true");
     let v: Value = reqwest::Client::new().get(url).header("User-Agent", "Nightperch/0.1").send().await.map_err(|e| e.to_string())?
         .json().await.map_err(|e| e.to_string())?;
     let mut by: std::collections::BTreeMap<String, Variant> = Default::default();
+    let projector = projector_in(&v);
     for s in v["siblings"].as_array().cloned().unwrap_or_default() {
         let f = s["rfilename"].as_str().unwrap_or("");
         if !f.to_lowercase().ends_with(".gguf") || f.to_lowercase().contains("mmproj") { continue; }
@@ -65,7 +106,11 @@ pub async fn detail(id: String) -> Result<Detail, String> {
         e.size += size;
     }
     let mut variants: Vec<Variant> = by.into_values().collect();
-    for v in variants.iter_mut() { v.files.sort(); }
+    for v in variants.iter_mut() {
+        v.files.sort();
+        // last, so the first file stays the model itself
+        if let Some(p) = &projector { v.files.push(p.clone()); v.size += p.1; }
+    }
     variants.sort_by_key(|v| v.size);
     Ok(Detail {
         id, variants,
@@ -123,6 +168,12 @@ pub fn on_disk(repo: &str, files: &[(String, u64)]) -> u64 {
 }
 
 pub fn dest_dir(repo: &str) -> PathBuf {
+    // a repository already on disk keeps its folder, whichever way it is laid out
+    for root in [data::models_dir(), data::default_models_dir()] {
+        for d in [root.join(repo.replace('/', "__")), root.join(repo)] {
+            if std::fs::read_dir(&d).is_ok_and(|r| r.flatten().any(|f| f.file_name().to_string_lossy().to_lowercase().ends_with(".gguf"))) { return d; }
+        }
+    }
     let d = data::models_dir().join(repo.replace('/', "__"));
     let _ = std::fs::create_dir_all(&d);
     d

@@ -3,6 +3,7 @@
 //! Also watches for the user taking over. Plain Win32 on its own thread; none of these windows
 //! appear in screen captures, so the model never sees its own furniture.
 use crate::app::Msg;
+use crate::art::{Art, Mood};
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -15,15 +16,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, M
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Button { Stop, Allow, Deny, Mute, End }
+pub enum Button { Stop, Allow, Deny, Mute, Quiet, Open, End }
 #[derive(Clone, Copy, Debug)]
 pub enum Event { Click(Button), Talk }
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub enum Orb { #[default] Idle, Listening, Thinking, Speaking, Acting, Waiting }
-
 #[derive(Clone, Debug, PartialEq, Default)]
-pub struct Hud { pub show: bool, pub orb: Orb, pub title: String, pub line: String, pub voice: bool, pub muted: bool, pub working: bool, pub asking: bool, /// 0..1, how loud
+pub struct Hud { pub show: bool, pub mood: Mood, pub title: String, pub line: String, pub voice: bool, pub muted: bool, pub quiet: bool, pub working: bool, pub asking: bool, /// 0..1, how loud
     pub level: u8 }
 
 /// A shape drawn over the screen, in screen pixels.
@@ -45,6 +43,8 @@ static SHEET: AtomicIsize = AtomicIsize::new(0);
 static WATCH: AtomicBool = AtomicBool::new(false);
 static LAST_USER: AtomicU64 = AtomicU64::new(0);
 static LAST_ESC: AtomicU64 = AtomicU64::new(0);
+/// which bottom corner the card sits in
+static LEFT: AtomicBool = AtomicBool::new(false);
 
 const APPLY: u32 = WM_APP + 1;
 const GO: u32 = WM_APP + 2;
@@ -83,6 +83,18 @@ pub fn watch(on: bool) {
 
 /// How long since the user touched the mouse or keyboard, in milliseconds, while watching.
 pub fn idle_for() -> u64 { now().saturating_sub(LAST_USER.load(Ordering::SeqCst)) }
+
+/// Move the card to the other corner if it covers a spot about to be clicked.
+pub fn avoid(x: i32, y: i32) {
+    let bar = BAR.load(Ordering::SeqCst) as HWND;
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    unsafe {
+        if bar.is_null() || IsWindowVisible(bar) == 0 || GetWindowRect(bar, &mut r) == 0 || x < r.left || x >= r.right || y < r.top || y >= r.bottom { return; }
+    }
+    LEFT.fetch_xor(true, Ordering::SeqCst);
+    post(&HOST, APPLY, 0);
+    std::thread::sleep(std::time::Duration::from_millis(90));
+}
 
 /// Glide the agent's pointer to a spot and wait until it gets there.
 pub fn glide(x: i32, y: i32) {
@@ -145,35 +157,48 @@ unsafe fn paint_bar(dc: HDC, r: RECT) {
     let k = scale();
     let px = |v: f32| (v * k) as i32;
     fill(dc, r, KEY);
-    round(dc, r, r.bottom, rgb(22, 25, 31), rgb(58, 66, 84), 1);
-    let color = match h.orb { Orb::Idle => rgb(120, 128, 146), Orb::Listening => rgb(120, 214, 180), Orb::Thinking => rgb(246, 193, 110), Orb::Speaking => rgb(157, 176, 255), Orb::Acting => rgb(197, 150, 255), Orb::Waiting => rgb(240, 112, 126) };
-    let (cx, cy) = (px(32.0), r.bottom / 2);
-    let ring = px(11.0) + (h.level as f32 / 255.0 * px(7.0) as f32) as i32;
-    round(dc, RECT { left: cx - ring, top: cy - ring, right: cx + ring, bottom: cy + ring }, ring * 2, rgb(34, 38, 50), color, px(2.0));
-    let core = px(6.0);
-    round(dc, RECT { left: cx - core, top: cy - core, right: cx + core, bottom: cy + core }, core * 2, color, color, 1);
+    round(dc, r, px(44.0), rgb(19, 22, 28), rgb(58, 66, 84), 1);
+
+    // the bird, alive, on the left
+    let t = (now() % 3_600_000) as f32 / 1000.0;
+    let art = Art::card(t, h.mood, h.level as f32 / 255.0);
+    let cell = art.cell * k;
+    let (ax, ay) = (px(9.0), (r.bottom - (art.size() * k) as i32) / 2);
+    let brush = GetStockObject(DC_BRUSH);
+    for (x, y, c) in art.cells(1.0) {
+        SetDCBrushColor(dc, rgb((c.r * 255.0) as u8, (c.g * 255.0) as u8, (c.b * 255.0) as u8));
+        let (x0, y0) = (ax + (x as f32 * cell) as i32, ay + (y as f32 * cell) as i32);
+        let dot = ((cell - 0.6).max(1.0)) as i32;
+        FillRect(dc, &RECT { left: x0, top: y0, right: x0 + dot, bottom: y0 + dot }, brush);
+    }
 
     let mut buttons: Vec<(Button, &str, COLORREF, COLORREF)> = vec![];
+    let quiet = (rgb(39, 44, 52), rgb(231, 234, 241));
     if h.asking { buttons.push((Button::Deny, "Deny", rgb(58, 40, 48), rgb(240, 150, 160))); buttons.push((Button::Allow, "Allow", rgb(157, 176, 255), rgb(16, 20, 40))); }
     if h.working && !h.asking { buttons.push((Button::Stop, "Stop", rgb(122, 47, 60), rgb(255, 230, 232))); }
-    if h.voice && !h.asking { buttons.push((Button::Mute, if h.muted { "Unmute" } else { "Mute" }, rgb(39, 44, 52), rgb(231, 234, 241))); buttons.push((Button::End, "End", rgb(39, 44, 52), rgb(231, 234, 241))); }
-    let bold = font(px(13.0), 600);
+    if h.voice && !h.asking { buttons.push((Button::Mute, if h.muted { "Unmute" } else { "Mute" }, quiet.0, quiet.1)); }
+    if h.voice && !h.asking { buttons.push((Button::Quiet, if h.quiet { "Speak" } else { "Hush" }, quiet.0, quiet.1)); }
+    buttons.push((Button::Open, "Open", quiet.0, quiet.1));
+    if h.voice && !h.asking { buttons.push((Button::End, "End", quiet.0, quiet.1)); }
+    let bold = font(px(14.0), 600);
     let plain = font(px(12.5), 400);
-    let mut x = r.right - px(10.0);
+    let left = px(158.0);
+    let mut x = left;
     let mut hit = vec![];
-    for (id, label, bg, fg) in buttons.iter().rev() {
-        let w = px(22.0) + label.len() as i32 * px(7.5);
-        let b = RECT { left: x - w, top: cy - px(16.0), right: x, bottom: cy + px(16.0) };
-        round(dc, b, px(32.0), *bg, *bg, 1);
+    for (id, label, bg, fg) in &buttons {
+        let w = px(20.0) + label.len() as i32 * px(7.5);
+        let b = RECT { left: x, top: r.bottom - px(44.0), right: x + w, bottom: r.bottom - px(14.0) };
+        round(dc, b, px(30.0), *bg, *bg, 1);
         text(dc, label, b, bold, *fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         hit.push((RECT2 { x: b.left, y: b.top, w: b.right - b.left, h: b.bottom - b.top }, *id));
-        x = b.left - px(6.0);
+        x = b.right + px(6.0);
     }
+    // the bird itself opens the window too
+    hit.push((RECT2 { x: 0, y: 0, w: left - px(8.0), h: r.bottom }, Button::Open));
     *BUTTONS.lock().unwrap() = hit;
-    let left = px(58.0);
-    let right = x - px(6.0);
-    text(dc, &h.title, RECT { left, top: px(9.0), right, bottom: px(29.0) }, bold, rgb(231, 234, 241), DT_SINGLELINE | DT_END_ELLIPSIS);
-    text(dc, &h.line, RECT { left, top: px(29.0), right, bottom: px(50.0) }, plain, rgb(140, 148, 166), DT_SINGLELINE | DT_END_ELLIPSIS);
+    let right = r.right - px(16.0);
+    text(dc, &h.title, RECT { left, top: px(16.0), right, bottom: px(36.0) }, bold, rgb(231, 234, 241), DT_SINGLELINE | DT_END_ELLIPSIS);
+    text(dc, &h.line, RECT { left, top: px(40.0), right, bottom: px(94.0) }, plain, rgb(160, 168, 186), DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
     DeleteObject(bold as _); DeleteObject(plain as _);
 }
 
@@ -277,11 +302,16 @@ unsafe fn window(class: &str, ex: u32, alpha: u8) -> HWND {
 unsafe fn apply() {
     let bar = BAR.load(Ordering::SeqCst) as HWND;
     let h = HUD.lock().unwrap().clone().unwrap_or_default();
-    if !h.show { ShowWindow(bar, SW_HIDE); return; }
+    let host = HOST.load(Ordering::SeqCst) as HWND;
+    if !h.show { ShowWindow(bar, SW_HIDE); KillTimer(host, 4); LEFT.store(false, Ordering::SeqCst); return; }
     let k = scale();
-    let (w, hh) = ((520.0 * k) as i32, (60.0 * k) as i32);
-    let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-    SetWindowPos(bar, HWND_TOPMOST, x, (10.0 * k) as i32, w, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let (w, hh) = ((470.0 * k) as i32, (156.0 * k) as i32);
+    let mut area: RECT = std::mem::zeroed();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut RECT as *mut _, 0);
+    let gap = (16.0 * k) as i32;
+    let x = if LEFT.load(Ordering::SeqCst) { area.left + gap } else { area.right - w - gap };
+    SetWindowPos(bar, HWND_TOPMOST, x, area.bottom - hh - gap, w, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(host, 4, 40, None);
     InvalidateRect(bar, std::ptr::null(), 0);
 }
 
@@ -320,6 +350,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 if t >= 1.0 { KillTimer(w, 1); SetTimer(w, 2, 2500, None); }
             }
             2 => { KillTimer(w, 2); ShowWindow(CURSOR.load(Ordering::SeqCst) as HWND, SW_HIDE); }
+            4 => { InvalidateRect(BAR.load(Ordering::SeqCst) as HWND, std::ptr::null(), 0); }
             3 => { MARKS.lock().unwrap().clear(); PostMessageW(w, DRAW, 0, 0); }
             _ => {}
         },
@@ -342,7 +373,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 pub fn start() {
     std::thread::spawn(|| unsafe {
         let host = window("NightperchOverlayHost", 0, 0);
-        let bar = window("NightperchBar", 0, 244);
+        let bar = window("NightperchBar", 0, 252);
         let cursor = window("NightperchPointer", WS_EX_TRANSPARENT, 255);
         let sheet = window("NightperchMarks", WS_EX_TRANSPARENT, 235);
         BAR.store(bar as isize, Ordering::SeqCst);

@@ -73,7 +73,9 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
     if perms.web || perms.browser {
         v.push(d("web_fetch", "Fetch a URL and return its readable text.", r#"{"url":"https://..."}"#, Web, false));
     }
-    if perms.browser {
+    // with PC control on, the user's own browser is driven like any other app: two sets of tools for
+    // the same job only confuse a model
+    if perms.browser && !perms.computer {
         v.push(d("browser_open", "Open a URL in the browser Nightperch controls (its own profile, not the user's sign-ins).", r#"{"url":"https://...","new_tab":false}"#, Browser, true));
         v.push(d("browser_look", "See the page: numbered controls, its text, and a picture.", "{}", Browser, false));
         v.push(d("browser_click", "Click a control by its number from browser_look (or by visible text).", r#"{"element":3}"#, Browser, true));
@@ -85,18 +87,19 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
         v.push(d("browser_eval", "Evaluate JavaScript in the page.", r#"{"js":"document.title"}"#, Browser, true));
     }
     if perms.computer {
-        v.push(d("look", "See the screen: a screenshot plus numbered controls of the front window. Every action below already returns this afterwards.", "{}", Computer, false));
-        v.push(d("click", "Click a control by number, or a point in the screenshot.", r#"{"element":4}  or  {"x":640,"y":300,"button":"left|right","double":false}"#, Computer, true));
-        v.push(d("type_text", "Type with the keyboard, into a control if given. enter presses Enter after; replace selects all first.", r#"{"element":2,"text":"hello","enter":false,"replace":false}"#, Computer, true));
-        v.push(d("press_keys", "Press keys or shortcuts; separate several with commas.", r#"{"keys":"ctrl+l"}"#, Computer, true));
-        v.push(d("scroll", "Scroll the front window or over a control.", r#"{"direction":"down|up|left|right","amount":4,"element":7}"#, Computer, false));
-        v.push(d("drag", "Drag from one control or point to another.", r#"{"from":3,"to":9}  or  {"from_x":10,"from_y":10,"to_x":200,"to_y":200}"#, Computer, true));
-        v.push(d("do_steps", "Do several actions in a row and look once at the end. Much faster: use it whenever you already know the next moves.", r#"{"steps":[{"action":"click","element":3},{"action":"type","text":"hi","enter":true},{"action":"wait","seconds":1}]}"#, Computer, true));
-        v.push(d("open_app", "Launch an application or open a file or web address in the user's own apps.", r#"{"target":"notepad"}"#, Computer, true));
-        v.push(d("focus_window", "Bring an open window to the front by part of its title or program name.", r#"{"title":"chrome"}"#, Computer, false));
-        v.push(d("list_windows", "List open windows.", "{}", Computer, false));
-        v.push(d("point", "Show the user where something is by drawing on their screen, without touching it: teach them, don't do it for them.", r#"{"element":4,"shape":"circle|box|arrow","note":"click here"}  or  {"clear":true}"#, Computer, false));
-        v.push(d("wait", "Wait for something to load or finish, then look.", r#"{"seconds":3}"#, Computer, false));
+        v.push(d("open_app", "Open any app, file, folder or website on the PC and bring it to the front.", r#"{"name":"steam"}  or  {"name":"youtube.com"}"#, Computer, true));
+        v.push(d("close_app", "Close an app or window, as its close button would.", r#"{"name":"firefox"}"#, Computer, true));
+        v.push(d("window", "Switch to, minimize, maximize or place a window.", r#"{"name":"firefox","action":"focus|minimize|maximize|restore|left|right"}"#, Computer, false));
+        v.push(d("list_windows", "List what is open.", "{}", Computer, false));
+        v.push(d("look", "Read the front window: its numbered controls (and a screenshot).", "{}", Computer, false));
+        v.push(d("click", "Click a control by its name or its number from look.", r#"{"target":"Reload"}  or  {"element":4,"double":false,"button":"left|right"}"#, Computer, true));
+        v.push(d("type_text", "Type text, into a named or numbered control if given; enter presses Enter after.", r#"{"text":"cats","into":"Search","enter":true}"#, Computer, true));
+        v.push(d("press_keys", "Press keys or shortcuts; separate several with commas.", r#"{"keys":"ctrl+t"}"#, Computer, true));
+        v.push(d("scroll", "Scroll the front window.", r#"{"direction":"down|up|left|right","amount":4}"#, Computer, false));
+        v.push(d("drag", "Drag from one control to another.", r#"{"from":3,"to":9}"#, Computer, true));
+        v.push(d("system", "Volume, music and desktop controls.", r#"{"action":"volume_up|volume_down|mute|play_pause|next_track|previous_track|show_desktop|lock","amount":10}"#, Computer, true));
+        v.push(d("point", "Show the user where something is by drawing on their screen, without touching it.", r#"{"target":"Settings","note":"click here"}"#, Computer, false));
+        v.push(d("wait", "Wait for something to load, then look.", r#"{"seconds":3}"#, Computer, false));
     }
     if perms.mcp {
         for t in mcp::tools() {
@@ -119,6 +122,27 @@ fn compact_schema(s: &Value) -> String {
         (k.clone(), json!(t))
     }).collect();
     Value::Object(m).to_string()
+}
+
+/// Small models reach for names that sound right. Take them to the tool they meant.
+pub fn canonical(c: &mut ToolCall) {
+    let (to, extra): (&str, Option<(&str, &str)>) = match c.name.as_str() {
+        "browser_close" | "close_window" | "close" | "close_application" | "quit_app" | "kill_app" | "exit_app" => ("close_app", None),
+        "launch_app" | "start_app" | "launch" | "open" | "open_application" | "open_url" | "open_website" | "browser_open" => ("open_app", None),
+        "focus_window" | "focus" | "switch_to" | "switch_window" | "activate_window" => ("window", Some(("action", "focus"))),
+        "minimize_window" | "minimize" => ("window", Some(("action", "minimize"))),
+        "maximize_window" | "maximize" => ("window", Some(("action", "maximize"))),
+        "type" | "type_in" | "write_text" | "browser_type" => ("type_text", None),
+        "press" | "key" | "press_key" | "hotkey" | "browser_key" => ("press_keys", None),
+        "screenshot" | "see_screen" | "look_at_screen" | "browser_look" => ("look", None),
+        "click_element" | "browser_click" => ("click", None),
+        "browser_scroll" => ("scroll", None),
+        "volume" | "set_volume" | "media" => ("system", None),
+        _ => return,
+    };
+    c.name = to.into();
+    if let Some((k, v)) = extra { if c.args[k].is_null() { c.args[k] = v.into(); } }
+    if to == "press_keys" && c.args["keys"].is_null() && !c.args["key"].is_null() { c.args["keys"] = c.args["key"].clone(); }
 }
 
 pub fn needs_approval(def: &ToolDef, perms: &Perms) -> bool {
@@ -282,6 +306,10 @@ fn strip_native(text: &str) -> String {
 
 pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
     let text = text.split("<|tool_response>").next().unwrap_or(text);
+    // the model's own wrapper around the plain JSON form
+    let text = &text.replace("<|tool_call>call{", "<tool_call>{").replace("<|tool_call>{", "<tool_call>{");
+    let text = if text.contains("<tool_call>{") { text.replace("}<tool_call|>", "}</tool_call>") } else { text.to_string() };
+    let text = text.as_str();
     let native = native_calls(text);
     if !native.is_empty() {
         return native.into_iter().map(|n| if n.closed { Ok(ToolCall { name: n.name, args: n.args }) } else { Err("the tool call was cut off before it was finished, so nothing was run. Send it again.".to_string()) }).collect();
@@ -292,9 +320,19 @@ pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
         let raw = c[1].trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
         match parse_json(raw) {
             Ok(v) => {
-                let name = v["name"].as_str().unwrap_or("").to_string();
+                let mut name = v["name"].as_str().unwrap_or("").to_string();
+                // {"action":"volume_up"} can only be the one tool that has such actions
+                if name.is_empty() && v["action"].as_str().is_some_and(|a| ["volume_up", "volume_down", "mute", "unmute", "play_pause", "next_track", "previous_track", "show_desktop", "lock"].contains(&a)) { name = "system".into(); }
+                // {"target":"506,46"} on its own can only be a click
+                if name.is_empty() && v.as_object().is_some_and(|o| !o.is_empty() && o.keys().all(|k| matches!(k.as_str(), "target" | "element" | "button" | "double")) && (o.contains_key("target") || o.contains_key("element"))) { name = "click".into(); }
                 if name.is_empty() { out.push(Err("tool call is missing \"name\"".into())); continue; }
                 let mut args = if v["arguments"].is_null() { v["parameters"].clone() } else { v["arguments"].clone() };
+                // arguments written beside the name instead of inside "arguments"
+                if args.is_null() {
+                    let mut flat = v.as_object().cloned().unwrap_or_default();
+                    flat.remove("name");
+                    if !flat.is_empty() { args = Value::Object(flat); }
+                }
                 // some models send the arguments as a JSON string
                 if let Some(o) = args.as_str().and_then(|s| parse_json(s).ok()).filter(Value::is_object) { args = o; }
                 out.push(Ok(ToolCall { name, args: if args.is_null() { json!({}) } else { args } }));
@@ -318,7 +356,7 @@ pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
     out
 }
 
-const KNOWN: &[&str] = &["todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_back", "browser_tab", "browser_eval", "look", "list_windows", "open_app", "click", "type_text", "press_keys", "scroll", "drag", "do_steps", "focus_window", "point", "wait"];
+const KNOWN: &[&str] = &["open_app", "close_app", "window", "system", "browser_close", "todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_back", "browser_tab", "browser_eval", "look", "list_windows", "open_app", "click", "type_text", "press_keys", "scroll", "drag", "do_steps", "focus_window", "point", "wait"];
 
 /// Small models often drop the <tool_call> wrapper: accept `tool_name {json}` lines and bare
 /// `{"name":..,"arguments":..}` objects (also inside code fences), for known tool names only.
@@ -715,12 +753,7 @@ pub async fn execute(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, St
         }
         "web_fetch" => web_fetch(&s("url")).await,
         n if n.starts_with("browser_") => crate::browser::run(n, a).await,
-        "open_app" => {
-            ps_flags(&format!("Start-Process '{}' -ErrorAction Stop; 'launched'", psq(&need(&["target", "app", "url", "path"])?)), None, 15, crate::contain::OUTSIDE).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
-            computer("look", a.clone()).await.map(|seen| format!("Launched.\n\n{seen}"))
-        }
-        "look" | "list_windows" | "click" | "type_text" | "press_keys" | "scroll" | "drag" | "do_steps" | "focus_window" | "point" | "wait" => computer(c.name.as_str(), a.clone()).await,
+        "open_app" | "close_app" | "window" | "system" | "look" | "list_windows" | "click" | "type_text" | "press_keys" | "scroll" | "drag" | "do_steps" | "focus_window" | "point" | "wait" => computer(c.name.as_str(), a.clone()).await,
         n if n.starts_with("mcp__") => {
             let rest = &n[5..];
             let tool = mcp::tools().into_iter().find(|t| format!("{}__{}", sanitize(&t.server), t.name) == rest).ok_or("unknown MCP tool")?;
@@ -840,4 +873,23 @@ pub fn parse_diff(body: &str) -> Option<(u32, u32)> {
     let end = rest.find(']')?;
     let (a, r) = rest[..end].split_once(" -")?;
     Some((a.trim().parse().ok()?, r.trim().parse().ok()?))
+}
+
+#[cfg(test)]
+mod call_tests {
+    #[test]
+    fn flat_arguments_are_kept() {
+        for (raw, name, key, want) in [
+            (r#"<tool_call>{"name":"system","action":"volume_up","amount":10}</tool_call>"#, "system", "action", "volume_up"),
+            (r#"<tool_call>{"action":"play_pause"}</tool_call>"#, "system", "action", "play_pause"),
+            (r#"<tool_call>{"name":"window","action":"minimize","window":"unreal"}</tool_call>"#, "window", "window", "unreal"),
+            (r#"<tool_call>{"name":"close_app","arguments":{"name":"firefox"}}</tool_call>"#, "close_app", "name", "firefox"),
+            (r#"<|tool_call>call:close_app {"name":"steam"}<tool_call|>"#, "close_app", "name", "steam"),
+            (r#"<|tool_call>call{"name":"window","action":"minimize","window":"unreal"}<tool_call|>"#, "window", "action", "minimize"),
+        ] {
+            let c = super::parse_calls(raw).remove(0).unwrap();
+            assert_eq!((c.name.as_str(), c.args[key].as_str()), (name, Some(want)), "{raw}");
+        }
+        assert_eq!(super::parse_calls(r#"<tool_call>{"target":"506,46"}</tool_call>"#).remove(0).unwrap().name, "click");
+    }
 }

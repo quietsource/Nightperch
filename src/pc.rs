@@ -26,7 +26,9 @@ const MAX_ELEMENTS: usize = 140;
 
 // ------------------------------------------------------------------ windows
 fn wstr(b: &[u16]) -> String { String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]) }
-unsafe fn title(w: HWND) -> String { let mut b = [0u16; 256]; GetWindowTextW(w, b.as_mut_ptr(), 256); wstr(&b) }
+/// Read without messaging the window: GetWindowText would ask our own windows to answer, and a
+/// helper window on a thread that isn't listening never does, which froze the whole app.
+unsafe fn title(w: HWND) -> String { let mut b = [0u16; 256]; InternalGetWindowText(w, b.as_mut_ptr(), 256); wstr(&b) }
 unsafe fn pid_of(w: HWND) -> u32 { let mut p = 0; GetWindowThreadProcessId(w, &mut p); p }
 unsafe fn app_of(w: HWND) -> String {
     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid_of(w));
@@ -114,7 +116,162 @@ pub fn focus_window(want: &str) -> Result<String, String> {
     Ok(format!("{} is in front.", hit.1))
 }
 
+// ------------------------------------------------------------------ apps and windows
+/// (name, id) of everything in the Start menu, desktop and Store apps alike.
+static APPS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn start_apps(refresh: bool) -> Vec<(String, String)> {
+    let mut apps = APPS.lock().unwrap();
+    if apps.is_empty() || refresh {
+        use std::os::windows::process::CommandExt;
+        let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { $_.Name + [char]9 + $_.AppID }";
+        if let Ok(o) = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x08000000).output() {
+            *apps = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.split_once('\t').map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))).collect();
+        }
+    }
+    apps.clone()
+}
+
+/// Letters and digits only, lower case: how names are compared.
+fn norm(s: &str) -> String { s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase() }
+
+/// The Start menu entry a person would mean by `want`.
+fn find_app(want: &str, apps: &[(String, String)]) -> Option<(String, String)> {
+    let w = norm(want);
+    if w.is_empty() { return None; }
+    let words: Vec<String> = want.split_whitespace().map(norm).filter(|x| !x.is_empty()).collect();
+    apps.iter().filter_map(|(name, id)| {
+        let n = norm(name);
+        if ["uninstall", "readme", "help", "website", "documentation"].iter().any(|x| n.contains(x) && !w.contains(x)) { return None; }
+        let score = if n == w { 100 } else if n.starts_with(&w) { 80 } else if n.ends_with(&w) { 70 } else if words.iter().all(|x| n.contains(x.as_str())) { 60 } else if n.len() >= 4 && w.contains(&n) { 40 } else { return None };
+        Some((score, n.len(), name.clone(), id.clone()))
+    }).max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))).map(|x| (x.2, x.3))
+}
+
+/// Open windows that belong to the app, or carry the title, a person means by `want`.
+fn windows_of(want: &str) -> Vec<(HWND, String, String)> {
+    let w = norm(want);
+    if w.len() < 2 { return vec![]; }
+    let folders = w.contains("explorer") || w.contains("folder") || w == "files";
+    let open = user_windows();
+    let by_app: Vec<_> = open.iter().filter(|(_, _, app)| {
+        let a = norm(app);
+        if a == "explorer" { return folders; }
+        a != "applicationframehost" && a.len() >= 3 && (a == w || a.contains(&w) || w.contains(&a))
+    }).cloned().collect();
+    if !by_app.is_empty() { return by_app; }
+    open.into_iter().filter(|(_, title, app)| w.len() >= 3 && norm(app) != "explorer" && norm(title).contains(&w)).collect()
+}
+
+fn names(list: &[(HWND, String, String)]) -> String { list.iter().map(|(_, t, a)| format!("{a} \"{}\"", t.chars().take(50).collect::<String>())).collect::<Vec<_>>().join(", ") }
+fn open_now() -> String { let l = user_windows(); if l.is_empty() { "nothing".into() } else { names(&l) } }
+
+fn launch(what: &str) -> Result<(), String> {
+    let mut c = std::process::Command::new("explorer.exe");
+    c.arg(what);
+    crate::contain::open_outside(&mut c).map(|_| ()).map_err(|e| format!("could not start it: {e}"))
+}
+
+/// Open an app, file, folder or web address, and report what really happened.
+pub fn open_app(want: &str) -> Result<String, String> {
+    let want = want.trim().trim_matches('"');
+    if want.is_empty() { return Err("say what to open, e.g. {\"name\":\"steam\"}".into()); }
+    static ADDRESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(https?://\S+|(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|org|net|io|dev|app|ai|co|uk|de|gov|edu|tv|me|gg)(/\S*)?)$").unwrap());
+    let before: Vec<isize> = user_windows().iter().map(|w| w.0 as isize).collect();
+    let fresh = || user_windows().into_iter().find(|w| !before.contains(&(w.0 as isize)));
+    if ADDRESS.is_match(want) {
+        let url = if want.to_lowercase().starts_with("http") { want.to_string() } else { format!("https://{want}") };
+        launch(&url)?;
+        pause(2500);
+        if let Some(w) = fresh() { bring_forward(w.0); }
+        return Ok(format!("Opened {url} in the user's browser. Front window: {}. Use look to read the page.", front_title()));
+    }
+    if std::path::Path::new(want).exists() {
+        launch(want)?;
+        pause(1500);
+        return Ok(format!("Opened {want}. Front window: {}.", front_title()));
+    }
+    if let Some(w) = windows_of(want).first() {
+        bring_forward(w.0);
+        return Ok(format!("{want} is already open; it is now in front: \"{}\".", w.1));
+    }
+    let (name, id) = find_app(want, &start_apps(false)).or_else(|| find_app(want, &start_apps(true))).ok_or_else(|| {
+        let near: Vec<String> = start_apps(false).into_iter().filter(|a| norm(want).chars().take(3).collect::<String>().len() == 3 && norm(&a.0).contains(&norm(want).chars().take(3).collect::<String>())).take(6).map(|a| a.0).collect();
+        format!("there is no app called '{want}' on this PC.{} For a website give its address, e.g. youtube.com.", if near.is_empty() { String::new() } else { format!(" Similar: {}.", near.join(", ")) })
+    })?;
+    launch(&format!("shell:AppsFolder\\{id}"))?;
+    for _ in 0..60 {
+        pause(250);
+        let hit = windows_of(&name).into_iter().next().or_else(|| fresh());
+        if let Some(w) = hit {
+            pause(600);
+            bring_forward(w.0);
+            return Ok(format!("{name} is open: window \"{}\".", unsafe { title(w.0) }));
+        }
+    }
+    Ok(format!("{name} was started but has shown no window after 15 seconds. It may still be loading or sit in the system tray. Do not start it again; tell the user."))
+}
+
+/// Close an app's windows the way the close button does, so it can ask to save.
+pub fn close_app(want: &str) -> Result<String, String> {
+    let hit = windows_of(want.trim().trim_matches('"'));
+    if hit.is_empty() { return Err(format!("nothing open matches '{want}'. Open now: {}", open_now())); }
+    for w in &hit { unsafe { PostMessageW(w.0, WM_CLOSE, 0, 0); } }
+    let left = || hit.iter().filter(|w| unsafe { IsWindow(w.0) != 0 && IsWindowVisible(w.0) != 0 }).cloned().collect::<Vec<_>>();
+    for _ in 0..20 { if left().is_empty() { break; } pause(250); }
+    let still = left();
+    Ok(if still.is_empty() { format!("Closed {}.", names(&hit)) }
+    else { format!("Asked to close, but still open: {}. It is probably asking to save or confirm: use look to read the question, and ask the user what to choose.", names(&still)) })
+}
+
+/// Focus, minimise, maximise or place an app's window.
+pub fn window(want: &str, action: &str) -> Result<String, String> {
+    let w = windows_of(want).into_iter().next().ok_or_else(|| format!("nothing open matches '{want}'. Open now: {}", open_now()))?;
+    unsafe {
+        match action {
+            "minimize" | "minimise" => { ShowWindow(w.0, SW_MINIMIZE); }
+            "maximize" | "maximise" | "fullscreen" => { bring_forward(w.0); ShowWindow(w.0, SW_MAXIMIZE); }
+            "restore" => { ShowWindow(w.0, SW_RESTORE); }
+            "left" | "right" => {
+                bring_forward(w.0);
+                ShowWindow(w.0, SW_RESTORE);
+                let mut a: RECT = std::mem::zeroed();
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut a as *mut RECT as *mut _, 0);
+                let half = (a.right - a.left) / 2;
+                SetWindowPos(w.0, std::ptr::null_mut(), if action == "left" { a.left } else { a.left + half }, a.top, half, a.bottom - a.top, SWP_NOZORDER);
+            }
+            "close" => return close_app(want),
+            _ => bring_forward(w.0),
+        }
+    }
+    Ok(format!("Done: {} \"{}\" ({}).", w.2, w.1, if action.is_empty() { "focus" } else { action }))
+}
+
+/// Sound, media and desktop controls.
+pub fn system(action: &str, amount: f64) -> Result<String, String> {
+    let tap = |k: u16| { key(k, false); key(k, true); };
+    // one volume key press is 2%
+    let steps = (if amount > 0.0 { amount / 2.0 } else { 5.0 }).clamp(1.0, 50.0) as usize;
+    match norm(action).as_str() {
+        "volumeup" | "louder" => for _ in 0..steps { tap(VK_VOLUME_UP) },
+        "volumedown" | "quieter" => for _ in 0..steps { tap(VK_VOLUME_DOWN) },
+        "mute" | "unmute" => tap(VK_VOLUME_MUTE),
+        "playpause" | "play" | "pause" => tap(VK_MEDIA_PLAY_PAUSE),
+        "nexttrack" | "next" => tap(VK_MEDIA_NEXT_TRACK),
+        "previoustrack" | "previous" => tap(VK_MEDIA_PREV_TRACK),
+        "showdesktop" => { press("win+d")?; }
+        "lock" => unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation(); },
+        _ => return Err("action is one of volume_up, volume_down, mute, play_pause, next_track, previous_track, show_desktop, lock".into()),
+    }
+    Ok(format!("Done: {action}."))
+}
+
+fn front_title() -> String { let w = target(); unsafe { format!("\"{}\" ({})", title(w), app_of(w)) } }
+
 // ------------------------------------------------------------------ seeing
+/// Whether the model can be shown pictures. A blind one gets the controls as words only.
+static VISION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn set_vision(on: bool) { VISION.store(on, std::sync::atomic::Ordering::SeqCst); }
 fn role(t: UIA_CONTROLTYPE_ID) -> (&'static str, bool) {
     #[allow(non_upper_case_globals)]
     match t {
@@ -216,23 +373,73 @@ pub fn look() -> Result<String, String> {
     let (path, ox, oy, scale, dw, dh) = capture(w)?;
     prune();
     let (name, app) = unsafe { (title(w), app_of(w)) };
-    let mut out = format!("Front window: {name} ({app}). Screenshot is {dw}x{dh}; numbers are x,y in it.\n");
-    for (i, e) in els.iter().enumerate() {
-        let x = (((e.rect.left + e.rect.right) / 2 - ox) as f32 * scale) as i32;
-        let y = (((e.rect.top + e.rect.bottom) / 2 - oy) as f32 * scale) as i32;
+    let sees = VISION.load(std::sync::atomic::Ordering::SeqCst);
+    let mut out = if sees { format!("Front window: {name} ({app}). Screenshot is {dw}x{dh}; numbers are x,y in it.\n") } else { format!("Front window: {name} ({app}). Controls in it:\n") };
+    for (i, e) in els.iter().enumerate().take(if sees { MAX_ELEMENTS } else { 70 }) {
+        let at = if sees { format!(" {},{}", (((e.rect.left + e.rect.right) / 2 - ox) as f32 * scale) as i32, (((e.rect.top + e.rect.bottom) / 2 - oy) as f32 * scale) as i32) } else { String::new() };
         let value = if e.password { " (password field)".to_string() } else if e.value.is_empty() || e.value == e.name { String::new() } else { format!(" = \"{}\"", e.value) };
-        out.push_str(&format!("[{}] {} \"{}\"{value} {x},{y}\n", i + 1, e.role, e.name));
+        out.push_str(&format!("[{}] {} \"{}\"{value}{at}\n", i + 1, e.role, e.name));
     }
-    if els.is_empty() { out.push_str("(This window exposes no controls; use the screenshot and x,y.)\n"); }
+    if els.is_empty() { out.push_str("(This window exposes no controls.)\n"); }
     let others: Vec<String> = user_windows().into_iter().filter(|o| o.0 != w).take(12).map(|o| o.1.chars().take(50).collect()).collect();
     if !others.is_empty() { out.push_str(&format!("Other windows: {}\n", others.join(" | "))); }
-    out.push_str(&crate::attach::image_marker(&path));
+    if sees { out.push_str(&crate::attach::image_marker(&path)); }
     *VIEW.lock().unwrap() = View { els, ox, oy, scale, window: format!("{name} {app}") };
     Ok(out)
 }
 
 // ------------------------------------------------------------------ where
 fn num(a: &Value, k: &str) -> Option<f64> { a[k].as_f64().or_else(|| a[k].as_str().and_then(|s| s.trim().trim_start_matches('[').trim_end_matches(']').parse().ok())) }
+
+/// The control whose name a person would mean by `label`, usable ones first.
+fn named(label: &str) -> Option<usize> {
+    let w = norm(label);
+    if w.is_empty() { return None; }
+    let v = VIEW.lock().unwrap();
+    v.els.iter().enumerate().filter_map(|(i, e)| {
+        let n = norm(&e.name);
+        let score = if n == w { 100 } else if n.starts_with(&w) { 70 } else if n.contains(&w) { 50 } else if n.len() >= 4 && w.contains(&n) { 30 } else if e.role == "edit" && ["box", "field", "bar", "input", "search", "address"].iter().any(|k| w.contains(k)) { 20 } else { return None };
+        Some((score + if matches!(e.role, "text" | "image" | "document") { 0 } else { 5 }, i + 1))
+    }).max_by_key(|x| x.0).map(|x| x.1)
+}
+
+/// Small models say where in many ways: 9, "9", "[9]", "element 9", "STORE (9)", "506,46",
+/// {"x":506,"y":46}, [506,46]. Reduce them all to 'element', 'x' and 'y', or a plain name.
+fn tidy(a: &Value) -> Value {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*(?:element|number|no\.?|#)?\s*#?\[?(\d{1,3})\]?\s*$|\[(\d{1,3})\]|\((?:element\s*)?#?(\d{1,3})\)\s*$").unwrap());
+    static POINT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*[\(\[]?\s*(?:x\s*[:=]\s*)?(\d{1,5})\s*[, ]\s*(?:y\s*[:=]\s*)?(\d{1,5})\s*[\)\]]?\s*$").unwrap());
+    let mut a = a.clone();
+    if num(&a, "element").is_some() { return a; }
+    for key in ["target", "element", "into", "coordinates", "position", "at", "text_of"] {
+        let v = a[key].clone();
+        let point = match &v {
+            Value::Array(p) if p.len() == 2 => p[0].as_f64().zip(p[1].as_f64()),
+            Value::Object(o) => o.get("x").and_then(Value::as_f64).zip(o.get("y").and_then(Value::as_f64)),
+            Value::String(s) => POINT.captures(s).and_then(|c| c[1].parse().ok().zip(c[2].parse().ok())),
+            _ => None,
+        };
+        if let Some((x, y)) = point { a["x"] = x.into(); a["y"] = y.into(); a[key] = Value::Null; return a; }
+        let number = match &v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => NUMBER.captures(s).and_then(|c| (1..=3).find_map(|i| c.get(i)).and_then(|m| m.as_str().parse().ok())),
+            Value::Object(o) => o.get("element").and_then(Value::as_u64),
+            _ => None,
+        };
+        if let Some(n) = number { a["element"] = n.into(); a[key] = Value::Null; return a; }
+    }
+    a
+}
+
+/// Turn a control given by name ("target", "into", or a non-number "element") into its number.
+fn resolve(a: &Value) -> Result<Value, String> {
+    let mut a = tidy(a);
+    if num(&a, "element").is_some() || (num(&a, "x").is_some() && num(&a, "y").is_some()) { return Ok(a); }
+    let Some(label) = ["target", "into", "element", "text_of", "name"].iter().find_map(|k| a[*k].as_str().filter(|s| !s.trim().is_empty())).map(String::from) else { return Ok(a) };
+    // the screen may have changed, or never been looked at
+    let n = match named(&label) { Some(n) => n, None => { look()?; named(&label).ok_or_else(|| format!("nothing called '{label}' is in the front window. Call look to see what is there."))? } };
+    a["element"] = n.into();
+    Ok(a)
+}
 
 /// The element or point an action names, as a screen rectangle.
 fn place(a: &Value, element: &str, x: &str, y: &str) -> Option<Result<RECT, String>> {
@@ -248,6 +455,7 @@ fn centre(r: RECT) -> (i32, i32) { ((r.left + r.right) / 2, (r.top + r.bottom) /
 
 /// The smallest element under an action's target: what would really be hit.
 fn element_at(a: &Value) -> Option<El> {
+    if num(a, "element").is_none() { if let Some(n) = ["target", "into", "element"].iter().find_map(|k| a[*k].as_str()).and_then(named) { return VIEW.lock().unwrap().els.get(n - 1).cloned(); } }
     if let Some(n) = num(a, "element") { return VIEW.lock().unwrap().els.get((n as usize).wrapping_sub(1)).cloned(); }
     let (x, y) = centre(place(a, "element", "x", "y")?.ok()?);
     VIEW.lock().unwrap().els.iter().filter(|e| x >= e.rect.left && x < e.rect.right && y >= e.rect.top && y < e.rect.bottom)
@@ -255,9 +463,18 @@ fn element_at(a: &Value) -> Option<El> {
 }
 
 // ------------------------------------------------------------------ is it risky
+fn risk_word(label: &str) -> Option<String> {
+    let l = label.to_lowercase();
+    ["send", "delete", "remove", "pay", "buy", "purchase", "order", "checkout", "submit", "publish", "post", "transfer", "confirm", "uninstall"].iter()
+        .any(|w| l.split(|c: char| !c.is_alphanumeric()).any(|p| p == *w)).then(|| format!("This presses “{label}”."))
+}
+
 /// Why an action should wait for the user's yes even when they are not being asked about others:
 /// it looks like sending, paying or deleting for good.
 pub fn risk(name: &str, a: &Value) -> Option<String> {
+    // the same reading of the target as the action itself, or a button could slip past the question
+    let a = &if matches!(name, "click" | "type_text") { tidy(a) } else { a.clone() };
+    if name == "click" { if let Some(l) = a["target"].as_str() { if element_at(a).is_none() { return risk_word(l); } } }
     static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(send|delete|remove|erase|discard|pay|buy|purchase|order|checkout|submit|publish|post|transfer|confirm|uninstall|format|sign out|unsubscribe|empty)\b").unwrap());
     static MESSAGING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)(slack|discord|teams|whatsapp|telegram|signal|messenger|messages|outlook|gmail|mail)").unwrap());
     let named = |label: &str| WORDS.is_match(label).then(|| format!("This presses “{}”.", label.chars().take(60).collect::<String>()));
@@ -285,6 +502,7 @@ fn key(vk: u16, up: bool) {
 }
 fn mouse(flags: u32, data: i32) { send(INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }); }
 fn move_to(x: i32, y: i32) {
+    overlay::avoid(x, y);
     overlay::glide(x, y);
     unsafe { SetCursorPos(x, y); }
     mouse(MOUSEEVENTF_MOVE, 0);
@@ -357,11 +575,13 @@ fn step_tool(s: &Value) -> &'static str {
 
 /// One action, without looking afterwards.
 fn act(name: &str, a: &Value) -> Result<String, String> {
+    let a = &if matches!(name, "click" | "type_text" | "scroll") { resolve(a)? } else { a.clone() };
     let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
-    if !matches!(name, "wait" | "focus_window") { yield_to_user()?; step_aside(); }
+    // only real mouse and keyboard work waits for the user's hands to be still
+    if matches!(name, "click" | "type_text" | "press_keys" | "scroll" | "drag") { yield_to_user()?; step_aside(); }
     Ok(match name {
         "click" => {
-            let r = place(a, "element", "x", "y").ok_or("say what to click: 'element' (a number from look) or 'x' and 'y'")??;
+            let r = place(a, "element", "x", "y").ok_or("say what to click, like {\"element\":9} or {\"target\":\"Store\"}")??;
             let double = a["double"].as_bool().unwrap_or(false) || a["double"] == "true";
             click_at(r, text("button") == "right", if double { 2 } else { 1 });
             match element_at(a) { Some(e) => format!("Clicked {} \"{}\".", e.role, e.name), None => "Clicked.".into() }
@@ -428,12 +648,18 @@ fn point(a: &Value) -> Result<String, String> {
     Ok("Marked on the user's screen.".into())
 }
 
+fn first<'a>(a: &'a Value, keys: &[&str]) -> &'a str { keys.iter().find_map(|k| a[*k].as_str().filter(|s| !s.trim().is_empty())).unwrap_or("") }
+
 /// Run a computer tool. Blocking: call it off the UI thread.
 pub fn run(name: &str, a: &Value) -> Result<String, String> {
     hide_from_capture(true);
     match name {
         "look" => look(),
         "list_windows" => Ok(list_windows()),
+        "open_app" => open_app(first(a, &["name", "target", "app", "url", "path", "title", "application"])),
+        "close_app" => close_app(first(a, &["name", "title", "target", "app", "window", "application"])),
+        "window" => window(first(a, &["name", "title", "target", "app", "window"]), a["action"].as_str().unwrap_or("focus")),
+        "system" => system(a["action"].as_str().unwrap_or(""), num(a, "amount").unwrap_or(0.0)),
         "point" => point(a),
         "do_steps" => {
             let steps = a["steps"].as_array().filter(|s| !s.is_empty()).ok_or("'steps' must be a list of actions")?;
@@ -458,3 +684,19 @@ pub fn run(name: &str, a: &Value) -> Result<String, String> {
 /// Where the pointer is (used by checks).
 #[allow(dead_code)]
 pub fn pointer() -> (i32, i32) { let mut p = POINT { x: 0, y: 0 }; unsafe { GetCursorPos(&mut p); } (p.x, p.y) }
+
+#[cfg(test)]
+mod target_tests {
+    use serde_json::json;
+    #[test]
+    fn every_way_of_saying_where() {
+        for given in [json!(9), json!("9"), json!("[9]"), json!("element 9"), json!("#9"), json!("STORE (9)"), json!("[9] STORE"), json!({"element": 9})] {
+            assert_eq!(super::tidy(&json!({"target": given}))["element"], 9, "{given}");
+        }
+        for given in [json!("506,46"), json!("506, 46"), json!("(506,46)"), json!("x=506 y=46"), json!([506, 46]), json!({"x": 506, "y": 46})] {
+            let a = super::tidy(&json!({"target": given}));
+            assert_eq!((a["x"].as_f64(), a["y"].as_f64()), (Some(506.0), Some(46.0)), "{given}");
+        }
+        for name in ["STORE", "Save 2 files", "Windows 11"] { assert_eq!(super::tidy(&json!({"target": name}))["target"], name); }
+    }
+}

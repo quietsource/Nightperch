@@ -1,28 +1,52 @@
 //! Live conversation and hands-on work, as the app sees it: turns speech into messages, reads
 //! replies aloud as they are written, and keeps the on-screen bar and its buttons up to date.
 use crate::app::{App, Msg, Screen};
+use crate::art::Mood;
 use crate::tools::Class;
 use crate::{llm, overlay, voice};
 use iced::{widget::text_editor, Task};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+/// What a drop-down list is choosing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick { Mic, Speaker, Voice, Model }
+
 #[derive(Default)]
 pub struct Talk {
+    pub mics: Vec<String>,
+    pub speakers: Vec<String>,
+    /// the devices in use, or what "Automatic" would use
+    pub mic_now: String,
+    pub speaker_now: String,
+    /// the microphone delivers nothing
+    pub silent: bool,
+    pub picker: Option<Pick>,
+    /// the window has stepped aside for the work, so the bird is on the desktop
+    pub away: bool,
+    /// it has already stepped aside this turn
+    stepped: bool,
+    /// the first-run voice offer is up
+    pub setup: bool,
     /// a voice conversation is open
     pub on: bool,
     /// the microphone is open (the models take a few seconds to load)
     pub ready: bool,
     pub muted: bool,
     pub level: f32,
+    pub voice_level: f32,
     pub hearing: bool,
     pub speaking: bool,
     /// the last thing the user said
     pub heard: String,
+    /// what is being said right now, as far as it has been made out
+    pub partial: String,
     /// the last thing said back
     pub said: String,
     said_upto: usize,
     pieces: usize,
+    /// this turn has had its opening words read; after those only the final answer is
+    pub opened: bool,
     engaged: bool,
     pub installing: Option<(f32, String)>,
     pub installed: bool,
@@ -35,7 +59,7 @@ pub struct Talk {
 }
 
 fn plain(s: &str) -> String { s.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
-fn is_stop(s: &str) -> bool { matches!(plain(s).as_str(), "stop" | "stop it" | "stop that" | "cancel" | "cancel that" | "never mind" | "nevermind" | "wait stop" | "stop stop" | "be quiet" | "quiet" | "hold on stop") }
+fn is_stop(s: &str) -> bool { matches!(plain(s).as_str(), "stop" | "stop it" | "stop that" | "cancel" | "cancel that" | "never mind" | "nevermind" | "wait stop" | "stop stop" | "hold on stop") }
 fn yes_no(s: &str) -> Option<bool> {
     match plain(s).as_str() {
         "yes" | "yeah" | "yep" | "sure" | "ok" | "okay" | "allow" | "allow it" | "go ahead" | "do it" | "yes please" | "yes do it" | "yes go ahead" | "approve" | "confirm" | "send it" => Some(true),
@@ -47,19 +71,70 @@ fn yes_no(s: &str) -> Option<bool> {
 impl App {
     pub(crate) fn voice_toggle(&mut self) -> Task<Msg> {
         if self.talk.on {
-            self.talk.on = false; self.talk.ready = false; self.talk.hearing = false; self.talk.speaking = false; self.talk.steer.clear();
-            voice::stop();
-        } else if !voice::installed() {
-            self.go(Screen::Settings); self.set_tab = 3;
-            self.toast("Install the voice engine first — it takes one click.", false);
-            return self.show_window();
-        } else {
-            self.talk.on = true; self.talk.ready = false; self.talk.muted = false; self.talk.heard.clear(); self.talk.said.clear(); self.talk.engaged = false;
-            voice::listen(self.settings.voice, self.settings.voice_speed);
-            if self.screen != Screen::Chat { self.go(Screen::Chat); }
+            self.end_talk();
+            self.go(Screen::Chat);
+            self.sync_hud();
+            return self.scroll_end();
         }
-        self.sync_hud();
-        Task::none()
+        if !voice::installed() {
+            // already set up once, by an older version: bring it up to date without asking again
+            if voice::outdated() && self.talk.installing.is_none() {
+                self.talk.installing = Some((0.0, "updating the voice engine".into()));
+                voice::install();
+            }
+            self.talk.setup = true;
+            return self.show_window();
+        }
+        if self.settings.active_model.is_none() && self.settings.active_remote.is_none() {
+            self.toast("Pick a model first, then start talking.", true);
+            self.go(Screen::Models);
+            return self.show_window();
+        }
+        let t = &mut self.talk;
+        t.on = true; t.ready = false; t.muted = false; t.silent = false; t.engaged = false; t.setup = false; t.picker = None;
+        t.heard.clear(); t.said.clear(); t.partial.clear();
+        voice::listen(self.settings.voice, self.settings.voice_speed, &self.settings.mic, &self.settings.speaker);
+        voice::devices(&self.settings.speaker);
+        self.go(Screen::Live);
+        self.show_window()
+    }
+
+    /// Close the microphone and the voice engine. A reply being written carries on in the chat.
+    pub(crate) fn end_talk(&mut self) {
+        let t = &mut self.talk;
+        t.on = false; t.away = false; t.ready = false; t.hearing = false; t.speaking = false; t.silent = false; t.level = 0.0; t.picker = None;
+        t.steer.clear(); t.partial.clear();
+        voice::stop();
+    }
+
+    pub(crate) fn live_pick(&mut self, p: Option<Pick>) {
+        self.talk.picker = p;
+        if matches!(p, Some(Pick::Mic | Pick::Speaker)) { voice::devices(&self.settings.speaker); }
+        if p == Some(Pick::Model) { self.want_scan = true; }
+    }
+
+    pub(crate) fn set_mic(&mut self, name: String) {
+        self.settings.mic = name; self.talk.picker = None; self.talk.silent = false; self.save_settings();
+        if self.talk.on { voice::listen(self.settings.voice, self.settings.voice_speed, &self.settings.mic, &self.settings.speaker); }
+    }
+
+    pub(crate) fn set_speaker(&mut self, name: String) {
+        self.settings.speaker = name; self.talk.picker = None; self.save_settings();
+        // a few words, so the choice can be heard
+        voice::sample(self.settings.voice, self.settings.voice_speed, &self.settings.speaker);
+        voice::devices(&self.settings.speaker);
+    }
+
+    /// The live screen with made-up words and no microphone, for looking at it (NIGHTPERCH_SCREEN=live).
+    pub(crate) fn demo_live(&mut self) {
+        self.screen = Screen::Live; self.anims.snap("enter", 1.0, 1.0);
+        let t = &mut self.talk;
+        t.on = true; t.ready = true; t.speaking = true; t.level = 0.35; t.voice_level = 0.6; t.mic_now = "Headset Microphone".into(); t.speaker_now = "Headphones".into();
+        t.partial = "Great, can you open".into();
+        t.hearing = true; t.speaking = false;
+        self.messages = [("user", "What can you help me with today?"), ("assistant", "Plenty. I can answer questions, search the web, or work on your PC while you watch.")]
+            .iter().enumerate().map(|(i, (role, content))| crate::store::Msg { id: -1 - i as i64, conv_id: String::new(), role: (*role).into(), content: (*content).into(), created: 0 }).collect();
+        for m in self.messages.clone() { if m.role == "assistant" { self.render(&m); } }
     }
 
     pub(crate) fn on_voice(&mut self, e: voice::Event) -> Task<Msg> {
@@ -68,15 +143,24 @@ impl App {
             voice::Event::Installed(r) => {
                 self.talk.installing = None;
                 self.talk.installed = voice::installed();
-                match r { Ok(()) => self.toast("Voice is ready. Press the microphone, or Ctrl+Alt+Space, to talk.", false), Err(e) => self.toast(e, true) }
+                match r { Ok(()) => { self.toast("Voice is ready. Press the microphone, or Ctrl+Alt+Space, to talk.", false); voice::devices(&self.settings.speaker); } Err(e) => self.toast(e, true) }
             }
             voice::Event::Error(e) => self.toast(e, true),
-            voice::Event::Gone => if self.talk.on && self.talk.ready { self.talk.on = false; self.toast("The voice engine stopped.", true); },
+            voice::Event::Devices { inputs, outputs, input, output } => {
+                self.talk.mics = inputs; self.talk.speakers = outputs;
+                if !self.talk.on { self.talk.mic_now = input; self.talk.speaker_now = output; }
+            }
+            voice::Event::Using(mic, name) => if mic { self.talk.mic_now = name } else { self.talk.speaker_now = name },
+            voice::Event::Silent(on) => self.talk.silent = on,
+            voice::Event::Gone => if self.talk.on && self.talk.ready { self.end_talk(); self.go(Screen::Chat); self.toast("The voice engine stopped.", true); },
             _ if !self.talk.on => if let voice::Event::Speaking(on) = e { self.talk.speaking = on },
             voice::Event::Listening => self.talk.ready = true,
-            voice::Event::Level(v) => self.talk.level = (v * 9.0).min(1.0),
+            // fast to rise, slower to fall, so the bird doesn't twitch
+            voice::Event::Level(v) => self.talk.level = (v * 9.0).min(1.0).max(self.talk.level * 0.6),
+            voice::Event::Out(v) => self.talk.voice_level = (v * 6.0).min(1.0).max(self.talk.voice_level * 0.5),
             voice::Event::Hearing => { self.talk.hearing = true; self.talk.done_until = None; }
-            voice::Event::Idle => self.talk.hearing = false,
+            voice::Event::Idle => { self.talk.hearing = false; self.talk.partial.clear(); }
+            voice::Event::Partial(text) => self.talk.partial = text,
             voice::Event::Speaking(on) => self.talk.speaking = on,
             // talking over the reply: stop writing it; what was said so far stays in the chat
             voice::Event::BargeIn => {
@@ -91,6 +175,7 @@ impl App {
 
     fn utterance(&mut self, text: String) -> Task<Msg> {
         self.talk.hearing = false;
+        self.talk.partial.clear();
         self.talk.heard = text.clone();
         self.talk.done_until = None;
         if self.pending.is_some() {
@@ -100,6 +185,11 @@ impl App {
                 // something else entirely: don't do it, and pass on what was said
                 None => { self.talk.steer.push(text); self.update(Msg::Deny) }
             };
+        }
+        // only the talking: whatever is being done carries on
+        if matches!(plain(&text).as_str(), "quiet" | "be quiet" | "stop talking" | "shush" | "hush") {
+            voice::send(json!({"cmd": "hush"}));
+            return Task::none();
         }
         if is_stop(&text) {
             voice::send(json!({"cmd": "hush"}));
@@ -126,9 +216,11 @@ impl App {
 
     /// Say whatever whole sentences have arrived; `done` says the reply is complete.
     pub(crate) fn speak(&mut self, done: bool) {
-        if !self.talk.on { return; }
+        if !self.talk.on || self.settings.voice_off { return; }
         let Some(l) = &self.live else { return };
         let (_, vis) = llm::split_think(&l.text);
+        // what comes between is working notes: on screen, not read out
+        if self.talk.opened && !(done && crate::tools::parse_calls(&vis).is_empty()) { return; }
         // tool calls are not for reading out
         let mut end = vis.len();
         for mark in ["<tool_call", "<|", "```tool"] { if let Some(i) = vis.find(mark) { end = end.min(i); } }
@@ -149,16 +241,20 @@ impl App {
             let words = voice::speakable(&p);
             if words.chars().any(char::is_alphanumeric) { self.talk.said = words.clone(); voice::say(&words); }
         }
+        if done && self.talk.pieces > 0 { self.talk.opened = true; }
     }
 
     pub(crate) fn on_overlay(&mut self, e: overlay::Event) -> Task<Msg> {
         match e {
-            overlay::Event::Talk => self.voice_toggle(),
+            // the shortcut brings a conversation forward before it ends one
+            overlay::Event::Talk => if self.talk.on && (self.hidden || !self.focused) { self.show_window() } else { self.voice_toggle() },
             overlay::Event::Click(overlay::Button::Stop) => { if self.talk.on { voice::send(json!({"cmd": "hush"})); } self.talk.steer.clear(); if self.working() { self.update(Msg::Stop) } else { overlay::clear_marks(); Task::none() } }
             overlay::Event::Click(overlay::Button::Allow) => self.update(Msg::Approve(false)),
             overlay::Event::Click(overlay::Button::Deny) => self.update(Msg::Deny),
             overlay::Event::Click(overlay::Button::Mute) => self.update(Msg::VoiceMute),
-            overlay::Event::Click(overlay::Button::End) => if self.talk.on { self.voice_toggle() } else { Task::none() },
+            overlay::Event::Click(overlay::Button::Quiet) => self.update(Msg::VoiceOutput),
+            overlay::Event::Click(overlay::Button::End) => if self.talk.on { let t = self.voice_toggle(); Task::batch([t, self.show_window()]) } else { Task::none() },
+            overlay::Event::Click(overlay::Button::Open) => { self.talk.away = false; self.show_window() }
         }
     }
 
@@ -166,6 +262,38 @@ impl App {
         self.talk.muted = !self.talk.muted;
         voice::send(json!({"cmd": "mute", "on": self.talk.muted}));
         self.sync_hud();
+    }
+
+    /// Read replies aloud, or only write them.
+    pub(crate) fn voice_output(&mut self) {
+        self.settings.voice_off = !self.settings.voice_off;
+        self.save_settings();
+        if self.settings.voice_off { voice::send(json!({"cmd": "hush"})); }
+        self.sync_hud();
+    }
+
+    /// Minimise the window the first time a turn starts working on the PC or in the browser.
+    pub(crate) fn step_back(&mut self) -> Task<Msg> {
+        let t = &mut self.talk;
+        if !(t.on && t.acting && !t.stepped) || self.hidden { return Task::none(); }
+        t.stepped = true; t.away = true; self.focused = false;
+        iced::window::latest().and_then(|id| iced::window::minimize(id, true))
+    }
+
+    /// What the bird is doing, and the word for it.
+    pub(crate) fn mood(&self) -> (Mood, &'static str) {
+        let t = &self.talk;
+        let loading = matches!(self.server, crate::app::Server::Starting(_)) || self.eng_loading.is_some();
+        if t.on && !t.ready { (Mood::Waking, "Getting ready") }
+        else if self.pending.is_some() { (Mood::Waiting, "Waiting for your OK") }
+        else if t.on && t.muted { (Mood::Muted, "Muted") }
+        else if t.on && t.hearing { (Mood::Listening, "Listening") }
+        else if t.on && t.speaking { (Mood::Speaking, "Speaking") }
+        else if loading { (Mood::Waking, "Loading the model") }
+        else if self.busy_tool.is_some() { (Mood::Working, if t.on_screen && overlay::idle_for() < 1500 { "Paused: you have control" } else { "Working" }) }
+        else if self.working() { (Mood::Thinking, "Thinking") }
+        else if t.on { (Mood::Listening, "Listening") }
+        else { (Mood::Listening, "Done") }
     }
 
     /// A tool is about to run.
@@ -182,6 +310,7 @@ impl App {
     pub(crate) fn end_action(&mut self) {
         if self.talk.acting {
             self.talk.acting = false;
+            self.talk.stepped = false;
             overlay::watch(false);
             self.talk.done_until = Some(Instant::now() + Duration::from_secs(8));
         }
@@ -201,25 +330,23 @@ impl App {
         let working = self.working();
         if t.on && working != t.engaged { self.talk.engaged = working; voice::send(json!({"cmd": "engaged", "on": working})); }
         let t = &self.talk;
-        if !(t.on || t.acting || t.done_until.is_some()) { overlay::set(overlay::Hud::default()); return; }
+        // the card is for work on the PC, or a question the user would otherwise not see
+        let unseen = self.pending.is_some() && (self.hidden || !self.focused);
+        if !(t.acting || t.done_until.is_some() || unseen || (t.on && t.away)) { overlay::set(overlay::Hud::default()); return; }
+        let (mood, word) = self.mood();
         let doing = self.running.as_ref().filter(|_| self.busy_tool.is_some()).map(|c| crate::livecall::headline_of(c));
-        let reply = || self.messages.iter().rev().find(|m| m.role == "assistant").map(|m| crate::tools::strip_calls(&llm::split_think(&m.content).1).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
-        let tail = |s: &str| { let n = s.chars().count(); if n > 68 { format!("…{}", s.chars().skip(n - 67).collect::<String>()) } else { s.to_string() } };
-        let (orb, title, line) = if let Some(c) = &self.pending {
-            (overlay::Orb::Waiting, if t.on { "Allow this? Say yes or no".to_string() } else { "Waiting for your OK".to_string() }, crate::pc::risk(&c.name, &c.args).unwrap_or_else(|| crate::livecall::headline_of(c)))
-        } else if t.on && t.hearing {
-            (overlay::Orb::Listening, "Listening".into(), t.heard.clone())
-        } else if let Some(d) = doing {
-            (overlay::Orb::Acting, if t.on_screen && overlay::idle_for() < 1500 { "Paused — you have control".into() } else { "Working".into() }, d)
-        } else if t.on && t.speaking {
-            (overlay::Orb::Speaking, "Speaking".into(), tail(&t.said))
-        } else if working {
-            (overlay::Orb::Thinking, "Thinking".into(), if t.on { t.heard.clone() } else { "Esc twice stops".into() })
-        } else if t.on {
-            (if t.muted { overlay::Orb::Idle } else { overlay::Orb::Listening }, if !t.ready { "Getting ready…".into() } else if t.muted { "Muted".into() } else { "Listening".into() }, if t.said.is_empty() { "Just start talking".into() } else { tail(&t.said) })
-        } else {
-            (overlay::Orb::Idle, "Done".into(), tail(&reply()))
-        };
-        overlay::set(overlay::Hud { show: true, orb, title, line, voice: t.on, muted: t.muted, working, asking: self.pending.is_some(), level: if t.on && !t.muted { (t.level * 255.0) as u8 } else { 0 } });
+        let reply = self.messages.iter().rev().find(|m| m.role == "assistant").map(|m| crate::tools::strip_calls(&llm::split_think(&m.content).1).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        let tail = |s: &str| { let n = s.chars().count(); if n > 110 { format!("…{}", s.chars().skip(n - 109).collect::<String>()) } else { s.to_string() } };
+        let line = if let Some(c) = &self.pending {
+            let what = crate::pc::risk(&c.name, &c.args).unwrap_or_else(|| crate::livecall::headline_of(c));
+            if t.on { format!("{what} Say yes or no.") } else { what }
+        } else if mood == Mood::Speaking { tail(&t.said) }
+        else if t.hearing { if t.partial.is_empty() { "Listening…".into() } else { tail(&t.partial) } }
+        else if let Some(d) = doing { d }
+        else if self.working() { if t.on { tail(&t.heard) } else { "Esc twice stops".into() } }
+        else if t.on { if t.said.is_empty() { "Just start talking".into() } else { tail(&t.said) } }
+        else { tail(&reply) };
+        let level = match mood { Mood::Speaking => t.voice_level, Mood::Listening if t.on => t.level, _ => 0.0 };
+        overlay::set(overlay::Hud { show: true, mood, title: word.into(), line, voice: t.on, muted: t.muted, quiet: self.settings.voice_off, working: self.working(), asking: self.pending.is_some(), level: (level * 255.0) as u8 });
     }
 }

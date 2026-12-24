@@ -61,13 +61,23 @@ pub struct Settings {
     /// live conversation: which voice, and how fast it talks
     pub voice: u8,
     pub voice_speed: f32,
+    /// microphone and speakers by name; empty chooses by itself
+    pub mic: String,
+    pub speaker: String,
+    /// the first-run offer of live voice has been answered
+    pub voice_setup: bool,
+    /// in a live conversation: PC and browser control are on, and whether each step asks first
+    pub live_control: bool,
+    pub live_ask: bool,
+    /// live conversations are written but not read aloud
+    pub voice_off: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             cfg: Default::default(), model_cfgs: Default::default(),
             system_prompt: "You are Nightperch, a precise, warm and capable local AI assistant. Be direct, think carefully, and prefer concrete answers over filler.".into(),
-            tray_close: true, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0,
+            tray_close: true, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0, mic: String::new(), speaker: String::new(), voice_setup: false, live_control: true, live_ask: false, voice_off: false,
         }
     }
 }

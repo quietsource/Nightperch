@@ -18,12 +18,12 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Screen { Board, Chat, Models, Skills, Connect, Memory, Settings }
+pub enum Screen { Board, Chat, Models, Skills, Connect, Memory, Settings, Live }
 impl Screen {
-    pub const ALL: [Screen; 7] = [Screen::Board, Screen::Chat, Screen::Models, Screen::Skills, Screen::Connect, Screen::Memory, Screen::Settings];
+    pub const ALL: [Screen; 8] = [Screen::Board, Screen::Chat, Screen::Models, Screen::Skills, Screen::Connect, Screen::Memory, Screen::Settings, Screen::Live];
     pub fn index(self) -> usize { Screen::ALL.iter().position(|s| *s == self).unwrap() }
-    pub fn label(self) -> &'static str { match self { Screen::Board => "Spaces", Screen::Chat => "Chat", Screen::Models => "Models", Screen::Skills => "Skills", Screen::Connect => "Connect", Screen::Memory => "Memory", Screen::Settings => "Settings" } }
-    pub fn icon(self) -> &'static str { match self { Screen::Board => "grid", Screen::Chat => "chat", Screen::Models => "cpu", Screen::Skills => "sparkles", Screen::Connect => "plug", Screen::Memory => "layers", Screen::Settings => "sliders" } }
+    pub fn label(self) -> &'static str { match self { Screen::Board => "Spaces", Screen::Chat => "Chat", Screen::Models => "Models", Screen::Skills => "Skills", Screen::Connect => "Connect", Screen::Memory => "Memory", Screen::Settings => "Settings", Screen::Live => "Live" } }
+    pub fn icon(self) -> &'static str { match self { Screen::Board => "grid", Screen::Chat => "chat", Screen::Models => "cpu", Screen::Skills => "sparkles", Screen::Connect => "plug", Screen::Memory => "layers", Screen::Settings => "sliders", Screen::Live => "mic" } }
 }
 
 pub const ENG_KEY: &str = "nightperch:";
@@ -41,7 +41,7 @@ pub enum Msg {
     // chat
     Composer(text_editor::Action), Send, Stop, Llm(LlmEvent), ToolDone(String, Result<String, String>), Approve(bool), Deny,
     // live conversation and the on-screen bar
-    Voice(crate::voice::Event), Overlay(crate::overlay::Event), VoiceToggle, VoiceMute, VoiceInstall, VoicePick(u8), VoiceSample(u8), VoiceSpeed(f32),
+    Voice(crate::voice::Event), Overlay(crate::overlay::Event), VoiceToggle, VoiceMute, VoiceOutput, VoiceInstall, VoicePick(u8), VoiceSample(u8), VoiceSpeed(f32), LiveControl, LiveAsk, LivePick(Option<crate::live::Pick>), SetMic(String), Projectors(Result<Vec<(String, String, u64)>, String>), SetSpeaker(String), SetupDone,
     TogglePerm(&'static str), ToggleApproval, ToggleRamBuffer,
     // runtime & server
     RtInstall, Rt(RtEvent), ServerStarted(Result<u16, String>), LoadModel(PathBuf), Unload,
@@ -209,6 +209,10 @@ impl App {
         crate::tray::start(&app.settings.hotkey);
         crate::overlay::start();
         app.talk.installed = crate::voice::installed();
+        // once: offer live voice (NIGHTPERCH_SCREEN is for looking at one screen)
+        let shot = std::env::var("NIGHTPERCH_SCREEN").ok();
+        app.talk.setup = shot.as_deref() == Some("setup") || (shot.is_none() && !app.settings.voice_setup);
+        if shot.as_deref() == Some("live") { app.demo_live(); }
         if eng_boot { tasks.push(Self::engine_task()); }
         if std::env::var("NIGHTPERCH_DEMO_DL").is_err() { tasks.extend(app.restore_downloads()); }
         if matches!(app.rt, RtState::Missing) && app.settings.auto_runtime && demo.is_none() { tasks.push(app.start_install()); }
@@ -216,6 +220,10 @@ impl App {
             app.mcp_busy.insert(s.id.clone());
             let id = s.id.clone();
             tasks.push(Task::perform(mcp::connect(s), move |r| Msg::McpDone(id.clone(), r)));
+        }
+        // once: fetch the vision files for models downloaded before they came along by themselves
+        if app.store.kv_get("mmproj_backfill").is_none() && std::env::var_os("NIGHTPERCH_HOME").is_none() {
+            tasks.push(Task::perform(hf::missing_projectors(), Msg::Projectors));
         }
         tasks.extend(demo);
         (app, Task::batch(tasks))
@@ -268,6 +276,7 @@ impl App {
         // transitions run at the display's rate; the slow-moving art and spinners need far less
         if self.hidden {}
         else if self.anims.active() || self.jump.is_some() { s.push(window::frames().map(Msg::Frame)); }
+        else if self.screen == Screen::Live { s.push(iced::time::every(Duration::from_millis(40)).map(Msg::Frame)); }
         else if self.hero_visible() { s.push(iced::time::every(Duration::from_millis(if self.focused { 33 } else { 100 })).map(Msg::Frame)); }
         else if self.busy() || self.loading_any() { s.push(iced::time::every(Duration::from_millis(if self.focused { 45 } else { 100 })).map(Msg::Frame)); }
         if self.eng.is_some() && (self.screen == Screen::Models || self.eng_tab || self.eng_dls.iter().any(|d| !d.finished && d.failed.is_none()) || self.eng_loading.is_some() || self.eng_warm > 0) { s.push(iced::time::every(Duration::from_millis(1500)).map(|_| Msg::EngPoll)); }
@@ -282,7 +291,12 @@ impl App {
         let id = if self.cur.is_none() { self.new_ws.clone() } else { self.cur_conv().and_then(|c| c.ws_id.clone()) };
         id.and_then(|id| self.workspaces.iter().find(|w| w.id == id))
     }
-    pub fn perms(&self) -> Perms { self.cur_ws().map(|w| w.perms.clone()).unwrap_or_else(|| self.settings.free_perms.clone()) }
+    pub fn perms(&self) -> Perms {
+        let mut p = self.cur_ws().map(|w| w.perms.clone()).unwrap_or_else(|| self.settings.free_perms.clone());
+        // working on the PC is what a live conversation is for
+        if self.talk.on && self.settings.live_control { p.computer = true; p.browser = true; }
+        p
+    }
     pub fn port(&self) -> Option<u16> { if let Server::On { port, .. } = self.server { if port != 0 { Some(port) } else { None } } else { None } }
     /// The remote endpoint + model currently selected as the engine, if any.
     pub fn remote(&self) -> Option<llm::Remote> {
@@ -339,7 +353,7 @@ impl App {
     /// Whichever engine will answer: a remote API model, else the local server when loaded.
     pub fn engine(&self) -> Option<llm::Engine> { if let Some(r) = self.remote() { Some(llm::Engine::Remote(r)) } else { self.port().map(llm::Engine::Local) } }
     pub(crate) fn toast(&mut self, s: impl Into<String>, err: bool) { self.toast = Some((s.into(), err, Instant::now())); self.anims.set("toast", 1.0); }
-    fn save_settings(&self) { self.store.save_settings(&self.settings); }
+    pub(crate) fn save_settings(&self) { self.store.save_settings(&self.settings); }
     pub fn scan_task() -> Task<Msg> { Task::perform(async { tokio::task::spawn_blocking(hf::installed).await.unwrap_or_default() }, Msg::Scanned) }
     /// Context window of the loaded model (what the server really allocated), else the configured size.
     pub fn ctx_window(&self) -> usize { (if self.loaded_ctx > 0 { self.loaded_ctx } else { self.active_cfg().ctx_size }) as usize }
@@ -365,9 +379,9 @@ impl App {
         base + since + live
     }
     pub(crate) fn refresh(&mut self) { self.workspaces = self.store.workspaces(); self.convs = self.store.conversations(); }
-    fn scroll_end(&self) -> Task<Msg> { self.follow_scroll() }
+    pub(crate) fn scroll_end(&self) -> Task<Msg> { self.follow_scroll() }
 
-    fn render(&mut self, m: &StoredMsg) {
+    pub(crate) fn render(&mut self, m: &StoredMsg) {
         let (think, vis) = llm::split_think(&m.content);
         let shown = tools::strip_calls(&vis);
         self.rendered.insert(m.id, Rendered { think, items: markdown::parse(&shown).collect(), plain: shown });
@@ -563,7 +577,7 @@ impl App {
         }
         for f in memory::extract_facts(&text) { self.store.add_fact("global", "", &f); }
         self.skill_mode = skills::wants_skill(&text);
-        self.skill_saved = false; self.rounds = 0; self.queue.clear();
+        self.skill_saved = false; self.rounds = 0; self.queue.clear(); self.talk.opened = false;
         self.refresh();
         let t = self.start_generation();
         Task::batch([t, self.scroll_end()])
@@ -591,18 +605,25 @@ impl App {
         if self.engine().is_none() { return Task::none(); }
         let ws = self.cur_ws().cloned();
         let perms = self.perms();
-        let defs = tools::catalog(&perms, ws.is_some());
+        let mut defs = tools::catalog(&perms, ws.is_some());
+        if self.talk.on { defs.retain(|d| d.name != "todo_write"); }
         let sk = tools::visible_skills(&self.store, ws.as_ref().map(|w| w.id.as_str()));
         let mut sys = format!("{}\n\nToday is {}.", self.settings.system_prompt, chrono::Local::now().format("%A, %d %B %Y"));
         if let Some(w) = &ws { sys.push_str(&format!("\nYou are working inside the workspace “{}” at {}. File and shell tools are confined to it.", w.name, w.root)); }
         else { sys.push_str("\nThis is a free chat with no workspace attached."); }
         sys.push_str("\n\n"); sys.push_str(&tools::prompt(&defs, &sk));
-        sys.push_str("\n## Task list\nFor any job with three or more steps, call todo_write with the plan before starting, and call it again whenever a step starts or finishes.\n");
+        if !self.talk.on { sys.push_str("\n## Task list\nFor any job with three or more steps, call todo_write with the plan before starting, and call it again whenever a step starts or finishes.\n"); }
         if ws.is_some() && (perms.read || perms.write || perms.shell) { sys.push('\n'); sys.push_str(&crate::guard::project_prompt(perms.read, perms.write, perms.shell, perms.web, self.ctx_window() >= ROOMY_CTX)); }
         if perms.web { sys.push('\n'); sys.push_str(crate::guard::RESEARCH); sys.push('\n'); }
         if self.settings.full_code { sys.push('\n'); sys.push_str(crate::guard::DIRECTIVE); }
-        if perms.computer { sys.push_str("\n\n"); sys.push_str(crate::guard::COMPUTER); }
-        if self.talk.on { sys.push_str("\n\n"); sys.push_str(crate::guard::SPOKEN); }
+        if perms.computer {
+            sys.push_str("\n\n"); sys.push_str(crate::guard::COMPUTER);
+            if !self.sees_images() { sys.push_str("\n- You cannot see pictures: work from the control names that look gives you."); }
+        }
+        if self.talk.on {
+            sys.push_str("\n\n"); sys.push_str(crate::guard::SPOKEN);
+            if perms.computer { sys.push_str("\n- When asked to do something on the PC, call the tool right away; never just say you will try."); }
+        }
         let last_user = self.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
         // a skill called by name is already in the message; matching again would only repeat it
         let auto = if last_user.contains("<nightperch-command>") || last_user.contains(crate::slash::OLD_MARK) { "" } else { crate::slash::visible(&last_user) };
@@ -671,14 +692,16 @@ impl App {
         if !self.talk.steer.is_empty() {
             let said = std::mem::take(&mut self.talk.steer).join(" ");
             self.queue.clear();
+            self.talk.opened = false;
             self.push_msg("user", &said);
             return Task::batch([self.generate(), self.scroll_end()]);
         }
         while !self.queue.is_empty() {
             match self.queue.remove(0) {
                 Err(e) => self.push_msg("tool", &format!("<tool_result status=\"error\">\n{e}\n</tool_result>")),
-                Ok(call) => {
+                Ok(mut call) => {
                     let perms = self.perms();
+                    if perms.computer { tools::canonical(&mut call); }
                     let defs = tools::catalog(&perms, self.cur_ws().is_some());
                     let Some(def) = defs.iter().find(|d| d.name == call.name) else {
                         let avail = defs.iter().map(|d| d.name.clone()).collect::<Vec<_>>().join(", ");
@@ -691,7 +714,8 @@ impl App {
                     }
                     let cls = class_key(def.class);
                     // sending, paying and deleting wait for a yes whatever the setting is
-                    if (tools::needs_approval(def, &perms) && !self.session_allow.contains(cls)) || crate::pc::risk(&call.name, &call.args).is_some() {
+                    let hands_free = self.talk.on && !self.settings.live_ask && matches!(def.class, tools::Class::Computer | tools::Class::Browser);
+                    if (tools::needs_approval(def, &perms) && !hands_free && !self.session_allow.contains(cls)) || crate::pc::risk(&call.name, &call.args).is_some() {
                         self.pending = Some(call); self.anims.snap("approve", 0.0, 1.0);
                         return self.scroll_end();
                     }
@@ -708,12 +732,15 @@ impl App {
         self.running = Some(call.clone());
         let perms = self.perms();
         if let Some(d) = tools::catalog(&perms, self.cur_ws().is_some()).iter().find(|d| d.name == call.name) { self.note_action(d.class); }
+        // get out of the way so the work can be watched; the bird moves to the desktop
+        let aside = self.step_back();
         let cx = tools::Ctx { root: self.cur_ws().map(|w| PathBuf::from(&w.root)), ws_id: self.cur_ws().map(|w| w.id.clone()), conv_id: self.cur.clone().unwrap_or_default(), store: self.store.clone() };
         let name = call.name.clone();
         tools::set_read_budget(self.ctx_window());
+        crate::pc::set_vision(self.sees_images());
         let (t, h) = Task::perform(async move { tools::execute(&call, &cx, &perms).await }, move |r| Msg::ToolDone(name.clone(), r)).abortable();
         self.tool_handle = Some(h);
-        t
+        Task::batch([aside, t])
     }
     fn finish_turn(&mut self) -> Task<Msg> { self.in_flight.clear();
         self.live = None;
@@ -756,7 +783,7 @@ impl App {
                 if !self.anims.active() { self.anims.idle_clock(); }
                 return Task::batch([self.refresh_live(now), self.step_jump(now)]);
             }
-            Msg::Focus(f) => self.focused = f,
+            Msg::Focus(f) => { self.focused = f; if f { self.talk.away = false; } }
             Msg::Tick => {
                 self.hud_tick();
                 if self.talk.acting { self.sync_hud(); }
@@ -969,10 +996,17 @@ impl App {
             Msg::Overlay(e) => return self.on_overlay(e),
             Msg::VoiceToggle => return self.voice_toggle(),
             Msg::VoiceMute => self.voice_mute(),
-            Msg::VoiceSample(v) => crate::voice::sample(v, self.settings.voice_speed),
+            Msg::VoiceOutput => self.voice_output(),
+            Msg::VoiceSample(v) => crate::voice::sample(v, self.settings.voice_speed, &self.settings.speaker),
+            Msg::LivePick(p) => self.live_pick(p),
+            Msg::LiveControl => { self.settings.live_control = !self.settings.live_control; self.save_settings(); }
+            Msg::LiveAsk => { self.settings.live_ask = !self.settings.live_ask; self.save_settings(); }
+            Msg::SetMic(name) => self.set_mic(name),
+            Msg::SetSpeaker(name) => self.set_speaker(name),
+            Msg::SetupDone => { self.talk.setup = false; self.talk.picker = None; self.settings.voice_setup = true; self.save_settings(); }
             Msg::VoiceInstall => { if self.talk.installing.is_none() { self.talk.installing = Some((0.0, "starting".into())); crate::voice::install(); } }
-            Msg::VoicePick(v) => { self.settings.voice = v; self.save_settings(); crate::voice::sample(v, self.settings.voice_speed); }
-            Msg::VoiceSpeed(v) => { self.settings.voice_speed = v; self.save_settings(); crate::voice::sample(self.settings.voice, v); }
+            Msg::VoicePick(v) => { self.settings.voice = v; self.talk.picker = None; self.save_settings(); crate::voice::sample(v, self.settings.voice_speed, &self.settings.speaker); }
+            Msg::VoiceSpeed(v) => { self.settings.voice_speed = v; self.save_settings(); crate::voice::sample(self.settings.voice, v, &self.settings.speaker); }
             Msg::Llm(ev) => match ev {
                 LlmEvent::Token(t) => { self.prefill = None; if let Some(l) = &mut self.live {
                     let now = Instant::now();
@@ -1063,6 +1097,7 @@ impl App {
                 }
                 self.pop = None; self.settings.active_remote = None; self.ensure_gguf(&p.to_string_lossy()); self.settings.active_model = Some(p.to_string_lossy().into()); self.save_settings(); return self.start_server(p); }
             Msg::SelectModel(p) => {
+                self.talk.picker = None;
                 let key = p.to_string_lossy().to_string();
                 if self.engine_for(&key) == "nightperch" {
                     if let Some(id) = self.eng_local.get(&key.replace('\\', "/").to_lowercase()).cloned() { return self.update(Msg::SelectEng(id)); }
@@ -1073,6 +1108,7 @@ impl App {
                 self.ensure_gguf(&key); self.settings.active_remote = None; self.settings.active_model = Some(key); self.save_settings();
             }
             Msg::SelectEng(id) => {
+                self.talk.picker = None;
                 self.pop = None; runtime::stop(); self.loaded_ctx = 0;
                 self.server = if self.eng_loaded.as_deref() == Some(id.as_str()) { Server::On { port: 0, model: self.eng_name(&id) } } else { Server::Off };
                 self.settings.active_remote = Some((crate::engine::ENGINE_ID.into(), id)); self.settings.active_model = None; self.save_settings();
@@ -1114,6 +1150,25 @@ impl App {
                 self.toast(format!("Downloading {repo} {quant}"), false);
                 return t;
             }
+            Msg::Projectors(found) => {
+                let Ok(found) = found else { return Task::none() }; // offline: ask again next time
+                self.store.kv_set("mmproj_backfill", "1");
+                let mut tasks = vec![];
+                let bytes: u64 = found.iter().map(|f| f.2).sum();
+                for (repo, file, size) in found {
+                    let key = format!("{repo}#vision");
+                    if self.downloads.iter().any(|d| d.key == key) { continue; }
+                    let files = vec![(file, size)];
+                    let (t, h, cancel) = Self::run_hf(&key, &repo, files.clone());
+                    self.downloads.push(Download { key, repo, quant: "vision".into(), done: 0, total: size, cancel, handle: Some(h), finished: false, err: None, paused: false, files, speed: 0.0, t_mark: Instant::now(), d_mark: 0 });
+                    tasks.push(t);
+                }
+                if !tasks.is_empty() {
+                    self.save_downloads();
+                    self.toast(format!("Adding vision to {} of your models ({}), so they can see images and your screen.", tasks.len(), hf::human(bytes)), false);
+                }
+                return Task::batch(tasks);
+            }
             Msg::Dl(key, ev) => {
                 let mut done_path: Option<PathBuf> = None;
                 if let Some(d) = self.downloads.iter_mut().find(|d| d.key == key) {
@@ -1130,6 +1185,14 @@ impl App {
                 }
                 if self.downloads.iter().any(|d| d.key == key && (d.finished || d.err.is_some())) { self.save_downloads(); }
                 if let Some(p) = done_path {
+                    if p.to_string_lossy().to_lowercase().contains("mmproj") {
+                        // a model already loaded without its eyes starts again with them next time
+                        let here = self.settings.active_model.as_deref().is_some_and(|m| std::path::Path::new(m).parent() == p.parent());
+                        if here && !self.working() && matches!(self.server, Server::On { .. }) { runtime::stop(); self.server = Server::Off; self.loaded_ctx = 0; }
+                        self.want_scan = true;
+                        self.toast("Vision added.", false);
+                        return Task::none();
+                    }
                     if self.settings.active_model.is_none() { self.settings.active_model = Some(p.to_string_lossy().into()); self.save_settings(); }
                     self.want_scan = true;
                     self.toast("Download complete — ready to load.", false);
@@ -1292,6 +1355,7 @@ impl App {
                 self.save_settings();
             }
             Msg::UseRemote(id, model) => {
+                self.talk.picker = None;
                 let Some(ep) = self.settings.endpoints.iter().find(|e| e.id == id).cloned() else { return Task::none() };
                 self.pop = None;
                 runtime::stop();
@@ -1467,6 +1531,8 @@ impl App {
     }
     fn hide_window(&mut self) -> Task<Msg> {
         self.hidden = true; self.focused = false; self.menu = None;
+        // no open microphone behind a window that isn't there
+        if self.talk.on && !self.talk.acting { self.end_talk(); self.go(Screen::Chat); }
         window::latest().and_then(|id| window::set_mode(id, window::Mode::Hidden))
     }
     /// Bring the window to the front with the message box ready for typing.
@@ -1484,7 +1550,10 @@ impl App {
         self.sync_hud();
         // the search engine lives only as long as the turn that is using it
         if !self.working() { crate::search::stop(); }
-        if !self.talk.on && self.screen != Screen::Settings { crate::voice::stop(); }
+        // a conversation is its own screen: leaving it ends it
+        if self.talk.on && self.screen != Screen::Live { self.end_talk(); }
+        if !self.talk.on && self.screen == Screen::Live { self.go(Screen::Chat); }
+        if !self.talk.on && !self.talk.setup && self.screen != Screen::Settings { crate::voice::stop(); }
         self.sync_bars();
         let p = self.perms();
         for (k, v) in [("read", p.read), ("write", p.write), ("shell", p.shell), ("browser", p.browser), ("computer", p.computer), ("mcp", p.mcp), ("web", p.web), ("approval", p.approval == Approval::Ask), ("rambuf", self.settings.ram_buffer)] {

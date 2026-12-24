@@ -521,7 +521,9 @@ impl App {
             voices.push(self.setting(name, about, row![play, pick].spacing(10).align_y(Alignment::Center).into()));
         }
         column![list(vec![
-                self.setting("Talk", "The microphone beside the message box, or Ctrl+Alt+Space from anywhere.", self.btn("vtalk", Some("mic"), if self.talk.on { "End conversation" } else { "Start talking" }, Some(Msg::VoiceToggle), Look::primary(), ON_PRIMARY)),
+                self.setting("Talk", "Opens the live screen. Also the microphone beside the message box, or Ctrl+Alt+Space from anywhere.", self.btn("vtalk", Some("mic"), if self.talk.on { "End conversation" } else { "Start talking" }, Some(Msg::VoiceToggle), Look::primary(), ON_PRIMARY)),
+                self.setting("Microphone", "Automatic skips virtual devices that carry no sound.", self.device_chip(crate::live::Pick::Mic)),
+                self.setting("Speakers", "", self.device_chip(crate::live::Pick::Speaker)),
                 self.setting("Speaking speed", "Press a voice's play button to hear it.", speeds.into()),
             ]), group("Voice", list(voices).into())].spacing(22).into()
     }

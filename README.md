@@ -5,6 +5,8 @@ tools scoped to a project folder, and let them remember and learn.
 
 ![Chat: the model writing a file, with live line counts and its task list](docs/chat.png)
 
+![Live conversation: the bird listens and speaks with you](docs/live.png)
+
 ![Voice: pick how your assistant sounds](docs/voice.png)
 
 ![Models: recommendations for this PC from the Nightperch Engine](docs/models.png)
@@ -15,18 +17,24 @@ Windows SmartScreen may warn you the first time.
 
 ## What it does
 - **Two local engines** – llama.cpp (set up automatically for your GPU: CUDA, Vulkan or CPU) and the bundled Nightperch Engine.
-- **Model browser** – search Hugging Face, see per-quantization sizes and fit hints, download with pause and resume.
+- **Model browser** – search Hugging Face, see per-quantization sizes and fit hints, download with pause and resume. A model that can see
+  gets its vision file downloaded with it.
 - **Per-model settings** – context, GPU offload, batching, KV cache quantization, sampling and more.
 - **Projects and gated tools** – file, shell, browser, PC-control and MCP tools, confined per project, with ask-first approvals.
-- **Live voice conversations** – press the microphone (or Ctrl+Alt+Space from anywhere) and just talk. It answers aloud in
-  one of 28 voices, waits for you to finish your thought, and stops when you talk over it. Nightperch installs the voice
-  engine for you (about 1 GB, once); audio never leaves your PC.
-- **PC control** – it sees your screen and the controls on it, works your own apps and browser with real clicks and typing
-  while you watch, and can be steered by voice as it goes. It can also just point things out and let you do them. A bar at
-  the top of the screen shows what it is doing; press Stop or Esc twice to end it, and move the mouse to pause it.
-  Sending, paying and deleting always wait for your yes, and it never types into password fields. Use a vision model so
+- **Live voice conversations** – press the microphone (or Ctrl+Alt+Space from anywhere) to open a live screen where the
+  Nightperch bird listens, thinks and speaks with you. It waits for you to finish your thought and stops when you talk
+  over it. First launch offers to install the voice engine (about 1 GB) and pick one of 28 voices; you can also do it
+  later in Settings. The conversation is written out under the bird as you both speak;
+  it reads its opening words and its final answer aloud, not the working in between, and can be silenced. Pick the model, microphone, speakers and voice on the live screen. Audio never leaves your PC.
+  PC and browser control are on there: when it starts working, the window steps aside and the bird moves to a small
+  card in the corner, still listening and talking while you watch.
+- **PC control** – it opens, closes and arranges your apps by name, controls volume and music, sees your screen and the controls on it, works your own apps and browser with real clicks and typing
+  while you watch, and can be steered by voice as it goes. It can also just point things out and let you do them. While it works, a
+  card in the corner shows what it is doing; press Stop or Esc twice to end it, and move the mouse to pause it.
+  Sending, paying and deleting wait for your yes (in a live conversation other steps run without asking unless you choose otherwise), and it never types into password fields. Use a vision model so
   it can see the screen; other models work from the list of controls.
-- **Browser control** – a separate, clean browser it can read and drive for research.
+- **Browser control** – a separate, clean browser it can read and drive for research (with PC control on, it uses
+  your own browser instead).
 - **Private web search** – a bundled [SearXNG](https://github.com/searxng/searxng) starts when the model searches and is
   torn down when its turn ends. It listens on 127.0.0.1 only, on a random port, behind a per-session key. Nothing to
   install; click the globe in the composer to use it.

@@ -111,7 +111,8 @@ pub fn mmproj_for(model: &str) -> Option<PathBuf> {
         // the parts of a split model count once
         else { models.insert(name.split("-00").next().unwrap_or(&name).to_string()); }
     }
-    projector.filter(|_| models.len() == 1)
+    let own_folder = dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("__"));
+    projector.filter(|_| models.len() == 1 || own_folder)
 }
 
 /// Up to `limit` characters of a text file; `None` when it is not text.
@@ -187,7 +188,7 @@ pub fn load(path: &Path) -> Result<Item, String> {
 impl App {
     pub fn sees_images(&self) -> bool {
         match &self.settings.active_remote {
-            Some((e, id)) if e == crate::engine::ENGINE_ID => self.eng_recs.iter().any(|r| r.id == *id && r.vision),
+            Some((e, id)) if e == crate::engine::ENGINE_ID => self.eng_recs.iter().any(|r| r.id == *id && r.vision) || self.local_file(id).as_deref().and_then(mmproj_for).is_some(),
             Some(_) => true,
             None => self.settings.active_model.as_deref().and_then(mmproj_for).is_some(),
         }

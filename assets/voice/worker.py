@@ -108,6 +108,8 @@ class Speaker:
         self.voice, self.speed = 3, 1.0
         self.was_speaking = False
         self.quiet_since = 0.0
+        self.level = 0.0      # loudness of what is playing, for the bird on screen
+        self.device = ""      # the speakers asked for; empty picks for itself
         threading.Thread(target=self._synth, daemon=True).start()
 
     def load(self):
@@ -125,7 +127,16 @@ class Speaker:
 
     def open(self):
         if self.stream is None:
-            self.stream = open_stream(sd.OutputStream, self._callback)
+            self.stream = open_stream(sd.OutputStream, self._callback, self.device)
+
+    def use(self, name):
+        if name != self.device:
+            self.device = name
+            if self.stream is not None:
+                self.stream.stop()
+                self.stream.close()
+                self.stream = None
+                self.open()
 
     def _callback(self, out, frames, _time, _status):
         out.fill(0)
@@ -142,6 +153,7 @@ class Speaker:
                         self.spoken.append(text)
                 else:
                     self.pending[0] = (samples[n:], text)
+        self.level = float(np.sqrt(np.mean(out[:, 0] ** 2)))
         self.played.put(out[:, 0].copy())
         while self.played.qsize() > 200:
             self.played.get_nowait()
@@ -187,20 +199,42 @@ class Speaker:
                     self.busy -= 1
 
 
-def open_stream(kind, callback):
-    """Prefer Windows' modern audio path; fall back to the default one."""
-    want = "input" if kind is sd.InputStream else "output"
-    tries = []
+# virtual headsets and streaming cables: Windows often makes one the default, and nothing is on it
+VIRTUAL = re.compile(r"oculus|virtual desktop|steam streaming|virtual audio|vad wave|vdvad|mrvad", re.I)
+
+
+def devices(want):
+    """(names, automatic choice, {name: index}) for "input" or "output" devices."""
     for api in sd.query_hostapis():
-        dev = api.get(f"default_{want}_device", -1)
-        if "WASAPI" in api["name"] and dev >= 0:
-            tries.append({"device": dev, "extra_settings": sd.WasapiSettings(auto_convert=True)})
-    tries.append({})
+        if "WASAPI" not in api["name"]:
+            continue
+        found = {}
+        for i in api["devices"]:
+            d = sd.query_devices(i)
+            if d[f"max_{want}_channels"] > 0:
+                found.setdefault(d["name"], i)
+        if not found:
+            break
+        default = api.get(f"default_{want}_device", -1)
+        default = next((n for n, i in found.items() if i == default), next(iter(found)))
+        if VIRTUAL.search(default):
+            default = next((n for n in found if not VIRTUAL.search(n)), default)
+        return list(found), default, found
+    return [], "", {}
+
+
+def open_stream(kind, callback, name):
+    """The named device, else the automatic one, else whatever Windows offers."""
+    want = "input" if kind is sd.InputStream else "output"
+    _, auto, found = devices(want)
+    tries = [(n, {"device": found[n], "extra_settings": sd.WasapiSettings(auto_convert=True)}) for n in (name, auto) if n in found]
+    tries.append(("the default device", {}))
     err = None
-    for extra in tries:
+    for label, extra in tries:
         try:
             s = kind(samplerate=RATE, blocksize=FRAME, channels=1, dtype="float32", callback=callback, **extra)
             s.start()
+            emit("using", kind=want, name=label)
             return s
         except Exception as e:  # noqa: BLE001
             err = e
@@ -223,11 +257,16 @@ class Listener:
         self.speaker = speaker
         self.frames = queue.Queue()
         self.stream = None
+        self.device = ""
+        self.peak, self.since, self.warned = 0.0, 0.0, False
         self.asr = None
         self.muted = False
         self.on = False
         self.recent_speech = ""
         self.engaged = False  # the assistant is answering, so talking over it interrupts
+        self.asr_lock = threading.Lock()
+        self.turn_no = 0      # which sentence is being heard, so a late guess is not shown for the next
+        self.guessing = False
 
     def load(self):
         if self.asr is not None:
@@ -246,11 +285,15 @@ class Listener:
         self.apm = rtc.AudioProcessingModule(echo_cancellation=True, noise_suppression=True,
                                              high_pass_filter=True, auto_gain_control=True)
 
-    def start(self):
+    def start(self, device):
         self.load()
+        if device != self.device:
+            self.close()
+            self.device = device
         if self.stream is None:
             self.speaker.open()
-            self.stream = open_stream(sd.InputStream, lambda i, *_: self.frames.put(i[:, 0].copy()))
+            self.stream = open_stream(sd.InputStream, lambda i, *_: self.frames.put(i[:, 0].copy()), device)
+            self.peak, self.since, self.warned = 0.0, time.time(), False
             try:
                 delay = int((self.stream.latency + self.speaker.stream.latency) * 1000)
                 self.apm.set_stream_delay_ms(max(0, min(500, delay)))
@@ -262,6 +305,9 @@ class Listener:
 
     def stop(self):
         self.on = False
+        self.close()
+
+    def close(self):
         if self.stream is not None:
             self.stream.stop()
             self.stream.close()
@@ -272,16 +318,29 @@ class Listener:
         return rtc.AudioFrame(bytearray(pcm.tobytes()), RATE, 1, FRAME)
 
     def transcribe(self, audio):
-        s = self.asr.create_stream()
-        s.accept_waveform(ASR_RATE, audio)
-        self.asr.decode_stream(s)
-        return s.result.text.strip()
+        with self.asr_lock:
+            s = self.asr.create_stream()
+            s.accept_waveform(ASR_RATE, audio)
+            self.asr.decode_stream(s)
+            return s.result.text.strip()
+
+    def guess(self, turn_no, audio):
+        """The words so far, worked out beside the audio loop so listening never waits for it."""
+        try:
+            text = self.transcribe(audio)
+            if text and turn_no == self.turn_no and not (self.speaker.speaking() and is_echo(text, self.recent_speech)):
+                emit("partial", text=text)
+        except Exception as e:  # noqa: BLE001
+            emit("error", message=f"could not transcribe: {e}")
+        finally:
+            self.guessing = False
 
     def _run(self):
         pre = collections.deque(maxlen=14)    # 450 ms from before the detector noticed
         buf, rest = [], np.zeros(0, np.float32)
         talking = checked = barged = False
         speech = silence = 0
+        guessed = 0.0
         level_at = 0.0
         while self.on:
             try:
@@ -297,6 +356,14 @@ class Listener:
             except Exception as e:  # noqa: BLE001
                 emit("error", message=f"audio processing failed: {e}")
                 clean = f
+            # a microphone that delivers pure silence is the wrong one, or switched off
+            self.peak = max(self.peak, float(np.abs(f).max()))
+            if not self.warned and self.since and time.time() - self.since > 4.0:
+                self.warned = True
+                emit("silent", on=self.peak < 1e-4)
+            elif self.warned and self.peak >= 1e-4 and self.since:
+                self.since = 0.0
+                emit("silent", on=False)
             if self.muted:
                 clean = np.zeros_like(clean)
             now = time.time()
@@ -315,10 +382,16 @@ class Listener:
                     if voiced:
                         talking, checked, barged, speech, silence = True, False, False, 0, 0
                         buf = list(pre)
+                        guessed = 0.0
+                        self.turn_no += 1
                     continue
                 buf.append(w)
                 if voiced:
                     speech, silence, checked = speech + 32, 0, False
+                    # show the words as they are said
+                    if speech >= 300 and not self.guessing and time.time() - guessed > 0.45:
+                        guessed, self.guessing = time.time(), True
+                        threading.Thread(target=self.guess, args=(self.turn_no, np.concatenate(buf)), daemon=True).start()
                 else:
                     silence += 32
                 speaking = self.speaker.speaking()
@@ -337,6 +410,7 @@ class Listener:
                 if silence >= 1500 or len(buf) * WINDOW > 30 * ASR_RATE:
                     done = True
                 if done:
+                    self.turn_no += 1
                     if speech >= 150:
                         t0 = time.time()
                         text = self.transcribe(np.concatenate(buf))
@@ -376,7 +450,11 @@ def main():
     speaker = Speaker()
     ears = Listener(speaker)
     emit("ready")
+    shown = 0.0
     for line in commands():
+        if speaker.was_speaking and time.time() - shown > 0.05:
+            shown = time.time()
+            emit("out", v=round(speaker.level, 4))
         now = speaker.speaking()
         if now != speaker.was_speaking:
             speaker.was_speaking = now
@@ -390,9 +468,17 @@ def main():
                 speaker.voice = int(c["voice"])
             if "speed" in c:
                 speaker.speed = float(c["speed"])
-            if cmd == "listen":
+            if "speaker" in c:
+                speaker.use(c["speaker"])
+            if cmd == "devices":
+                if ears.stream is None and speaker.stream is None:
+                    sd._terminate()  # pick up anything plugged in since the last look
+                    sd._initialize()
+                i, o = devices("input"), devices("output")
+                emit("devices", inputs=i[0], outputs=o[0], input=i[1], output=o[1])
+            elif cmd == "listen":
                 speaker.load()
-                ears.start()
+                ears.start(c.get("mic", ""))
                 emit("listening")
             elif cmd == "deafen":
                 ears.stop()

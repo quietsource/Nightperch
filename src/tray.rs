@@ -124,12 +124,13 @@ unsafe fn icon_data(w: HWND) -> NOTIFYICONDATAW {
 }
 unsafe fn add_icon(w: HWND) {
     let mut d = icon_data(w);
-    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    // no hover tooltip: Windows can leave one stranded on the desktop, even after the app has gone
+    d.uFlags = NIF_MESSAGE | NIF_ICON;
     d.uCallbackMessage = TRAY;
     // resource 1 is the app icon compiled into the executable
     d.hIcon = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as *const u16, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0) as HICON;
     if d.hIcon.is_null() { d.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION); }
-    put(&mut d.szTip, "Nightperch");
+
     ICON_UP.store(Shell_NotifyIconW(NIM_ADD, &d) != 0, Ordering::SeqCst);
 }
 

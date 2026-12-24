@@ -106,10 +106,16 @@ impl App {
             Screen::Connect => self.connect_view(),
             Screen::Memory => self.memory_view(),
             Screen::Settings => self.settings_view(),
+            Screen::Live => self.live_view(),
         };
         let body = container(body).padding(Padding { top: slide, ..Padding::ZERO }).width(Length::Fill).height(Length::Fill);
         theme::set_fade(1.0);
         let grad = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI)).add_stop(0.0, hex(0x171A21)).add_stop(1.0, hex(0x0F1216));
+        // a conversation has the window to itself
+        let live = self.screen == Screen::Live;
+        let side_t = if live { 0.0 } else { side_t };
+        let sidebar: El<'_> = if live { gap(0.0, 0.0) } else { sidebar.into() };
+        let top: El<'_> = if live { self.live_header() } else { top };
         let main = container(column![top, body]).width(Length::Fill).height(Length::Fill);
         let hair = container(space()).width(1).height(Length::Fill).style(|_| container::Style { background: Some(Background::Color(alpha(Color::WHITE, 0.05))), ..Default::default() });
         let rad = 0.0_f32;
@@ -127,6 +133,8 @@ impl App {
             layers.push(container(t).center_x(Length::Fill).align_y(iced::alignment::Vertical::Bottom).padding(Padding { bottom: 40.0 - 14.0 * (1.0 - a), ..Padding::ZERO }).width(Length::Fill).height(Length::Fill).into());
         }
         if !self.maximized { layers.push(self.resize_edges()); }
+        if let Some(s) = self.setup_layer() { layers.push(s); }
+        if let Some(p) = self.picker_layer() { layers.push(p); }
         if let Some(d) = self.dialog_layer() { layers.push(d); }
         if let Some(m) = self.menu_layer() { layers.push(m); }
         // anything with no menu of its own gets the general one
@@ -323,14 +331,18 @@ impl App {
         let mut r = row![].spacing(8).align_y(Alignment::Center);
         if show_toggle { r = r.push(self.icon_btn("tb-toggle", "panel", Some(Msg::ToggleSidebar), MUTED)); }
         r = r.push(crumbs).push(fill());
+        let ctls = self.window_controls();
+        // same inset and height as the sidebar's header row, so the two line up
+        let left = mouse_area(container(container(r).center_y(33).width(Length::Fill)).padding(Padding { top: 12.0, right: 8.0, bottom: 0.0, left: 12.0 }).width(Length::Fill).height(45)).on_press(Msg::WinDrag).on_double_click(Msg::WinMax);
+        row![left, ctls].align_y(Alignment::Start).width(Length::Fill).into()
+    }
+
+    pub(crate) fn window_controls(&self) -> El<'_> {
         let ctl = |key: &str, ic: &'static str, msg: Msg, danger: bool| {
             let glyph = container(icon(ic, 10.0, hex(0xC3CAD9))).width(46).height(34).center_x(46).center_y(34);
             self.tap(key, glyph, Some(msg), Look { base: alpha(Color::WHITE, 0.0), hover: if danger { hex(0xE81123) } else { alpha(Color::WHITE, 0.09) }, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 0.0, pad: pad(0.0, 0.0), width: Length::Shrink })
         };
-        let ctls = row![ctl("w-min", "win-min", Msg::WinMin, false), ctl("w-max", if self.maximized { "win-restore" } else { "win-max" }, Msg::WinMax, false), ctl("w-close", "win-close", Msg::CloseRequested, true)];
-        // same inset and height as the sidebar's header row, so the two line up
-        let left = mouse_area(container(container(r).center_y(33).width(Length::Fill)).padding(Padding { top: 12.0, right: 8.0, bottom: 0.0, left: 12.0 }).width(Length::Fill).height(45)).on_press(Msg::WinDrag).on_double_click(Msg::WinMax);
-        row![left, ctls].align_y(Alignment::Start).width(Length::Fill).into()
+        row![ctl("w-min", "win-min", Msg::WinMin, false), ctl("w-max", if self.maximized { "win-restore" } else { "win-max" }, Msg::WinMax, false), ctl("w-close", "win-close", Msg::CloseRequested, true)].into()
     }
 
     // ------------------------------------------------------------------ chat
@@ -338,6 +350,35 @@ impl App {
     fn model_loading_strip(&self) -> Option<El<'_>> {
         let name = match &self.server { Server::Starting(m) => Some(crate::hf::pretty(m).0), _ => self.eng_loading.as_ref().map(|m| self.eng_name(m)) }?;
         Some(container(row![self.spinner(26.0), column![txt(format!("Loading {}{}", short(&name, 40), self.dots()), 13.5, TEXT), txt("Moving the model onto your GPU. Your message sends as soon as it is ready.", 12.0, FAINT)].spacing(2)].spacing(12).align_y(Alignment::Center)).padding(pad(8.0, 18.0)).width(Length::Fill).center_x(Length::Fill).into())
+    }
+
+    /// The reply as it is being written.
+    pub(crate) fn streaming_reply<'a>(&'a self, l: &'a crate::app::Live) -> Column<'a, Msg> {
+            let (t2, vis) = crate::llm::split_think(&l.text);
+            let think_all = if l.think.is_empty() { t2 } else if t2.is_empty() { l.think.clone() } else { format!("{}\n{}", l.think, t2) };
+            let mut b: Column<'_, Msg> = column![].spacing(8);
+            if !think_all.is_empty() {
+                let answering = !vis.is_empty();
+                let flipped = self.expanded.contains(&-1);
+                let open = if answering { flipped } else { !flipped };
+                let secs = l.think_t0.map(|t| (l.think_end.unwrap_or_else(Instant::now) - t).as_secs_f32()).unwrap_or(0.0);
+                let label = if answering { format!("Thought for {}", fmt_secs(secs)) } else { format!("Thinking{}", self.dots()) };
+                b = b.push(self.think_header("think-live", -1, open, &label));
+                if open { let n = think_all.chars().count(); let tail: String = if n > 8000 { format!("…{}", think_all.chars().skip(n - 8000).collect::<String>()) } else { think_all.clone() }; b = b.push(self.think_body(tail, true)); }
+            }
+            if !l.items.is_empty() {
+                b = b.push(iced::widget::markdown::view(&l.items, iced::widget::markdown::Settings::with_text_size(16.0, &theme::theme())).map(Msg::Link));
+            } else if think_all.is_empty() && l.calls.is_empty() {
+                let status = match self.prefill { Some((d, t, c)) if t > 0 && d < t => { let skipped = if c > 0 { format!(" · {} cached", fmt_n(c as usize)) } else { String::new() }; format!("Reading prompt {:.0}%{skipped}{}", (d as f32 / t as f32 * 100.0).min(100.0), self.dots()) } _ => format!("Working{}", self.dots()) };
+                b = b.push(txt(status, 14.0, MUTED));
+            }
+            let mut counts = self.in_flight.iter();
+            for (i, c) in l.calls.iter().enumerate() {
+                let changes = matches!(c.name.as_str(), "write_file" | "edit_file").then(|| counts.next()).flatten().map(|d| self.diff_chip(d.0, d.1, 12.5));
+                b = b.push(crate::livecall::card(c, changes, (i + 1 == l.calls.len() && !c.closed).then(|| self.spinner(13.0))));
+            }
+            if let Some((p, c)) = self.cache_last.filter(|(p, _)| *p > 0 && l.first.is_some()) { b = b.push(txt(cache_line(p, c), 12.0, FAINT)); }
+            b
     }
 
     pub fn chat(&self) -> El<'_> {
@@ -401,7 +442,7 @@ impl App {
 
     fn pop_label<'a>(&self, t: &str) -> El<'a> { container(txt(t.to_uppercase(), 10.5, FAINT)).padding(pad(6.0, 8.0)).into() }
 
-    fn model_panel(&self) -> El<'_> {
+    pub(crate) fn model_panel(&self) -> El<'_> {
         let active = self.cfg_key();
         let mut list: Column<'_, Msg> = column![].spacing(2);
         if self.installed.is_empty() && self.eng_models.is_empty() && self.settings.endpoints.iter().all(|e| e.models.is_empty()) {
@@ -464,33 +505,7 @@ impl App {
             col = col.push(container(self.btn("showearlier", Some("up"), &format!("Show {skip} earlier messages"), Some(Msg::ShowEarlier), Look::tonal().w(Length::Shrink).p(pad(7.0, 16.0)), MUTED)).center_x(Length::Fill));
         }
         for m in vis_msgs.into_iter().skip(skip) { col = col.push(self.message(m)); }
-        if let Some(l) = &self.live {
-            let (t2, vis) = crate::llm::split_think(&l.text);
-            let think_all = if l.think.is_empty() { t2 } else if t2.is_empty() { l.think.clone() } else { format!("{}\n{}", l.think, t2) };
-            let mut b: Column<'_, Msg> = column![].spacing(8);
-            if !think_all.is_empty() {
-                let answering = !vis.is_empty();
-                let flipped = self.expanded.contains(&-1);
-                let open = if answering { flipped } else { !flipped };
-                let secs = l.think_t0.map(|t| (l.think_end.unwrap_or_else(Instant::now) - t).as_secs_f32()).unwrap_or(0.0);
-                let label = if answering { format!("Thought for {}", fmt_secs(secs)) } else { format!("Thinking{}", self.dots()) };
-                b = b.push(self.think_header("think-live", -1, open, &label));
-                if open { let n = think_all.chars().count(); let tail: String = if n > 8000 { format!("…{}", think_all.chars().skip(n - 8000).collect::<String>()) } else { think_all.clone() }; b = b.push(self.think_body(tail, true)); }
-            }
-            if !l.items.is_empty() {
-                b = b.push(iced::widget::markdown::view(&l.items, iced::widget::markdown::Settings::with_text_size(16.0, &theme::theme())).map(Msg::Link));
-            } else if think_all.is_empty() && l.calls.is_empty() {
-                let status = match self.prefill { Some((d, t, c)) if t > 0 && d < t => { let skipped = if c > 0 { format!(" · {} cached", fmt_n(c as usize)) } else { String::new() }; format!("Reading prompt {:.0}%{skipped}{}", (d as f32 / t as f32 * 100.0).min(100.0), self.dots()) } _ => format!("Working{}", self.dots()) };
-                b = b.push(txt(status, 14.0, MUTED));
-            }
-            let mut counts = self.in_flight.iter();
-            for (i, c) in l.calls.iter().enumerate() {
-                let changes = matches!(c.name.as_str(), "write_file" | "edit_file").then(|| counts.next()).flatten().map(|d| self.diff_chip(d.0, d.1, 12.5));
-                b = b.push(crate::livecall::card(c, changes, (i + 1 == l.calls.len() && !c.closed).then(|| self.spinner(13.0))));
-            }
-            if let Some((p, c)) = self.cache_last.filter(|(p, _)| *p > 0 && l.first.is_some()) { b = b.push(txt(cache_line(p, c), 12.0, FAINT)); }
-            col = col.push(b);
-        }
+        if let Some(l) = &self.live { col = col.push(self.streaming_reply(l)); }
         // the call stays in view while it waits for approval and while it runs
         let waiting = self.pending.as_ref().map(|c| (c, false)).or_else(|| self.running.as_ref().filter(|_| self.busy_tool.is_some()).map(|c| (c, true)));
         if let Some((c, running)) = waiting {
@@ -521,7 +536,7 @@ impl App {
     /// True while anything the user is waiting on is loading.
     pub fn loading_any(&self) -> bool { matches!(self.server, Server::Starting(_)) || self.eng_loading.is_some() || matches!(self.eng_state, EngState::Starting) || (self.eng_tab && self.eng_recs.is_empty() && self.eng.is_some()) || matches!(self.rt, RtState::Installing(_)) }
     pub fn dots(&self) -> String { let n = ((self.t0.elapsed().as_secs_f32() * 2.5) as usize) % 4; ".".repeat(n) }
-    fn message<'a>(&'a self, m: &'a crate::store::Msg) -> El<'a> {
+    pub(crate) fn message<'a>(&'a self, m: &'a crate::store::Msg) -> El<'a> {
         let hov = self.hmsg == Some(m.id) && self.live.is_none() && self.busy_tool.is_none();
         let hover_wrap = |c: El<'a>| -> El<'a> { mouse_area(c).on_enter(Msg::HoverMsg(m.id)).on_exit(Msg::UnhoverMsg(m.id)).into() };
         match m.role.as_str() {
@@ -694,7 +709,6 @@ impl App {
         if let Some(t) = self.todo_card() { stacked = stacked.push(t); }
         if let Some(m) = self.monitor_strip() { stacked = stacked.push(m); }
         if let Some(c) = &self.pending { stacked = stacked.push(self.approval_dock(c)); }
-        if self.talk.on { stacked = stacked.push(self.voice_strip()); }
         container(stacked.push(card)).padding(pad(10.0, 24.0)).center_x(Length::Fill).into()
     }
 
@@ -704,28 +718,11 @@ impl App {
         self.tap("web", icon("globe", 16.0, if on { PRIMARY } else { MUTED }), Some(Msg::TogglePerm("web")), look)
     }
 
-    /// Start or end a spoken conversation.
+    /// Open the live conversation screen.
     fn voice_button(&self) -> El<'_> {
         let on = self.talk.on;
         let look = Look { base: if on { alpha(PRIMARY, 0.18) } else { alpha(SURFACE3, 0.0) }, hover: SURFACE3, line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 999.0, pad: pad(9.0, 9.0), width: Length::Shrink };
         self.tap("mic", icon("mic", 16.0, if on { PRIMARY } else { MUTED }), Some(Msg::VoiceToggle), look)
-    }
-
-    /// The conversation's state, above the message box.
-    fn voice_strip(&self) -> El<'_> {
-        let t = &self.talk;
-        let (state, col, line) = if !t.ready { ("Getting ready", AMBER, String::new()) }
-            else if t.muted { ("Muted", MUTED, String::new()) }
-            else if t.hearing { ("Listening", TEAL, String::new()) }
-            else if t.speaking { ("Speaking", PRIMARY, t.said.clone()) }
-            else if self.working() { ("Thinking", AMBER, t.heard.clone()) }
-            else { ("Listening", TEAL, if t.heard.is_empty() { "Just start talking".into() } else { t.heard.clone() }) };
-        let size = 9.0 + t.level * 9.0;
-        let orb = container(container(space()).width(Length::Fixed(size)).height(Length::Fixed(size)).style(theme::card_plain(col, size / 2.0))).width(20).height(20).center_x(20).center_y(20);
-        let body = row![orb, bold(state, 13.0, col), txt(short(&line, 70), 12.5, MUTED), fill(),
-            self.btn("vmute", None, if t.muted { "Unmute" } else { "Mute" }, Some(Msg::VoiceMute), Look::tonal().p(pad(5.0, 12.0)), TEXT),
-            self.btn("vend", None, "End", Some(Msg::VoiceToggle), Look::tonal().p(pad(5.0, 12.0)), TEXT)].spacing(10).align_y(Alignment::Center);
-        container(body).padding(pad(6.0, 14.0)).width(Length::Fill).style(theme::floating(hex(0x181C23), 18.0)).into()
     }
 
     /// Green +added / red -removed line counts.

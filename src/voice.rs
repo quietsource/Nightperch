@@ -31,14 +31,24 @@ pub const VOICES: [(u8, &str, &str); 28] = [
 pub enum Event {
     Listening,
     Level(f32),
+    /// How loud the reply being spoken is right now.
+    Out(f32),
     /// The user started talking.
     Hearing,
     /// Whatever it was, it is over.
     Idle,
     Utterance(String),
+    /// the sentence so far, while it is still being said
+    Partial(String),
     /// The user talked over the reply.
     BargeIn,
     Speaking(bool),
+    /// The microphones and speakers there are, and which ones "Automatic" means.
+    Devices { inputs: Vec<String>, outputs: Vec<String>, input: String, output: String },
+    /// A device was opened (`true` = the microphone).
+    Using(bool, String),
+    /// Nothing at all is coming from the microphone.
+    Silent(bool),
     Progress(f32, String),
     Installed(Result<(), String>),
     Error(String),
@@ -61,6 +71,9 @@ pub fn subscription() -> iced::Subscription<Msg> { iced::Subscription::run(event
 pub fn home() -> PathBuf { data::home().join("voice") }
 
 pub fn installed() -> bool { std::fs::read_to_string(home().join("lock.installed")).is_ok_and(|s| s == LOCK) && home().join("installed").is_file() }
+
+/// Installed by an earlier version, so only the parts that changed need fetching.
+pub fn outdated() -> bool { !installed() && home().join("installed").is_file() }
 
 /// The bundled interpreter and package installer (they arrive with web search).
 fn python() -> Result<(PathBuf, PathBuf), String> {
@@ -116,11 +129,19 @@ fn parse(line: &str) -> Option<Event> {
     Some(match v["ev"].as_str()? {
         "listening" => Event::Listening,
         "level" => Event::Level(v["v"].as_f64().unwrap_or(0.0) as f32),
+        "out" => Event::Out(v["v"].as_f64().unwrap_or(0.0) as f32),
         "hearing" => Event::Hearing,
         "idle" => Event::Idle,
         "utterance" => Event::Utterance(s("text")),
+        "partial" => Event::Partial(s("text")),
         "barge_in" => Event::BargeIn,
         "speaking" => Event::Speaking(v["on"].as_bool().unwrap_or(false)),
+        "devices" => {
+            let list = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            Event::Devices { inputs: list("inputs"), outputs: list("outputs"), input: s("input"), output: s("output") }
+        }
+        "using" => Event::Using(s("kind") == "input", s("name")),
+        "silent" => Event::Silent(v["on"].as_bool().unwrap_or(false)),
         "error" | "fatal" => Event::Error(s("message")),
         _ => return None,
     })
@@ -156,12 +177,15 @@ pub fn stop() {
     if let Some((mut c, i)) = WORKING.lock().unwrap().take() { drop(i); let _ = c.kill(); let _ = c.wait(); }
 }
 
-pub fn listen(voice: u8, speed: f32) { send(json!({"cmd": "listen", "voice": voice, "speed": speed})); }
+/// `mic` and `speaker` are device names; empty lets the engine choose.
+pub fn listen(voice: u8, speed: f32, mic: &str, speaker: &str) { send(json!({"cmd": "listen", "voice": voice, "speed": speed, "mic": mic, "speaker": speaker})); }
+/// Ask what microphones and speakers there are (and switch speakers).
+pub fn devices(speaker: &str) { send(json!({"cmd": "devices", "speaker": speaker})); }
 pub fn say(text: &str) { send(json!({"cmd": "say", "text": text})); }
-pub fn sample(voice: u8, speed: f32) {
+pub fn sample(voice: u8, speed: f32, speaker: &str) {
     let name = VOICES.iter().find(|v| v.0 == voice).map(|v| v.1).unwrap_or("your assistant");
     send(json!({"cmd": "hush"}));
-    send(json!({"cmd": "say", "voice": voice, "speed": speed, "text": format!("Hi, I'm {name}. Here's how I sound when we talk. What would you like to do today?")}));
+    send(json!({"cmd": "say", "voice": voice, "speed": speed, "speaker": speaker, "text": format!("Hi, I'm {name}. Here's how I sound when we talk. What would you like to do today?")}));
 }
 
 /// The part of a reply worth saying aloud: no code, markup, links or symbols.
