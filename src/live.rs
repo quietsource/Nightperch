@@ -222,8 +222,9 @@ impl App {
         // what comes between is working notes: on screen, not read out
         if self.talk.opened && !(done && crate::tools::parse_calls(&vis).is_empty()) { return; }
         // tool calls are not for reading out
-        let mut end = vis.len();
-        for mark in ["<tool_call", "<|", "```tool"] { if let Some(i) = vis.find(mark) { end = end.min(i); } }
+        let vis = crate::calls::clean(&vis);
+        let mut end = crate::calls::prose_end(&vis);
+        if let Some(first) = crate::calls::find(&vis).first() { end = end.min(first.span.start); }
         if !done { if let Some(i) = vis[..end].rfind('<') { if end - i < 14 { end = i; } } }
         if vis.trim_start().starts_with('{') { return; }
         let cut = &vis[..end];

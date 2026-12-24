@@ -40,6 +40,29 @@ impl Lines {
     }
 }
 
+/// Calls a server has already pulled out of the reply, gathered as their pieces arrive.
+#[derive(Default)]
+pub struct Sorted(Vec<(u64, String, String)>);
+impl Sorted {
+    pub fn take(&mut self, delta: &Value) {
+        for c in delta["tool_calls"].as_array().into_iter().flatten() {
+            let i = c["index"].as_u64().unwrap_or(0);
+            if !self.0.iter().any(|x| x.0 == i) { self.0.push((i, String::new(), String::new())); }
+            let Some(x) = self.0.iter_mut().find(|x| x.0 == i) else { continue };
+            x.1.push_str(c["function"]["name"].as_str().unwrap_or(""));
+            x.2.push_str(c["function"]["arguments"].as_str().unwrap_or(""));
+        }
+    }
+    /// The same calls in the form the app reads, once the reply is complete.
+    pub fn written(&mut self) -> Option<String> {
+        let out: String = std::mem::take(&mut self.0).into_iter().filter(|c| !c.1.is_empty()).map(|(_, name, args)| {
+            let args: Value = serde_json::from_str(&args).unwrap_or_else(|_| json!(args));
+            format!("\n<tool_call>{}</tool_call>", json!({"name": name, "arguments": args}))
+        }).collect();
+        (!out.is_empty()).then_some(out)
+    }
+}
+
 /// Prompt-cache usage from any provider's reply: llama.cpp `timings`, OpenAI `usage`, Anthropic `usage`.
 pub fn cache_usage(v: &Value) -> Option<(u32, u32)> {
     let g = |x: &Value| x.as_u64().map(|n| n as u32);
@@ -66,23 +89,26 @@ pub fn stream(port: u16, msgs: Vec<ChatMsg>, sampling: Value) -> impl futures::S
             Err(e) => { let _ = out.send(LlmEvent::Error(format!("cannot reach model server: {e}"))).await; return; }
         };
         let mut lines = Lines::default();
+        let mut sorted = Sorted::default();
         let mut bytes = resp.bytes_stream();
         while let Some(chunk) = bytes.next().await {
             let Ok(chunk) = chunk else { let _ = out.send(LlmEvent::Error("stream interrupted".into())).await; return };
             for line in lines.push(&chunk) {
                 let Some(d) = line.strip_prefix("data:") else { continue };
                 let d = d.trim();
-                if d == "[DONE]" { let _ = out.send(LlmEvent::Done).await; return; }
+                if d == "[DONE]" { if let Some(c) = sorted.written() { let _ = out.send(LlmEvent::Token(c)).await; } let _ = out.send(LlmEvent::Done).await; return; }
                 if let Ok(v) = serde_json::from_str::<Value>(d) {
                     if v.get("error").is_some_and(|e| !e.is_null()) { let _ = out.send(LlmEvent::Error(format!("model server: {}", v["error"]["message"].as_str().or_else(|| v["error"].as_str()).unwrap_or("generation failed")))).await; return; }
                     if let Some((p, c)) = cache_usage(&v) { let _ = out.send(LlmEvent::Usage(p, c)).await; }
                     if v["prompt_progress"].is_object() { let g = |k: &str| v["prompt_progress"][k].as_u64().unwrap_or(0) as u32; let _ = out.send(LlmEvent::Prefill(g("processed"), g("total"), g("cache"))).await; }
                     let delta = &v["choices"][0]["delta"];
+                    sorted.take(delta);
                     if let Some(r) = delta["reasoning_content"].as_str() { if !r.is_empty() { let _ = out.send(LlmEvent::Reasoning(r.into())).await; } }
                     if let Some(t) = delta["content"].as_str() { if !t.is_empty() { let _ = out.send(LlmEvent::Token(t.into())).await; } }
                 }
             }
         }
+        if let Some(c) = sorted.written() { let _ = out.send(LlmEvent::Token(c)).await; }
         let _ = out.send(LlmEvent::Done).await;
     })
 }
@@ -98,7 +124,8 @@ pub async fn complete(port: u16, msgs: Vec<ChatMsg>, max_tokens: u32) -> Result<
 pub fn split_think(s: &str) -> (String, String) {
     let mut think = String::new();
     let mut vis = String::new();
-    let mut rest = s;
+    let own = s.replace("[THINK]", "<think>").replace("[/THINK]", "</think>").replace("<seed:think>", "<think>").replace("</seed:think>", "</think>");
+    let mut rest = own.as_str();
     loop {
         match rest.find("<think>") {
             None => { vis.push_str(rest); break; }
@@ -278,13 +305,14 @@ pub fn stream_remote(r: Remote, msgs: Vec<ChatMsg>, samp: Value) -> impl futures
         };
         let anth = r.ep.kind == "anthropic";
         let mut lines = Lines::default();
+        let mut sorted = Sorted::default();
         let mut bytes = resp.bytes_stream();
         while let Some(chunk) = bytes.next().await {
             let Ok(chunk) = chunk else { let _ = out.send(LlmEvent::Error("stream interrupted".into())).await; return };
             for line in lines.push(&chunk) {
                 let Some(d) = line.strip_prefix("data:") else { continue };
                 let d = d.trim();
-                if d == "[DONE]" { let _ = out.send(LlmEvent::Done).await; return; }
+                if d == "[DONE]" { if let Some(c) = sorted.written() { let _ = out.send(LlmEvent::Token(c)).await; } let _ = out.send(LlmEvent::Done).await; return; }
                 let Ok(v) = serde_json::from_str::<Value>(d) else { continue };
                 if let Some((p, c)) = cache_usage(&v) { let _ = out.send(LlmEvent::Usage(p, c)).await; }
                 if v["progress"]["type"] == "prefill" { let g = |k: &str| v["progress"][k].as_u64().unwrap_or(0) as u32; let _ = out.send(LlmEvent::Prefill(g("completed_tokens"), g("total_tokens"), g("cached_tokens"))).await; }
@@ -301,12 +329,14 @@ pub fn stream_remote(r: Remote, msgs: Vec<ChatMsg>, samp: Value) -> impl futures
                     }
                 } else {
                     let delta = &v["choices"][0]["delta"];
+                    sorted.take(delta);
                     for k in ["reasoning_content", "reasoning"] { if let Some(t) = delta[k].as_str() { if !t.is_empty() { let _ = out.send(LlmEvent::Reasoning(t.into())).await; } } }
                     if let Some(t) = delta["content"].as_str() { if !t.is_empty() { let _ = out.send(LlmEvent::Token(t.into())).await; } }
                     if let Some(m) = v["error"]["message"].as_str() { let _ = out.send(LlmEvent::Error(format!("{}: {m}", r.ep.name))).await; return; }
                 }
             }
         }
+        if let Some(c) = sorted.written() { let _ = out.send(LlmEvent::Token(c)).await; }
         let _ = out.send(LlmEvent::Done).await;
     })
 }

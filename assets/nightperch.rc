@@ -1,8 +1,8 @@
 1 ICON "nightperch.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,2,1,0
+PRODUCTVERSION 0,2,1,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -14,8 +14,8 @@ BEGIN
       VALUE "InternalName", "nightperch\0"
       VALUE "OriginalFilename", "Nightperch.exe\0"
       VALUE "LegalCopyright", "Copyright (c) quietsource\0"
-      VALUE "FileVersion", "0.2.0\0"
-      VALUE "ProductVersion", "0.2.0\0"
+      VALUE "FileVersion", "0.2.1\0"
+      VALUE "ProductVersion", "0.2.1\0"
     END
   END
   BLOCK "VarFileInfo"

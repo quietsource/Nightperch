@@ -178,141 +178,20 @@ fn escape_controls(raw: &str) -> String {
 }
 
 /// The first JSON value in `raw`, forgiving trailing junk and raw line breaks.
-fn parse_json(raw: &str) -> Result<Value, serde_json::Error> {
+pub(crate) fn parse_json(raw: &str) -> Result<Value, serde_json::Error> {
     let first = |s: &str| serde_json::Deserializer::from_str(s).into_iter::<Value>().next().unwrap_or_else(|| serde_json::from_str(s));
     first(raw).or_else(|e| first(&escape_controls(raw)).map_err(|_| e))
 }
 
-// ---- native call syntax ---------------------------------------------------------
-// Gemma-family models answer in the format they were trained on, whatever the prompt asks:
-// <|tool_call>call:web_search{query:<|"|>text<|"|>}<tool_call|>   (quotes are often plain ones)
-
-/// A call written in a model's own syntax, and where it sits in the reply.
-pub struct Native { pub name: String, pub args: Value, pub closed: bool, pub span: std::ops::Range<usize> }
-
-const QUOTE: &str = "<|\"|>";
-
-struct Loose<'a> { s: &'a str, i: usize }
-impl Loose<'_> {
-    fn rest(&self) -> &str { &self.s[self.i..] }
-    fn peek(&self) -> Option<char> { self.rest().chars().next() }
-    fn space(&mut self) { self.i = self.s.len() - self.rest().trim_start().len(); }
-    fn eat(&mut self, t: &str) -> bool { let ok = self.rest().starts_with(t); if ok { self.i += t.len(); } ok }
-
-    /// A string in either kind of quotes; the text so far if it has not been closed.
-    fn quoted(&mut self) -> Option<String> {
-        if self.eat(QUOTE) {
-            let end = self.rest().find(QUOTE);
-            let out = self.rest()[..end.unwrap_or(self.rest().len())].to_string();
-            self.i += out.len() + if end.is_some() { QUOTE.len() } else { 0 };
-            return Some(out);
-        }
-        if !self.eat("\"") { return None; }
-        let mut out = String::new();
-        while let Some(c) = self.peek() {
-            self.i += c.len_utf8();
-            match c {
-                // as elsewhere, a quote only ends the string when what follows can follow one
-                '"' => {
-                    if matches!(self.rest().trim_start().chars().next(), None | Some(',' | '}' | ']' | ':')) { break; }
-                    out.push('"');
-                }
-                '\\' => {
-                    let Some(e) = self.peek() else { break };
-                    self.i += e.len_utf8();
-                    match e { 'n' => out.push('\n'), 't' => out.push('\t'), 'r' => {} '"' | '\\' | '/' => out.push(e), other => { out.push('\\'); out.push(other); } }
-                }
-                c => out.push(c),
-            }
-        }
-        Some(out)
-    }
-
-    /// The next value, and whether it was finished.
-    fn value(&mut self, depth: u8) -> (Value, bool) {
-        self.space();
-        match self.peek() {
-            None => (Value::Null, false),
-            Some(open @ ('{' | '[')) if depth < 12 => {
-                self.i += 1;
-                let (mut map, mut list) = (serde_json::Map::new(), vec![]);
-                let closed = loop {
-                    self.space();
-                    if self.eat(",") { continue; }
-                    if self.eat(if open == '{' { "}" } else { "]" }) { break true; }
-                    if self.peek().is_none() { break false; }
-                    let at = self.i;
-                    if open == '{' {
-                        let key = self.quoted().unwrap_or_else(|| {
-                            let k = self.rest().split([':', ',', '}']).next().unwrap_or("").to_string();
-                            self.i += k.len();
-                            k.trim().to_string()
-                        });
-                        self.space();
-                        if !self.eat(":") { break false; }
-                        let (v, done) = self.value(depth + 1);
-                        map.insert(key, v);
-                        if !done { break false; }
-                    } else {
-                        let (v, done) = self.value(depth + 1);
-                        list.push(v);
-                        if !done { break false; }
-                    }
-                    if self.i == at { break false; }
-                };
-                (if open == '{' { Value::Object(map) } else { Value::Array(list) }, closed)
-            }
-            _ => {
-                if let Some(t) = self.quoted() {
-                    let done = self.s[..self.i].ends_with('"') || self.s[..self.i].ends_with(QUOTE);
-                    return (Value::String(t), done);
-                }
-                let word = self.rest().split([',', '}', ']', '\n']).next().unwrap_or("").to_string();
-                self.i += word.len();
-                let word = word.trim();
-                (serde_json::from_str(word).unwrap_or_else(|_| Value::String(word.to_string())), self.peek().is_some())
-            }
-        }
-    }
-}
-
-/// Calls in native syntax. The tag, or else a known tool name at the start of a line, marks one.
-pub fn native_calls(text: &str) -> Vec<Native> {
-    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?:<\|tool_call>\s*call:(?:\w+:)?([\w.\-]+)|(?m:^)[ \t]*call:({}|mcp__\w+))\s*\{{", KNOWN.join("|"))).unwrap());
-    let (mut out, mut from) = (vec![], 0);
-    while let Some(c) = HEAD.captures_at(text, from) {
-        let head = c.get(0).unwrap();
-        let name = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str().to_string()).unwrap_or_default();
-        let mut p = Loose { s: text, i: head.end() - 1 };
-        let (args, closed) = p.value(0);
-        let mut end = if closed { p.i } else { text.len() };
-        let after = text[end..].trim_start();
-        if after.starts_with("<tool_call|>") { end = text.len() - after.len() + "<tool_call|>".len(); }
-        out.push(Native { name, args, closed, span: head.start()..end });
-        from = end.max(head.end());
-        if from >= text.len() { break; }
-    }
-    out
-}
-
-/// The text without its native calls, or anything the model went on to make up as their results.
-fn strip_native(text: &str) -> String {
-    let text = text.split("<|tool_response>").next().unwrap_or(text);
-    let (mut out, mut at) = (String::new(), 0);
-    for n in native_calls(text) { out.push_str(&text[at..n.span.start]); at = n.span.end; }
-    out.push_str(&text[at..]);
-    out
-}
-
 pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
-    let text = text.split("<|tool_response>").next().unwrap_or(text);
+    let text = crate::calls::clean(text);
     // the model's own wrapper around the plain JSON form
-    let text = &text.replace("<|tool_call>call{", "<tool_call>{").replace("<|tool_call>{", "<tool_call>{");
-    let text = if text.contains("<tool_call>{") { text.replace("}<tool_call|>", "}</tool_call>") } else { text.to_string() };
+    let text = text.replace("<|tool_call>call{", "<tool_call>{").replace("<|tool_call>{", "<tool_call>{");
+    let text = if text.contains("<tool_call>{") { text.replace("}<tool_call|>", "}</tool_call>") } else { text };
     let text = text.as_str();
-    let native = native_calls(text);
-    if !native.is_empty() {
-        return native.into_iter().map(|n| if n.closed { Ok(ToolCall { name: n.name, args: n.args }) } else { Err("the tool call was cut off before it was finished, so nothing was run. Send it again.".to_string()) }).collect();
+    let own = crate::calls::find(text);
+    if !own.is_empty() {
+        return own.into_iter().map(|n| if n.closed { Ok(ToolCall { name: n.name, args: n.args }) } else { Err("the tool call was cut off before it was finished, so nothing was run. Send it again.".to_string()) }).collect();
     }
     let mut out = vec![];
     for c in CALL.captures_iter(text) {
@@ -356,7 +235,7 @@ pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
     out
 }
 
-const KNOWN: &[&str] = &["open_app", "close_app", "window", "system", "browser_close", "todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_back", "browser_tab", "browser_eval", "look", "list_windows", "open_app", "click", "type_text", "press_keys", "scroll", "drag", "do_steps", "focus_window", "point", "wait"];
+pub(crate) const KNOWN: &[&str] = &["open_app", "close_app", "window", "system", "browser_close", "todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_back", "browser_tab", "browser_eval", "look", "list_windows", "open_app", "click", "type_text", "press_keys", "scroll", "drag", "do_steps", "focus_window", "point", "wait"];
 
 /// Small models often drop the <tool_call> wrapper: accept `tool_name {json}` lines and bare
 /// `{"name":..,"arguments":..}` objects (also inside code fences), for known tool names only.
@@ -437,10 +316,14 @@ pub fn repair_args(raw: &str) -> Option<Value> {
 pub fn strip_calls(text: &str) -> String {
     static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?m)^[\s`>*-]*(?:{}|mcp__\w+)\s*[:(]?\s*\{{.*$", KNOWN.join("|"))).unwrap());
     static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)```(?:json)?\s*\{\s*"name".*?```"#).unwrap());
-    let text = &strip_native(text);
+    let mut kept = crate::calls::clean(text);
+    for n in crate::calls::find(&kept).iter().rev() { if n.span.end <= kept.len() { kept.replace_range(n.span.clone(), ""); } }
+    // the ordinary wrapped form first, while its tags are still there to find it by
+    let kept = CALL.replace_all(&kept, "");
+    let text = &crate::calls::strip_wrappers(&kept);
     // nearly every message has no braces at all: skip the work
-    if !text.contains('{') && !text.contains("<tool_call>") { return text.trim().to_string(); }
-    let t = CALL.replace_all(text, "");
+    if !text.contains('{') { return text.trim().to_string(); }
+    let t = text.as_str();
     let t = LINE.replace_all(&t, "");
     FENCE.replace_all(&t, "").trim().to_string()
 }
