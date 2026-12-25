@@ -14,6 +14,7 @@ pub enum Act {
     Rewind(i64),
     Details(i64), Verify(i64),
     Flight,
+    HubInput(String), HubSave, HubChecked(String, Result<String, bool>), HubRemove,
     Jobs(bool), JobText(String), JobAdd, JobToggle(String), JobDelete(String), JobRun(String), Tick,
 }
 
@@ -24,6 +25,10 @@ pub struct Features {
     open: HashSet<i64>,
     pub jobs: Vec<Job>,
     pub jobs_open: bool,
+    /// the Hugging Face token being typed, and what became of saving it
+    pub hub_input: String,
+    pub hub_note: Option<String>,
+    pub hub_busy: bool,
     job_text: String,
     /// the reply in progress was started by a schedule: nobody is there to approve anything
     pub unattended: bool,
@@ -190,6 +195,26 @@ impl App {
         }
     }
 
+    /// Give the engine the token that is stored now (or none).
+    pub(crate) fn engine_token_task(&self) -> Task<Msg> {
+        let Some(h) = self.eng.clone() else { return Task::none() };
+        Task::perform(async move { crate::engine::set_hub_token(&h, crate::hftoken::get()).await }, Msg::EngNoop)
+    }
+
+    /// The token's place in Settings.
+    pub(crate) fn hub_settings(&self) -> El<'_> {
+        let saved = crate::hftoken::get().is_some();
+        let account = self.store.kv_get("hf_account").unwrap_or_default();
+        let status = match (saved, account.is_empty()) { (true, false) => format!("Signed in as {account}."), (true, true) => "A token is saved.".into(), _ => "No token saved.".into() };
+        let field = crate::menu::ctx(crate::menu::Target::Field(crate::menu::Field { value: self.feat.hub_input.clone(), secret: true, set: std::sync::Arc::new(|t| Msg::Feat(Act::HubInput(t))) }),
+            text_input("hf_…", &self.feat.hub_input).on_input(|t| Msg::Feat(Act::HubInput(t))).on_submit(Msg::Feat(Act::HubSave)).secure(true).padding(pad(10.0, 14.0)).size(14).style(theme::input_style));
+        let mut actions = row![container(field).width(Length::Fill), self.btn("hf-save", None, "Save", Some(Msg::Feat(Act::HubSave)), Look::primary().p(pad(9.0, 18.0)), ON_PRIMARY)].spacing(10).align_y(Alignment::Center);
+        if saved { actions = actions.push(self.btn("hf-remove", None, "Remove", Some(Msg::Feat(Act::HubRemove)), Look::tonal().p(pad(9.0, 16.0)), TEXT)); }
+        let mut col = column![txt("An access token opens gated and private models and raises Hugging Face's request limits. Make one with read access at huggingface.co/settings/tokens. It is stored encrypted and sent only to Hugging Face.", 12.0, FAINT), actions, txt(status, 12.5, MUTED)].spacing(10);
+        if let Some(n) = &self.feat.hub_note { col = col.push(txt(n.clone(), 12.5, AMBER)); }
+        col.into()
+    }
+
     pub(crate) fn feat_act(&mut self, a: Act) -> Task<Msg> {
         match a {
             Act::Rewind(turn) => {
@@ -214,6 +239,30 @@ impl App {
                 Some(source) => { self.rich.want(&source); self.rich.viewing = Some(crate::mermaid::key(&source)); }
                 None => self.toast("Nothing has been done with tools in this chat yet.", true),
             },
+            Act::HubInput(t) => { self.feat.hub_input = t; self.feat.hub_note = None; }
+            Act::HubSave => {
+                let token = self.feat.hub_input.trim().to_string();
+                if token.is_empty() || self.feat.hub_busy { return Task::none(); }
+                self.feat.hub_busy = true;
+                self.feat.hub_note = Some("Checking with Hugging Face…".into());
+                return Task::perform(crate::hftoken::account(token.clone()), move |r| Msg::Feat(Act::HubChecked(token.clone(), r)));
+            }
+            Act::HubChecked(token, found) => {
+                self.feat.hub_busy = false;
+                if found == Err(true) { self.feat.hub_note = Some("Hugging Face does not accept that token, so it was not saved.".into()); return Task::none(); }
+                if let Err(e) = crate::hftoken::set(Some(&token)) { self.feat.hub_note = Some(format!("It could not be saved: {e}")); return Task::none(); }
+                self.feat.hub_input.clear();
+                let account = found.clone().unwrap_or_default();
+                self.store.kv_set("hf_account", &account);
+                self.feat.hub_note = found.is_err().then(|| "Saved. Hugging Face could not be reached to check it.".into());
+                return self.engine_token_task();
+            }
+            Act::HubRemove => {
+                if let Err(e) = crate::hftoken::set(None) { self.feat.hub_note = Some(format!("It could not be removed: {e}")); return Task::none(); }
+                self.store.kv_set("hf_account", "");
+                self.feat.hub_note = None;
+                return self.engine_token_task();
+            }
             Act::Jobs(open) => self.feat.jobs_open = open,
             Act::JobText(t) => self.feat.job_text = t,
             Act::JobAdd => { let t = self.feat.job_text.clone(); if self.add_job(&t) { self.feat.job_text.clear(); } }

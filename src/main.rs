@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-mod anim; mod app; mod art; mod cfg; mod gguf; mod browser; mod calls; mod chat; mod contain; mod data; mod dump; mod engine; mod guard; mod monitor; mod hf; mod icons; mod live; mod livecall; mod liveui; mod llm; mod mcp; mod memory; mod menu; mod neural; mod overlay; mod pc; mod runtime; mod search; mod skills; mod slash; mod attach; mod squeeze; mod store; mod theme; mod tools; mod tray; mod ui; mod ui2; mod ui3; mod voice; mod update; mod update_ui; mod a2ui; mod blocks; mod mermaid; mod rich; mod feat; mod flight; mod receipts; mod rewind; mod schedule;
+mod anim; mod app; mod art; mod cfg; mod gguf; mod browser; mod calls; mod chat; mod contain; mod data; mod dump; mod engine; mod guard; mod monitor; mod hf; mod icons; mod live; mod livecall; mod liveui; mod llm; mod mcp; mod memory; mod menu; mod neural; mod overlay; mod pc; mod runtime; mod search; mod skills; mod slash; mod attach; mod squeeze; mod store; mod theme; mod tools; mod tray; mod ui; mod ui2; mod ui3; mod voice; mod update; mod update_ui; mod a2ui; mod blocks; mod mermaid; mod rich; mod feat; mod flight; mod receipts; mod fetch; mod hftoken; mod rewind; mod schedule;
 
 use app::{App, Msg};
 use iced::{window, Size, Task};

@@ -1318,8 +1318,7 @@ impl App {
                     d.cancel.store(true, Ordering::Relaxed);
                     if let Some(h) = d.handle.take() { h.abort(); }
                     d.err = Some("Cancelled".into()); d.paused = false; d.speed = 0.0;
-                    let dir = hf::dest_dir(&d.repo);
-                    for (f, _) in &d.files { let n = f.rsplit('/').next().unwrap_or(f); let _ = std::fs::remove_file(dir.join(format!("{n}.part"))); }
+                    hf::discard(&d.repo, &d.files);
                 }
                 self.save_downloads();
             }
@@ -1337,7 +1336,7 @@ impl App {
             Msg::EngTab(b) => { self.eng_tab = b; if b { self.screen = Screen::Models; return self.engine_poll_task(); } }
             Msg::EngStart => { self.eng_state = EngState::Starting; return Self::engine_task(); }
             Msg::EngStarted(r) => match r {
-                Ok((h, hw)) => { self.eng_warm = 20; self.eng = Some(h); self.eng_hw = Some(hw); self.eng_state = EngState::Ready; return Task::batch([self.engine_catalog_task(), self.engine_poll_task()]); }
+                Ok((h, hw)) => { self.eng_warm = 20; self.eng = Some(h); self.eng_hw = Some(hw); self.eng_state = EngState::Ready; return Task::batch([self.engine_token_task(), self.engine_catalog_task(), self.engine_poll_task()]); }
                 Err(e) => self.eng_state = EngState::Failed(e),
             },
             Msg::EngCatalog(r) => { self.eng_cataloging = false; match r {

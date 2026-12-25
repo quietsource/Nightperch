@@ -1,11 +1,10 @@
 //! Hugging Face browser + resumable downloader with quantization picking.
 use crate::data;
-use futures::{SinkExt, StreamExt};
+use futures::SinkExt;
 use regex::Regex;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-use tokio::io::AsyncWriteExt;
+use std::sync::{atomic::AtomicBool, Arc};
 
 #[derive(Clone, Debug)]
 pub struct HfModel { pub id: String, pub downloads: u64, pub likes: u64, pub updated: String, pub tags: Vec<String> }
@@ -39,7 +38,7 @@ pub async fn search(query: String) -> Result<Vec<HfModel>, String> {
         if !query.trim().is_empty() { q.append_pair("search", query.trim()); }
         q.append_pair("filter", "gguf").append_pair("sort", "downloads").append_pair("direction", "-1").append_pair("limit", "30");
     }
-    let v: Value = reqwest::Client::new().get(url).header("User-Agent", "Nightperch/0.1").send().await.map_err(|e| e.to_string())?
+    let v: Value = crate::hftoken::authorize(reqwest::Client::new().get(url)).header("User-Agent", "Nightperch/0.1").send().await.map_err(|e| e.to_string())?.error_for_status().map_err(refused)?
         .json().await.map_err(|e| e.to_string())?;
     Ok(v.as_array().cloned().unwrap_or_default().iter().map(|m| HfModel {
         id: m["id"].as_str().unwrap_or("").into(),
@@ -71,7 +70,7 @@ pub async fn missing_projectors() -> Result<Vec<(String, String, u64)>, String> 
     let mut out = vec![];
     for repo in repos {
         let url = format!("https://huggingface.co/api/models/{repo}?blobs=true");
-        let r = reqwest::Client::new().get(url).header("User-Agent", "Nightperch/0.2").send().await.map_err(|e| e.to_string())?;
+        let r = crate::hftoken::authorize(reqwest::Client::new().get(url)).header("User-Agent", "Nightperch/0.2").send().await.map_err(|e| e.to_string())?;
         // a folder that is not a repository after all
         if r.status().is_client_error() { continue; }
         let v: Value = r.json().await.map_err(|e| e.to_string())?;
@@ -92,7 +91,7 @@ fn repo_of(model: &std::path::Path) -> Option<String> {
 
 pub async fn detail(id: String) -> Result<Detail, String> {
     let url = format!("https://huggingface.co/api/models/{id}?blobs=true");
-    let v: Value = reqwest::Client::new().get(url).header("User-Agent", "Nightperch/0.1").send().await.map_err(|e| e.to_string())?
+    let v: Value = crate::hftoken::authorize(reqwest::Client::new().get(url)).header("User-Agent", "Nightperch/0.1").send().await.map_err(|e| e.to_string())?.error_for_status().map_err(refused)?
         .json().await.map_err(|e| e.to_string())?;
     let mut by: std::collections::BTreeMap<String, Variant> = Default::default();
     let projector = projector_in(&v);
@@ -161,10 +160,27 @@ pub fn short_num(n: u64) -> String {
 #[derive(Clone, Debug)]
 pub enum DlEvent { Progress { done: u64, total: u64 }, Done(PathBuf), Error(String) }
 
+/// Hugging Face's refusals, said in a way that says what to do.
+fn refused(e: reqwest::Error) -> String {
+    match e.status().map(|s| s.as_u16()) {
+        Some(401 | 403) => "Hugging Face refused the request. Check the token in Settings.".into(),
+        Some(429) => "Hugging Face is limiting requests. Wait a little, or add a token in Settings to raise the limit.".into(),
+        _ => e.to_string(),
+    }
+}
+
+fn file_name(f: &str) -> &str { f.rsplit('/').next().unwrap_or(f) }
+
 /// Bytes of a model's files already on disk, finished or partial.
 pub fn on_disk(repo: &str, files: &[(String, u64)]) -> u64 {
     let dir = dest_dir(repo);
-    files.iter().map(|(f, _)| { let n = f.rsplit('/').next().unwrap_or(f); std::fs::metadata(dir.join(n)).or_else(|_| std::fs::metadata(dir.join(format!("{n}.part")))).map(|m| m.len()).unwrap_or(0) }).sum()
+    files.iter().map(|(f, _)| { let p = dir.join(file_name(f)); std::fs::metadata(&p).map(|m| m.len()).unwrap_or_else(|_| crate::fetch::downloaded(&p)) }).sum()
+}
+
+/// Remove what a cancelled download left unfinished.
+pub fn discard(repo: &str, files: &[(String, u64)]) {
+    let dir = dest_dir(repo);
+    for (f, _) in files { crate::fetch::discard(&dir.join(file_name(f))); }
 }
 
 pub fn dest_dir(repo: &str) -> PathBuf {
@@ -184,49 +200,27 @@ pub fn download(repo: String, files: Vec<(String, u64)>, cancel: Arc<AtomicBool>
         let total: u64 = files.iter().map(|f| f.1).sum();
         let mut done_prev: u64 = 0;
         let dir = dest_dir(&repo);
-        let client = crate::llm::http();
+        let token = crate::hftoken::get();
         let mut first: Option<PathBuf> = None;
         for (file, size) in &files {
-            let name = file.rsplit('/').next().unwrap().to_string();
+            let name = file_name(file).to_string();
             let final_p = dir.join(&name);
             if first.is_none() { first = Some(final_p.clone()); }
             if final_p.exists() && std::fs::metadata(&final_p).map(|m| m.len()).unwrap_or(0) == *size && *size > 0 { done_prev += size; continue; }
-            let part = dir.join(format!("{name}.part"));
-            let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
             let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
-            let mut req = client.get(&url).header("User-Agent", "Nightperch/0.1");
-            if have > 0 && have == *size { if let Err(e) = tokio::fs::rename(&part, &final_p).await { let _ = out.send(DlEvent::Error(e.to_string())).await; return; } done_prev += have; continue; }
-            let have = if *size > 0 && have > *size { 0 } else { have };
-            if have > 0 { req = req.header("Range", format!("bytes={have}-")); }
-            let resp = match req.send().await { Ok(r) => r, Err(e) => { let _ = out.send(DlEvent::Error(e.to_string())).await; return; } };
-            let status = resp.status();
-            if !status.is_success() { let _ = out.send(DlEvent::Error(format!("HTTP {status} for {name}"))).await; return; }
-            let resumed = status.as_u16() == 206;
-            let mut f = match tokio::fs::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&part).await {
-                Ok(f) => f, Err(e) => { let _ = out.send(DlEvent::Error(e.to_string())).await; return; }
-            };
-            let mut got: u64 = if resumed { have } else { 0 };
-            let mut stream = resp.bytes_stream();
-            let mut last = std::time::Instant::now();
-            loop {
-                // a connection that goes quiet is reported instead of hanging for ever
-                let next = match tokio::time::timeout(std::time::Duration::from_secs(90), stream.next()).await { Ok(n) => n, Err(_) => { let _ = out.send(DlEvent::Error("the download stalled; start it again to continue".into())).await; return; } };
-                let Some(chunk) = next else { break };
-                if cancel.load(Ordering::Relaxed) { let _ = out.send(DlEvent::Error("cancelled".into())).await; return; }
-                let chunk = match chunk { Ok(c) => c, Err(e) => { let _ = out.send(DlEvent::Error(e.to_string())).await; return; } };
-                if let Err(e) = f.write_all(&chunk).await { let _ = out.send(DlEvent::Error(e.to_string())).await; return; }
-                got += chunk.len() as u64;
-                if last.elapsed().as_millis() > 100 {
-                    last = std::time::Instant::now();
-                    let _ = out.send(DlEvent::Progress { done: done_prev + got, total }).await;
-                }
+            let mut told = out.clone();
+            // a full channel drops a progress report, never the download
+            let mut progress = move |got: u64| { let _ = told.try_send(DlEvent::Progress { done: done_prev + got, total }); };
+            if let Err(e) = crate::fetch::file(&url, token.as_deref(), *size, &final_p, &cancel, &mut progress).await {
+                let e = match (e.starts_with("access refused"), token.is_some()) {
+                    (true, false) => format!("{repo} is gated or private. Accept its terms on huggingface.co, then add your token in Settings."),
+                    (true, true) => format!("Your token has no access to {repo}. Accept its terms on huggingface.co with the same account."),
+                    _ => format!("{name}: {e}"),
+                };
+                let _ = out.send(DlEvent::Error(e)).await;
+                return;
             }
-            if let Err(e) = f.flush().await { let _ = out.send(DlEvent::Error(e.to_string())).await; return; }
-            drop(f);
-            // a connection closed early must not pass for a finished model
-            if *size > 0 && got != *size { let _ = out.send(DlEvent::Error(format!("{name} is incomplete ({} of {}); start it again to continue", human(got), human(*size)))).await; return; }
-            if let Err(e) = tokio::fs::rename(&part, &final_p).await { let _ = out.send(DlEvent::Error(e.to_string())).await; return; }
-            done_prev += got;
+            done_prev += std::fs::metadata(&final_p).map(|m| m.len()).unwrap_or(*size);
         }
         let _ = out.send(DlEvent::Progress { done: total, total }).await;
         let _ = out.send(DlEvent::Done(first.unwrap())).await;

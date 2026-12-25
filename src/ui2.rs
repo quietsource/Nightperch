@@ -490,6 +490,7 @@ impl App {
                     self.setting("Check for updates", "Once, each time Nightperch starts, it asks GitHub for a newer Nightperch release and a newer llama.cpp build. Nothing is installed unless you press Update, and Nightperch downloads are checked against the release's SHA-256.", self.switch("updates", s.check_updates, Some(Msg::ToggleUpdates))),
                     self.setting("Resource monitor", "CPU, memory and GPU use while a reply is being written.", self.switch("monitor", s.monitor, Some(Msg::ToggleMonitor))),
                 ]),
+                group("Hugging Face", self.hub_settings()),
                 group("Persona", column![txt("Instructions the model always sees. Tools, memory and skills are added for you.", 12.0, FAINT), tinput("", &s.system_prompt, Msg::SysPrompt)].spacing(10).into()),
                 group("Where your data lives", column![txt(crate::data::home().display().to_string(), 12.0, TEXT).font(iced::Font::MONOSPACE), txt("Models, runtime, chats, skills and the browser profile.", 12.0, FAINT)].spacing(6).into())].spacing(26).into(),
         };

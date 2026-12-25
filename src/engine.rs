@@ -209,6 +209,9 @@ pub fn parse_hardware(v: &Value) -> Hw {
     hw
 }
 
+/// The engine downloads models too, and takes the user's Hugging Face token only this way.
+pub async fn set_hub_token(h: &Handle, token: Option<String>) -> Result<(), String> { req(h, reqwest::Method::PUT, "/api/v1/sources/hugging-face/credential", Some(json!({"token": token}))).await.map(|_| ()) }
+
 pub async fn hardware(h: &Handle) -> Result<Hw, String> { Ok(parse_hardware(&req(h, reqwest::Method::GET, "/api/v1/hardware", None).await?)) }
 
 /// Catalog joined with this machine's fit assessments, smartest-that-fits first.
