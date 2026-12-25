@@ -43,7 +43,7 @@ pub enum Msg {
     // live conversation and the on-screen bar
     Voice(crate::voice::Event), Overlay(crate::overlay::Event), VoiceToggle, VoiceMute, VoiceOutput, VoiceInstall, VoicePick(u8), VoiceSample(u8), VoiceSpeed(f32), LiveControl, LiveAsk, LivePick(Option<crate::live::Pick>), SetMic(String), Projectors(Result<Vec<(String, String, u64)>, String>), SetSpeaker(String), SetupDone, NamePick(String), NameType(String), NameSave, NameSkip, ToggleWake,
     Rich(crate::rich::Act), Feat(crate::feat::Act),
-    UpdateFound(Option<crate::update::Release>), UpdateOpen, UpdateClose, UpdateStart, UpdateCancel, Updating(crate::update::Event), ToggleUpdates,
+    UpdateFound(Option<crate::update::Release>), UpdateOpen, UpdateClose, UpdateStart, UpdateCancel, Updating(crate::update::Event), ToggleUpdates, LlamaFound(Option<(String, String)>), LlamaOpen, LlamaClose, LlamaStart,
     TogglePerm(&'static str), ToggleApproval, ToggleRamBuffer,
     // runtime & server
     RtInstall, Rt(RtEvent), ServerStarted(Result<u16, String>), LoadModel(PathBuf), Unload,
@@ -216,9 +216,13 @@ impl App {
             // said once, so it is never a surprise
             if app.store.kv_get("update_told").is_none() {
                 app.store.kv_set("update_told", "1");
-                app.toast("Nightperch checks GitHub for a new version once each time it starts. You can turn that off in Settings.", false);
+                app.toast("Nightperch checks GitHub for new versions of itself and llama.cpp once each time it starts. You can turn that off in Settings.", false);
             }
             tasks.push(Task::perform(crate::update::check(), Msg::UpdateFound));
+        }
+        // llama.cpp is looked at in the same pass, for copies built from source too
+        if let (true, Some(i), Err(_)) = (app.settings.check_updates, runtime::installed(), std::env::var("NIGHTPERCH_SCREEN")) {
+            tasks.push(Task::perform(runtime::newer_than(i.tag), Msg::LlamaFound));
         }
         crate::overlay::start();
         app.talk.installed = crate::voice::installed();
@@ -234,6 +238,7 @@ impl App {
             app.update_found(crate::update::Release { version: "0.2.2".into(), notes: "## Example release\n\n- This is how the notes of a new version appear.\n- **Bold**, lists and [links](https://github.com/quietsource/Nightperch) work.".into(), url: String::new(), size: 152_000_000, sha256: String::new() });
             app.update.open = true;
         }
+        if shot.as_deref() == Some("llama") { app.llama_found("b13563".into(), "b13708".into()); }
         if shot.as_deref() == Some("name") { app.talk.setup = true; app.ask_name(); }
         if shot.as_deref() == Some("live") { app.demo_live(); }
         if let Some(s @ ("rich" | "proof" | "flight" | "jobs" | "zoom")) = shot.as_deref() { app.demo_features(s); tasks.push(app.take_diagrams()); }
@@ -576,7 +581,7 @@ impl App {
         let Some(h) = self.eng.clone() else { return Task::none() };
         Task::perform(async move { let d = crate::engine::downloads(&h).await?; let s = crate::engine::servable(&h).await.unwrap_or_default(); let l = crate::engine::local_models(&h).await.unwrap_or_default(); let m = crate::engine::added_models(&h).await.ok(); Ok((d, s, l, m)) }, Msg::EngPolled)
     }
-    fn start_install(&mut self) -> Task<Msg> {
+    pub(crate) fn start_install(&mut self) -> Task<Msg> {
         self.rt = RtState::Installing("Preparing".into()); self.rt_progress = 0.0; self.rt_seen = true;
         let (t, h) = Task::run(runtime::install(self.settings.backend.clone()), Msg::Rt).abortable();
         self.rt_handle = Some(h);
@@ -1096,6 +1101,10 @@ impl App {
             Msg::Rich(a) => return self.rich_act(a),
             Msg::Feat(a) => return self.feat_act(a),
             Msg::UpdateFound(found) => if let Some(r) = found { self.update_found(r); },
+            Msg::LlamaFound(found) => if let Some((have, newest)) = found { self.llama_found(have, newest); },
+            Msg::LlamaOpen => self.update.llama_open = true,
+            Msg::LlamaClose => self.update.llama_open = false,
+            Msg::LlamaStart => return self.llama_start(),
             Msg::UpdateOpen => self.update.open = true,
             Msg::UpdateClose => self.update.open = false,
             Msg::UpdateStart => return self.update_start(),
@@ -1178,8 +1187,12 @@ impl App {
             Msg::Rt(ev) => match ev {
                 RtEvent::Stage(s) => self.rt = RtState::Installing(s),
                 RtEvent::Progress(p) => self.rt_progress = p,
-                RtEvent::Done(i) => { self.rt = RtState::Ready(i); self.rt_progress = 1.0; self.toast("Model runtime installed.", false); }
-                RtEvent::Error(e) => { self.rt = RtState::Failed(e); }
+                RtEvent::Done(i) => { self.rt = RtState::Ready(i); self.rt_progress = 1.0; self.update.llama = None; self.toast("Model runtime installed.", false); }
+                // a failed update leaves the build that was there in use
+                RtEvent::Error(e) => match runtime::installed() {
+                    Some(i) => { self.rt = RtState::Ready(i); self.toast(&format!("llama.cpp was not updated: {e}"), true); }
+                    None => self.rt = RtState::Failed(e),
+                },
             },
             Msg::ServerStarted(r) => match r {
                 Ok(port) => {

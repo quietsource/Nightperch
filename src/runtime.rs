@@ -148,6 +148,25 @@ fn extract(zip_path: &Path, dest: &Path) -> Result<(), String> {
     z.extract(dest).map_err(|e| e.to_string())
 }
 
+async fn releases(client: &reqwest::Client) -> Result<Vec<Value>, String> {
+    client.get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12").header("User-Agent", "Nightperch").timeout(std::time::Duration::from_secs(60)).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
+}
+/// The newest releases occasionally have no binaries yet: take the first with a Windows CPU build.
+fn with_binaries(list: Vec<Value>) -> Option<Value> {
+    list.into_iter().find(|r| r["assets"].as_array().map(|a| a.iter().any(|x| x["name"].as_str().map(|n| n.contains("bin-win-cpu-x64")).unwrap_or(false))).unwrap_or(false))
+}
+/// llama.cpp tags its builds `b1234`.
+pub fn newer_build(found: &str, have: &str) -> bool {
+    let n = |t: &str| t.strip_prefix('b').and_then(|d| d.parse::<u64>().ok());
+    matches!((n(found), n(have)), (Some(a), Some(b)) if a > b)
+}
+/// The installed build and the newer one there is, if any. Silent when GitHub can't be reached.
+pub async fn newer_than(have: String) -> Option<(String, String)> {
+    let rel = with_binaries(releases(&reqwest::Client::new()).await.ok()?)?;
+    let found = rel["tag_name"].as_str().filter(|t| newer_build(t, &have))?.to_string();
+    Some((have, found))
+}
+
 pub fn install(backend_pref: String) -> impl futures::Stream<Item = RtEvent> {
     iced::stream::channel(32, async move |mut out: futures::channel::mpsc::Sender<RtEvent>| {
         macro_rules! fail { ($e:expr) => {{ let _ = out.send(RtEvent::Error($e.to_string())).await; return; }}; }
@@ -156,11 +175,8 @@ pub fn install(backend_pref: String) -> impl futures::Stream<Item = RtEvent> {
         let order = plan(&backend_pref, &hw);
         let _ = out.send(RtEvent::Stage(format!("{} — trying {}", hw.summary(), order.join(" → ")))).await;
         let client = reqwest::Client::new();
-        let list: Vec<Value> = match client.get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12").header("User-Agent", "Nightperch/0.1").send().await {
-            Ok(r) => match r.json().await { Ok(v) => v, Err(e) => fail!(e) }, Err(e) => fail!(e),
-        };
-        // the newest releases occasionally have no binaries yet: take the first with a Windows CPU build
-        let Some(rel) = list.into_iter().find(|r| r["assets"].as_array().map(|a| a.iter().any(|x| x["name"].as_str().map(|n| n.contains("bin-win-cpu-x64")).unwrap_or(false))).unwrap_or(false)) else { fail!("no llama.cpp release with Windows binaries was found") };
+        let list = match releases(&client).await { Ok(v) => v, Err(e) => fail!(e) };
+        let Some(rel) = with_binaries(list) else { fail!("no llama.cpp release with Windows binaries was found") };
         let tag = rel["tag_name"].as_str().unwrap_or("unknown").to_string();
         let assets = rel["assets"].as_array().cloned().unwrap_or_default();
         let mut last_err = String::new();
@@ -243,4 +259,13 @@ pub async fn start(exe: String, model: String, cfg: ModelCfg) -> Result<u16, Str
     }
     stop();
     Err("model server took too long to load".into())
+}
+
+#[cfg(test)]
+mod build_tests {
+    #[test]
+    fn a_later_build_number_is_newer() {
+        assert!(super::newer_build("b13708", "b13563") && super::newer_build("b10000", "b9999"));
+        assert!(!super::newer_build("b13563", "b13563") && !super::newer_build("v1.2.0", "b13563"));
+    }
 }

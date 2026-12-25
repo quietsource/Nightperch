@@ -137,6 +137,7 @@ impl App {
         if let Some(p) = self.picker_layer() { layers.push(p); }
         if let Some(j) = self.jobs_layer() { layers.push(j); }
         if let Some(v) = self.viewer_layer() { layers.push(v); }
+        if let Some(p) = self.llama_layer() { layers.push(p); }
         if let Some(p) = self.update_layer() { layers.push(p); }
         if let Some(d) = self.dialog_layer() { layers.push(d); }
         if let Some(m) = self.menu_layer() { layers.push(m); }
@@ -319,6 +320,7 @@ impl App {
         let mut col = column![top, gap(0.0, 8.0), scrollable(list).style(theme::scroll_style).height(Length::Fill)].spacing(8);
         if let Some(ind) = self.dl_indicator() { col = col.push(ind); }
         if let Some(b) = self.update_button() { col = col.push(b); }
+        if let Some(b) = self.llama_button() { col = col.push(b); }
         // the build's own version, so it moves with every release
         let version = container(txt(concat!("v", env!("CARGO_PKG_VERSION")), 10.5, alpha(FAINT, 0.75))).padding(Padding { left: 13.0, top: 2.0, ..Padding::ZERO });
         let col = col.push(bottom).push(version).padding(Padding { bottom: 6.0, ..pad(12.0, 12.0) }).width(Length::Fixed(224.0)).height(Length::Fill);

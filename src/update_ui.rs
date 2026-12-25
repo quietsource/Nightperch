@@ -1,5 +1,5 @@
 //! The "update available" button in the sidebar and the card it opens.
-use crate::app::{App, Msg};
+use crate::app::{App, Msg, RtState, Server};
 use crate::icons::icon;
 use crate::theme::{self, *};
 use crate::ui::{bold, pad, txt, Look};
@@ -18,12 +18,56 @@ pub struct Update {
     progress: Option<f32>,
     failed: Option<String>,
     job: Option<task::Handle>,
+    /// the installed llama.cpp build and a newer one there is
+    pub llama: Option<(String, String)>,
+    pub llama_open: bool,
 }
 
 impl App {
     pub(crate) fn update_found(&mut self, r: Release) {
         self.update.notes = markdown::parse(&r.notes).collect();
         self.update.release = Some(r);
+    }
+
+    pub(crate) fn llama_found(&mut self, have: String, newest: String) {
+        self.update.llama = Some((have, newest));
+        // asked about straight away, unless something else is already being asked
+        self.update.llama_open = !self.update.open;
+    }
+
+    pub(crate) fn llama_start(&mut self) -> Task<Msg> {
+        if matches!(self.rt, RtState::Installing(_)) { return Task::none(); }
+        self.update.llama_open = false;
+        // the old build's files are removed once the new one works, so nothing may be running from it
+        crate::runtime::stop();
+        self.server = Server::Off;
+        self.start_install()
+    }
+
+    pub(crate) fn llama_button(&self) -> Option<El<'_>> {
+        let (_, tag) = self.update.llama.as_ref()?;
+        let (label, press) = match &self.rt {
+            RtState::Installing(_) => (format!("Updating llama.cpp… {:.0}%", self.rt_progress * 100.0), Msg::Noop),
+            _ => (format!("llama.cpp update · {tag}"), Msg::LlamaOpen),
+        };
+        let body = row![icon("download", 14.0, PRIMARY), txt(label, 12.5, TEXT)].spacing(8).align_y(Alignment::Center);
+        Some(self.tap("llamaupd", body, Some(press), Look { base: PRIMARY_DIM, hover: lerp(PRIMARY_DIM, PRIMARY, 0.2), line: Color::TRANSPARENT, line_hover: Color::TRANSPARENT, radius: 14.0, pad: pad(10.0, 12.0), width: Length::Fill }))
+    }
+
+    pub(crate) fn llama_layer(&self) -> Option<El<'_>> {
+        if !self.update.llama_open { return None; }
+        let (have, tag) = self.update.llama.as_ref()?;
+        let body = column![
+            bold("A newer llama.cpp is available", 18.0, TEXT),
+            txt(format!("You have {have}; the newest is {tag}. Newer builds run newer models. A loaded llama.cpp model is unloaded while it updates."), 13.5, MUTED),
+            txt("Nightperch looks on github.com/ggml-org/llama.cpp once, when it starts.", 12.0, FAINT),
+            row![space().width(Length::Fill),
+                self.btn("llama-later", None, "Not now", Some(Msg::LlamaClose), Look::tonal().p(pad(9.0, 18.0)), TEXT),
+                self.btn("llama-go", Some("download"), "Update", Some(Msg::LlamaStart), Look::primary().p(pad(9.0, 22.0)), ON_PRIMARY)].spacing(10),
+        ].spacing(14);
+        let card = mouse_area(container(body).width(Length::Fixed(460.0)).padding(24).style(theme::floating(hex(0x1D2127), 22.0))).on_press(Msg::Noop);
+        let shade = mouse_area(container(space()).width(Length::Fill).height(Length::Fill).style(|_| container::Style { background: Some(alpha(Color::BLACK, 0.55).into()), ..Default::default() })).on_press(Msg::LlamaClose);
+        Some(stack![shade, container(card).center_x(Length::Fill).center_y(Length::Fill)].into())
     }
 
     pub(crate) fn update_start(&mut self) -> Task<Msg> {
