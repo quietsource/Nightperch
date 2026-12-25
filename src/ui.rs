@@ -247,7 +247,7 @@ impl App {
             let (n, _) = crate::hf::pretty(&d.repo);
             let title = if d.quant.is_empty() { n } else { format!("{n} · {}", d.quant) };
             let frac = if d.total > 0 { d.done as f32 / d.total as f32 } else { 0.0 };
-            let eta = if d.speed > 1.0 { let s = ((d.total.saturating_sub(d.done)) as f32 / d.speed) as u64; if s >= 60 { format!(" · {}m {}s left", s / 60, s % 60) } else { format!(" · {s}s left") } } else { String::new() };
+            let eta = d.eta();
             let (status, col): (String, Color) = if let Some(e) = &d.err { (e.clone(), if e == "Cancelled" { FAINT } else { RED }) } else if d.finished { (format!("Done · {}", crate::hf::human(d.total)), FAINT) } else if d.paused { (format!("Paused · {} of {}", crate::hf::human(d.done), crate::hf::human(d.total)), AMBER) } else { (format!("{} of {}{}{}", crate::hf::human(d.done), crate::hf::human(d.total), if d.speed > 0.0 { format!(" · {}/s", crate::hf::human(d.speed as u64)) } else { String::new() }, eta), MUTED) };
             let mut acts = vec![];
             if !d.finished && d.err.is_none() {

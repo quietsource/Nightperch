@@ -184,7 +184,7 @@ impl App {
     fn download_row<'a>(&'a self, d: &'a Download) -> El<'a> {
         let frac = self.anims.get(&format!("dl:{}", d.key));
         let pct = if d.total > 0 { d.done as f32 / d.total as f32 * 100.0 } else { 0.0 };
-        let status = if let Some(e) = &d.err { txt(short(e, 60), 12.0, RED) } else if d.finished { txt("Done", 12.0, TEAL) } else if d.paused { txt(format!("Paused · {} of {}", hf::human(d.done), hf::human(d.total)), 12.0, AMBER) } else { txt(format!("{} of {} · {:.0}%", hf::human(d.done), hf::human(d.total), pct), 12.0, MUTED) };
+        let status = if let Some(e) = &d.err { txt(short(e, 60), 12.0, RED) } else if d.finished { txt("Done", 12.0, TEAL) } else if d.paused { txt(format!("Paused · {} of {}", hf::human(d.done), hf::human(d.total)), 12.0, AMBER) } else { txt(format!("{} of {} · {:.0}%{}", hf::human(d.done), hf::human(d.total), pct, d.eta()), 12.0, MUTED) };
         let act: El<'a> = if !d.finished && d.err.is_none() {
             let toggle = if d.paused { self.icon_btn(&format!("dlcr{}", d.key), "play", Some(Msg::DlResume(d.key.clone())), MUTED) } else { self.icon_btn(&format!("dlcp{}", d.key), "pause", Some(Msg::DlPause(d.key.clone())), MUTED) };
             row![toggle, self.icon_btn(&format!("dlc{}", d.key), "x", Some(Msg::DlCancel(d.key.clone())), MUTED)].spacing(2).into()
@@ -275,6 +275,15 @@ impl App {
             return body.push(container(wait).padding(pad(40.0, 0.0)).center_x(Length::Fill)).into();
         }
         let action = |r: &crate::engine::Rec| -> El<'_> {
+            if let Some(d) = self.downloads.iter().find(|d| d.eng.as_ref().is_some_and(|e| e.rec.id == r.id) && d.err.as_deref() != Some("Cancelled")) {
+                if let Some(e) = &d.err { return row![txt(short(e, 34), 11.5, RED), self.action(&format!("ea{}", r.id), None, "Dismiss", Some(Msg::DlCancel(d.key.clone())))].spacing(8).align_y(Alignment::Center).into(); }
+                if d.finished { return tag("waiting for the engine", MUTED); }
+                let frac = if d.total > 0 { d.done as f32 / d.total as f32 } else { 0.0 };
+                let status = if d.paused { format!("Paused · {:.0}%", frac * 100.0) } else { format!("{:.0}%{}", frac * 100.0, d.eta()) };
+                let play = if d.paused { self.icon_btn(&format!("er{}", r.id), "play", Some(Msg::DlResume(d.key.clone())), MUTED) } else { self.icon_btn(&format!("ep{}", r.id), "pause", Some(Msg::DlPause(d.key.clone())), MUTED) };
+                return row![column![txt(status, 11.5, if d.paused { AMBER } else { MUTED }), container(self.bar(frac, PRIMARY, 3.0)).width(140)].spacing(5), play,
+                    self.icon_btn(&format!("ex{}", r.id), "x", Some(Msg::DlCancel(d.key.clone())), MUTED)].spacing(6).align_y(Alignment::Center).into();
+            }
             if let Some(d) = self.eng_dls.iter().find(|d| d.model == r.id && !d.finished) {
                 if let Some(f) = &d.failed { return row![txt(short(f, 34), 11.5, RED), self.action(&format!("ea{}", r.id), None, "Dismiss", Some(Msg::EngDlAck(d.id.clone())))].spacing(8).align_y(Alignment::Center).into(); }
                 let frac = if d.total > 0 { d.done as f32 / d.total as f32 } else { 0.0 };

@@ -22,16 +22,17 @@ pub struct Handle { pub port: u16, pub token: String }
 #[derive(Clone, Debug, Default)]
 pub struct Hw { pub cpu: String, pub ram: u64, pub gpu: String, pub vram: u64, pub backend: String, pub free_disk: u64 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Fit { /// whole model sits in GPU memory
     Resident, /// larger than GPU memory: experts stream from RAM/SSD
     Streamed, /// does not fit this machine
     No }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Rec {
     pub id: String, pub name: String, pub variant: String, pub desc: String, pub size: u64, pub intelligence: u32,
-    pub dev: String, pub repo: String, pub path: String, pub rev: String, pub projector: Option<String>, pub fit: Fit, pub ctx: u64, pub rec_ctx: u32, pub tps: Option<f32>, pub note: String, pub vision: bool, pub tools: bool, pub reasoning: bool, pub params: u64,
+    pub dev: String, pub repo: String, pub path: String, pub rev: String, pub projector: Option<String>, /// a separate drafter the engine downloads with the model: (repository, commit, path)
+    pub drafter: Option<(String, String, String)>, pub fit: Fit, pub ctx: u64, pub rec_ctx: u32, pub tps: Option<f32>, pub note: String, pub vision: bool, pub tools: bool, pub reasoning: bool, pub params: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +239,7 @@ pub fn build_recs(explore: &Value, assess: &Value) -> Vec<Rec> {
             name: m["displayName"].as_str().unwrap_or(&id).to_string(), variant: m["variantLabel"].as_str().unwrap_or("").to_string(),
             desc: m["description"].as_str().unwrap_or("").to_string(), size: m["quant"]["downloadBytes"].as_u64().unwrap_or(0),
             repo: m["quant"]["repository"].as_str().unwrap_or("").to_string(), path: m["quant"]["path"].as_str().unwrap_or("").to_string(), rev: m["quant"]["revision"].as_str().unwrap_or("").to_string(), projector: m["quant"]["projector"]["path"].as_str().map(|x| x.to_string()),
+            drafter: (|r: &Value| Some((r["repository"].as_str()?.to_string(), r["commit"].as_str()?.to_string(), r["path"].as_str()?.to_string())))(&m["drafter"]["reference"]),
             intelligence: m["intelligence"].as_u64().unwrap_or(0) as u32, dev: m["developer"]["name"].as_str().unwrap_or("").to_string(),
             params: m["parameterization"]["totalParameters"].as_u64().unwrap_or(0), id, fit, ctx, rec_ctx: 0, tps: None, note: String::new(), vision, tools, reasoning,
         });
@@ -356,7 +358,7 @@ pub async fn downloads(h: &Handle) -> Result<Vec<Dl>, String> {
         let tuning = tag == "Optimizing" && !waiting;
         Dl { tuning, id: d["id"].as_str().unwrap_or("").to_string(), model: d["forModel"].as_str().unwrap_or("").to_string(),
             done: if tuning { progress["completed"].as_u64().unwrap_or(0) } else { s["completedBytes"].as_u64().unwrap_or(0) }, total: if tuning { progress["total"].as_u64().unwrap_or(0) } else { s["totalBytes"].as_u64().unwrap_or(0) }, speed: s["bytesPerSecond"].as_u64().unwrap_or(0),
-            stage: match tag { "Optimizing" => "Optimizing for your GPU".into(), "Pending" => "Waiting".into(), "Completed" => "Done".into(), "Downloading" => "Downloading".into(), t => t.to_string() },
+            stage: match tag { "Optimizing" => "Optimizing for your GPU".into(), "Pending" => "Waiting".into(), "Completed" => "Done".into(), "Downloading" if s["totalBytes"].as_u64().unwrap_or(0) > 0 && s["completedBytes"] == s["totalBytes"] => "Checking the files".into(), "Downloading" => "Downloading".into(), t => t.to_string() },
             failed: if tag == "Failed" { Some(s["failure"]["message"].as_str().map(|m| m.to_string()).unwrap_or_else(|| s["failure"].to_string().chars().take(160).collect())) } else { None },
             finished: tag == "Completed" || waiting }
     }).collect())

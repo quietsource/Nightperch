@@ -29,7 +29,7 @@ Windows SmartScreen may warn you the first time.
 - **Receipts** – after work with tools, names, addresses and figures in the answer that appear nowhere in what the model
   read are listed, so you know what to check. Plain text matching, no second model.
 - **Flight path** – one click draws what the agent actually did in a chat: each request, file, command and page.
-- **Fast downloads** – up to 16 connections per file from Hugging Face, resumable. Add an access token in Settings for gated
+- **Fast downloads** – up to 16 connections per file from Hugging Face, resumable, for Discover and For this PC alike. Add an access token in Settings for gated
   models; it is stored encrypted.
 - **Rewind** – undo (or redo) every file the agent changed for a request, shell commands included, without git. Files
   you have edited since are left alone. Dependency, build and `.git` folders are not covered, nor is anything outside

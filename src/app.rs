@@ -63,7 +63,7 @@ pub enum Msg {
     SetBackend(String), SysPrompt(String),
     // popovers, message actions, reasoning
     PickModelsDir, ModelsDirPicked(Option<PathBuf>), ResetModelsDir, RescanModels,
-    EngTab(bool), EngStart, EngStarted(Result<(crate::engine::Handle, crate::engine::Hw), String>), EngCatalog(Result<Vec<crate::engine::Rec>, String>), EngPoll, EngPolled(Result<(Vec<crate::engine::Dl>, Vec<String>, Vec<(String, String)>, Option<Vec<crate::engine::EngModel>>), String>), SelectModel(PathBuf), SelectEng(String), DeleteEngModel(String), SetEnginePref(String, String), EngAll(bool), EngDownload(String), EngDlCancel(String), EngDlAck(String), EngUse(String), EngLoaded(String, Result<u32, String>), EngNoop(Result<(), String>),
+    EngTab(bool), EngStart, EngStarted(Result<(crate::engine::Handle, crate::engine::Hw), String>), EngCatalog(Result<Vec<crate::engine::Rec>, String>), EngPoll, EngPolled(Result<(Vec<crate::engine::Dl>, Vec<String>, Vec<(String, String)>, Option<Vec<crate::engine::EngModel>>), String>), SelectModel(PathBuf), SelectEng(String), DeleteEngModel(String), SetEnginePref(String, String), EngAll(bool), EngDownload(String), EngFiles(Box<crate::engine::Rec>, Result<Vec<crate::hf::EngFile>, String>), EngHandoff(String, Result<(), String>), EngTakeover(String, String, Result<(), String>), EngDlCancel(String), EngDlAck(String), EngUse(String), EngLoaded(String, Result<u32, String>), EngNoop(Result<(), String>),
     OpenEndpoints, ConnTab(bool), EpKind(String), EpName(String), EpBase(String), EpKey(String), EpModelsTxt(String), EpCtx(String), EpPreset(usize), EpAdd, EpDelete(String), EpRefresh(String), EpModels(String, Result<Vec<String>, String>), UseRemote(String, String),
     ToggleDlPanel, DlPause(String), DlResume(String), EngDlPause(String), EngDlResume(String), EngDlResumed(PausedDl, Result<(), String>), EngDlPauseFailed(String, String), EngDlDiscard(String), ClearDlHistory, RtCancel, RtRetry,
     CtxKnown(u32), Built(String, Vec<llm::ChatMsg>, memory::Report), Scanned(Vec<(String, PathBuf, u64)>), Headers(Vec<(String, Option<GgufInfo>)>), ShowEarlier,
@@ -84,10 +84,22 @@ pub struct Stat { pub tok_s: f32, pub tokens: u32, pub think_secs: f32, /// prom
 pub struct Rendered { pub think: String, pub segs: Vec<crate::rich::Seg>, pub plain: String }
 pub struct Live { pub conv_id: String, pub text: String, pub think: String, pub handle: Option<task::Handle>, pub segs: Vec<crate::rich::Seg>, pub calls: Vec<crate::livecall::LiveCall>, /// files being rewritten, as they were
     pub before: HashMap<String, String>, pub dirty: bool, pub first: Option<Instant>, pub last: Instant, pub ntok: u32, pub think_t0: Option<Instant>, pub think_end: Option<Instant> }
-pub struct Download { pub key: String, pub repo: String, pub quant: String, pub done: u64, pub total: u64, pub cancel: Arc<AtomicBool>, pub handle: Option<task::Handle>, pub finished: bool, pub err: Option<String>, pub paused: bool, pub files: Vec<(String, u64)>, pub speed: f32, pub t_mark: Instant, pub d_mark: u64 }
+pub struct Download { pub key: String, pub repo: String, pub quant: String, pub done: u64, pub total: u64, pub cancel: Arc<AtomicBool>, pub handle: Option<task::Handle>, pub finished: bool, pub err: Option<String>, pub paused: bool, pub files: Vec<(String, u64)>, /// set for a Nightperch Engine model
+    pub eng: Option<Box<EngDl>>, pub speed: f32, pub t_mark: Instant, pub d_mark: u64 }
+impl Download {
+    /// " · 3m 10s left", once there is a speed to judge by.
+    pub fn eta(&self) -> String {
+        if self.speed <= 1.0 { return String::new(); }
+        let s = (self.total.saturating_sub(self.done) as f32 / self.speed) as u64;
+        if s >= 60 { format!(" · {}m {}s left", s / 60, s % 60) } else { format!(" · {s}s left") }
+    }
+}
 /// A Hugging Face download that has not finished, kept so it continues after a restart.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SavedDl { pub repo: String, pub quant: String, pub files: Vec<(String, u64)>, pub total: u64, pub paused: bool }
+pub struct SavedDl { pub repo: String, pub quant: String, pub files: Vec<(String, u64)>, pub total: u64, pub paused: bool, #[serde(default)] pub eng: Option<Box<EngDl>> }
+/// A Nightperch Engine model the app is downloading for the engine.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EngDl { pub rec: crate::engine::Rec, pub files: Vec<hf::EngFile> }
 /// A paused Nightperch Engine download (the engine keeps its partial files).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PausedDl { pub id: String, pub model: String, pub name: String, pub done: u64, pub total: u64 }
@@ -118,7 +130,8 @@ pub struct App {
     pub sk_name: String, pub sk_desc: String, pub sk_ins: text_editor::Content, pub sk_global: bool, pub sk_editing: Option<String>,
     pub mcp_name: String, pub mcp_cmd: String, pub mcp_args: String, pub mcp_env: String, pub mcp_url: String, pub mcp_http: bool, pub mcp_busy: HashSet<String>,
     pub toast: Option<(String, bool, Instant)>,
-    pub pop: Option<Pop>, pub eng_state: EngState, pub eng: Option<crate::engine::Handle>, pub eng_paused: Vec<PausedDl>, pub eng_warm: u8, pub eng_models: Vec<crate::engine::EngModel>, pub eng_dismissed: Vec<(String, String)>, pub eng_hw: Option<crate::engine::Hw>, pub eng_recs: Vec<crate::engine::Rec>, pub eng_dls: Vec<crate::engine::Dl>, pub eng_have: HashSet<String>, pub eng_loading: Option<String>, pub eng_loaded: Option<String>, pub eng_tab: bool, pub eng_polling: bool, pub eng_cataloging: bool, pub eng_local: std::collections::HashMap<String, String>, pub eng_all: bool, pub eng_cat_err: Option<String>,
+    pub pop: Option<Pop>, pub eng_state: EngState, pub eng: Option<crate::engine::Handle>, pub eng_paused: Vec<PausedDl>, pub eng_warm: u8, pub eng_models: Vec<crate::engine::EngModel>, pub eng_dismissed: Vec<(String, String)>, pub eng_hw: Option<crate::engine::Hw>, pub eng_recs: Vec<crate::engine::Rec>, pub eng_dls: Vec<crate::engine::Dl>, pub eng_have: HashSet<String>, pub eng_loading: Option<String>, pub eng_loaded: Option<String>, /// engine downloads the app has already tried to take over
+    pub eng_taken: HashSet<String>, pub eng_tab: bool, pub eng_polling: bool, pub eng_cataloging: bool, pub eng_local: std::collections::HashMap<String, String>, pub eng_all: bool, pub eng_cat_err: Option<String>,
     pub conn_tab: bool, pub ep_kind: String, pub ep_name: String, pub ep_base: String, pub ep_key: String, pub ep_models: String, pub ep_ctx: String, pub ep_busy: HashSet<String>, pub ep_err: std::collections::HashMap<String, String>,
     pub cache_last: Option<(u32, u32)>, pub prefill: Option<(u32, u32, u32)>, pub cache_total: (u64, u64), pub dl_panel: bool, pub rt_seen: bool, pub rt_handle: Option<task::Handle>, pub loaded_ctx: u32, pub want_scan: bool, pub scan_toast: bool, pub diff_tot: (u32, u32), pub ctx_mark: i64, pub show_all: bool, pub last_parse: Instant, pub hmsg: Option<i64>, pub stats: HashMap<i64, Stat>, pub last_stat: Option<Stat>,
     pub follow: bool, pub think_follow: bool, pub scroll_y: f32, pub scroll_h: f32, pub think_y: f32, pub jump: Option<(f32, f32, Instant)>, pub marks: Vec<(i64, f32)>, pub scrub: Option<i64>, pub scrub_at: Option<i64>, pub last_measure: Instant,
@@ -161,7 +174,7 @@ impl App {
             mem_query: String::new(), mem_results: vec![], fact_input: String::new(),
             sk_name: String::new(), sk_desc: String::new(), sk_ins: text_editor::Content::new(), sk_global: true, sk_editing: None,
             mcp_name: String::new(), mcp_cmd: String::new(), mcp_args: String::new(), mcp_env: String::new(), mcp_url: String::new(), mcp_http: false, mcp_busy: HashSet::new(),
-            toast: None, pop: None, eng_state: EngState::Off, eng: None, eng_paused: vec![], eng_warm: 0, eng_models: vec![], eng_dismissed: vec![], eng_hw: None, eng_recs: vec![], eng_dls: vec![], eng_have: HashSet::new(), eng_loading: None, eng_loaded: None, eng_tab: false, eng_polling: false, eng_cataloging: false, eng_local: Default::default(), eng_all: false, eng_cat_err: None, update: Default::default(),
+            toast: None, pop: None, eng_state: EngState::Off, eng: None, eng_paused: vec![], eng_warm: 0, eng_models: vec![], eng_dismissed: vec![], eng_hw: None, eng_recs: vec![], eng_dls: vec![], eng_have: HashSet::new(), eng_loading: None, eng_loaded: None, eng_taken: HashSet::new(), eng_tab: false, eng_polling: false, eng_cataloging: false, eng_local: Default::default(), eng_all: false, eng_cat_err: None, update: Default::default(),
             conn_tab: false, ep_kind: "openai".into(), ep_name: String::new(), ep_base: String::new(), ep_key: String::new(), ep_models: String::new(), ep_ctx: "128000".into(), ep_busy: HashSet::new(), ep_err: Default::default(),
             cache_last: None, prefill: None, cache_total: (0, 0), dl_panel: false, rt_seen: false, rt_handle: None, loaded_ctx: 0, want_scan: false, scan_toast: false, diff_tot: (0, 0), ctx_mark: 0, show_all: false, last_parse: Instant::now(), hmsg: None, stats: HashMap::new(), last_stat: None, follow: true, think_follow: true, scroll_y: 0.0, scroll_h: 0.0, think_y: 0.0, jump: None, marks: vec![], scrub: None, scrub_at: None, last_measure: Instant::now(), sk_open: false, conn_add: None, set_tab: 0, collapsed: HashSet::new(), attachments: vec![], slash_sel: 0, slash_closed: false, talk: Default::default(), todos: vec![], todos_hidden: false, todos_folded: false, fixups: 0, nudges: 0, menu: None, dialog: None, hidden: false, tray_told: false, usage: None, new_ws: None, proj_menu: false, sidebar_open: true, maximized: false, hw: Hardware::default(), cfg_for: None, cfg_edit: HashMap::new(), cfg_dirty: false, gguf: HashMap::new(), gguf_want: vec![], store,
         };
@@ -188,7 +201,7 @@ impl App {
         if let Ok(t) = std::env::var("NIGHTPERCH_DEMO_SLASH") { app.composer = text_editor::Content::with_text(&t); app.screen = Screen::Chat; app.anims.snap("enter", 1.0, 1.0); }
         if std::env::var("NIGHTPERCH_DEMO_DL").is_ok() {
             // visual check of the downloads indicator/panel with sample entries (no network)
-            let mk = |key: &str, repo: &str, quant: &str, done: u64, total: u64, fin: bool, paused: bool, err: Option<&str>, speed: f32| Download { key: key.into(), repo: repo.into(), quant: quant.into(), done, total, cancel: Arc::new(AtomicBool::new(false)), handle: None, finished: fin, err: err.map(|e| e.to_string()), paused, files: vec![], speed, t_mark: Instant::now(), d_mark: 0 };
+            let mk = |key: &str, repo: &str, quant: &str, done: u64, total: u64, fin: bool, paused: bool, err: Option<&str>, speed: f32| Download { key: key.into(), repo: repo.into(), quant: quant.into(), done, total, cancel: Arc::new(AtomicBool::new(false)), handle: None, finished: fin, err: err.map(|e| e.to_string()), paused, files: vec![], eng: None, speed, t_mark: Instant::now(), d_mark: 0 };
             app.downloads = vec![mk("a", "Qwen/Qwen3-8B-GGUF", "Q4_K_M", 2_100_000_000, 5_030_000_000, false, false, None, 31_000_000.0), mk("b", "unsloth/gemma-3-4b-it-GGUF", "Q8_0", 1_200_000_000, 4_100_000_000, false, true, None, 0.0), mk("c", "ggml-org/tiny-llamas", "Q8_0", 27_000_000, 27_000_000, true, false, None, 0.0), mk("d", "bartowski/Llama-3.2-3B-Instruct-GGUF", "Q6_K", 0, 2_600_000_000, false, false, Some("Cancelled"), 0.0)];
             app.rt_seen = true; app.dl_panel = true; app.anims.snap("dlpop", 1.0, 1.0);
         }
@@ -555,9 +568,22 @@ impl App {
         let (t, h) = Task::run(hf::download(repo.to_string(), files, cancel.clone()), move |e| Msg::Dl(k.clone(), e)).abortable();
         (t, h, cancel)
     }
+    fn run_engine(key: &str, files: Vec<hf::EngFile>) -> (Task<Msg>, task::Handle, Arc<AtomicBool>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let k = key.to_string();
+        let (t, h) = Task::run(hf::engine_download(files, cancel.clone()), move |e| Msg::Dl(k.clone(), e)).abortable();
+        (t, h, cancel)
+    }
+    /// Give the engine a model whose files have arrived: it checks them and takes it into its library.
+    fn handoff_task(&self, key: &str) -> Task<Msg> {
+        let (Some(h), Some(e)) = (self.eng.clone(), self.downloads.iter().find(|d| d.key == key && d.finished && d.err.is_none()).and_then(|d| d.eng.clone())) else { return Task::none() };
+        let k = key.to_string();
+        Task::perform(async move { crate::engine::download_model(&h, &e.rec).await }, move |r| Msg::EngHandoff(k.clone(), r))
+    }
     fn save_downloads(&self) {
-        let open: Vec<SavedDl> = self.downloads.iter().filter(|d| !d.finished && d.err.as_deref() != Some("Cancelled"))
-            .map(|d| SavedDl { repo: d.repo.clone(), quant: d.quant.clone(), files: d.files.clone(), total: d.total, paused: d.paused }).collect();
+        // an engine model stays listed until the engine has it, however far it got
+        let open: Vec<SavedDl> = self.downloads.iter().filter(|d| (!d.finished || d.eng.is_some()) && d.err.as_deref() != Some("Cancelled"))
+            .map(|d| SavedDl { repo: d.repo.clone(), quant: d.quant.clone(), files: d.files.clone(), total: d.total, paused: d.paused, eng: d.eng.clone() }).collect();
         self.store.kv_set("hf_downloads", &serde_json::to_string(&open).unwrap_or_default());
         self.store.kv_set("eng_paused", &serde_json::to_string(&self.eng_paused).unwrap_or_default());
     }
@@ -570,10 +596,10 @@ impl App {
         let saved: Vec<SavedDl> = self.store.kv_get("hf_downloads").and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
         let mut tasks = vec![];
         for s in saved {
-            let key = format!("{}|{}", s.repo, s.quant);
-            let done = hf::on_disk(&s.repo, &s.files);
-            let (handle, cancel) = if s.paused { (None, Arc::new(AtomicBool::new(false))) } else { let (t, h, c) = Self::run_hf(&key, &s.repo, s.files.clone()); tasks.push(t); (Some(h), c) };
-            self.downloads.push(Download { key, repo: s.repo, quant: s.quant, done, total: s.total, cancel, handle, finished: false, err: None, paused: s.paused, files: s.files, speed: 0.0, t_mark: Instant::now(), d_mark: done });
+            let key = match &s.eng { Some(e) => format!("eng|{}", e.rec.id), None => format!("{}|{}", s.repo, s.quant) };
+            let done = match &s.eng { Some(e) => hf::engine_on_disk(&e.files), None => hf::on_disk(&s.repo, &s.files) };
+            let (handle, cancel) = if s.paused { (None, Arc::new(AtomicBool::new(false))) } else { let (t, h, c) = match &s.eng { Some(e) => Self::run_engine(&key, e.files.clone()), None => Self::run_hf(&key, &s.repo, s.files.clone()) }; tasks.push(t); (Some(h), c) };
+            self.downloads.push(Download { key, repo: s.repo, quant: s.quant, done, total: s.total, cancel, handle, finished: false, err: None, paused: s.paused, files: s.files, eng: s.eng, speed: 0.0, t_mark: Instant::now(), d_mark: done });
         }
         tasks
     }
@@ -1260,7 +1286,7 @@ impl App {
                 let k2 = key.clone();
                 let (t, h) = Task::run(hf::download(d.id.clone(), v.files.clone(), cancel.clone()), move |e| Msg::Dl(k2.clone(), e)).abortable();
                 let (repo, quant) = (d.id.clone(), q.clone());
-                self.downloads.push(Download { key, repo: repo.clone(), quant: quant.clone(), done: 0, total: v.size, cancel, handle: Some(h), finished: false, err: None, paused: false, files: v.files.clone(), speed: 0.0, t_mark: Instant::now(), d_mark: 0 });
+                self.downloads.push(Download { key, repo: repo.clone(), quant: quant.clone(), done: 0, total: v.size, cancel, handle: Some(h), finished: false, err: None, paused: false, files: v.files.clone(), eng: None, speed: 0.0, t_mark: Instant::now(), d_mark: 0 });
                 self.save_downloads();
                 self.toast(format!("Downloading {repo} {quant}"), false);
                 return t;
@@ -1275,7 +1301,7 @@ impl App {
                     if self.downloads.iter().any(|d| d.key == key) { continue; }
                     let files = vec![(file, size)];
                     let (t, h, cancel) = Self::run_hf(&key, &repo, files.clone());
-                    self.downloads.push(Download { key, repo, quant: "vision".into(), done: 0, total: size, cancel, handle: Some(h), finished: false, err: None, paused: false, files, speed: 0.0, t_mark: Instant::now(), d_mark: 0 });
+                    self.downloads.push(Download { key, repo, quant: "vision".into(), done: 0, total: size, cancel, handle: Some(h), finished: false, err: None, paused: false, files, eng: None, speed: 0.0, t_mark: Instant::now(), d_mark: 0 });
                     tasks.push(t);
                 }
                 if !tasks.is_empty() {
@@ -1300,6 +1326,7 @@ impl App {
                 }
                 if self.downloads.iter().any(|d| d.key == key && (d.finished || d.err.is_some())) { self.save_downloads(); }
                 if let Some(p) = done_path {
+                    if self.downloads.iter().any(|d| d.key == key && d.eng.is_some()) { return self.handoff_task(&key); }
                     if p.to_string_lossy().to_lowercase().contains("mmproj") {
                         // a model already loaded without its eyes starts again with them next time
                         let here = self.settings.active_model.as_deref().is_some_and(|m| std::path::Path::new(m).parent() == p.parent());
@@ -1318,7 +1345,7 @@ impl App {
                     d.cancel.store(true, Ordering::Relaxed);
                     if let Some(h) = d.handle.take() { h.abort(); }
                     d.err = Some("Cancelled".into()); d.paused = false; d.speed = 0.0;
-                    hf::discard(&d.repo, &d.files);
+                    match &d.eng { Some(e) => hf::engine_discard(&e.files), None => hf::discard(&d.repo, &d.files) }
                 }
                 self.save_downloads();
             }
@@ -1336,7 +1363,7 @@ impl App {
             Msg::EngTab(b) => { self.eng_tab = b; if b { self.screen = Screen::Models; return self.engine_poll_task(); } }
             Msg::EngStart => { self.eng_state = EngState::Starting; return Self::engine_task(); }
             Msg::EngStarted(r) => match r {
-                Ok((h, hw)) => { self.eng_warm = 20; self.eng = Some(h); self.eng_hw = Some(hw); self.eng_state = EngState::Ready; return Task::batch([self.engine_token_task(), self.engine_catalog_task(), self.engine_poll_task()]); }
+                Ok((h, hw)) => { self.eng_warm = 20; self.eng = Some(h); self.eng_hw = Some(hw); self.eng_state = EngState::Ready; let mut tasks = vec![self.engine_token_task(), self.engine_catalog_task(), self.engine_poll_task()]; tasks.extend(self.downloads.iter().filter(|d| d.finished && d.eng.is_some()).map(|d| self.handoff_task(&d.key))); return Task::batch(tasks); }
                 Err(e) => self.eng_state = EngState::Failed(e),
             },
             Msg::EngCatalog(r) => { self.eng_cataloging = false; match r {
@@ -1372,11 +1399,62 @@ impl App {
                 let d: Vec<_> = d.into_iter().filter(|x| !self.eng_paused.iter().any(|p| p.id == x.id && p.model == x.model)).collect();
                 self.eng_have = have.into_iter().chain(d.iter().filter(|x| x.finished).map(|x| x.model.clone())).collect(); self.eng_dls = d;
                 if done_now { self.eng_warm = 10; self.want_scan = true; }
+                // the engine picks unfinished downloads of its own back up after a restart: carry those on here
+                let theirs = self.eng_dls.iter().find(|d| d.stage == "Downloading" && d.failed.is_none() && !self.eng_taken.contains(&d.model) && self.eng_recs.iter().any(|r| r.id == d.model)).cloned();
+                if let (Some(d), Some(h)) = (theirs, self.eng.clone()) {
+                    self.eng_taken.insert(d.model.clone());
+                    let name = self.eng_name(&d.model);
+                    self.eng_paused.retain(|p| p.model != d.model);
+                    self.eng_paused.push(PausedDl { id: d.id.clone(), model: d.model.clone(), name, done: d.done, total: d.total });
+                    self.eng_dls.retain(|x| x.id != d.id);
+                    self.save_downloads();
+                    return Task::perform(async move { let r = crate::engine::pause_download(&h, &d.id).await; if r.is_ok() { tokio::time::sleep(std::time::Duration::from_secs(2)).await; } (d, r) }, |(d, r)| Msg::EngTakeover(d.id, d.model, r));
+                }
             },
             Msg::EngDownload(id) => {
-                let (Some(h), Some(rec)) = (self.eng.clone(), self.eng_recs.iter().find(|r| r.id == id).cloned()) else { return Task::none() };
+                let Some(rec) = self.eng_recs.iter().find(|r| r.id == id).cloned() else { return Task::none() };
+                let key = format!("eng|{id}");
+                if self.downloads.iter().any(|d| d.key == key && d.err.is_none()) { return Task::none(); }
                 self.toast("Starting download…", false);
-                return Task::perform(async move { crate::engine::download_model(&h, &rec).await }, |r| match r { Ok(()) => Msg::EngPoll, e => Msg::EngNoop(e) });
+                let mut want = vec![(rec.repo.clone(), rec.rev.clone(), rec.path.clone())];
+                if let Some(p) = &rec.projector { want.push((rec.repo.clone(), rec.rev.clone(), p.clone())); }
+                if let Some(d) = &rec.drafter { want.push(d.clone()); }
+                return Task::perform(hf::engine_files(want), move |r| Msg::EngFiles(Box::new(rec.clone()), r));
+            }
+            Msg::EngFiles(rec, r) => {
+                let files = match r { Ok(f) => f, Err(e) => { self.toast(short_err(&e), true); return Task::none() } };
+                let key = format!("eng|{}", rec.id);
+                if self.downloads.iter().any(|d| d.key == key && d.err.is_none()) { return Task::none(); }
+                // the engine must not be writing these files while we are
+                let busy = self.eng_dls.iter().any(|d| d.model == rec.id && !d.finished && d.failed.is_none() && d.stage != "Paused");
+                if busy { return Task::none(); }
+                hf::engine_adopt(&files);
+                let mut tasks = vec![];
+                if let (Some(i), Some(h)) = (self.eng_paused.iter().position(|p| p.model == rec.id), self.eng.clone()) {
+                    let p = self.eng_paused.remove(i);
+                    tasks.push(Task::perform(async move { crate::engine::cancel_download(&h, &p.id).await }, Msg::EngNoop));
+                }
+                let total = files.iter().map(|f| f.size).sum();
+                let done = hf::engine_on_disk(&files);
+                let (t, h, cancel) = Self::run_engine(&key, files.clone());
+                tasks.push(t);
+                self.downloads.retain(|d| d.key != key);
+                self.downloads.push(Download { key, repo: rec.repo.clone(), quant: rec.variant.clone(), done, total, cancel, handle: Some(h), finished: false, err: None, paused: false, files: vec![], eng: Some(Box::new(EngDl { rec: *rec, files })), speed: 0.0, t_mark: Instant::now(), d_mark: done });
+                self.save_downloads();
+                return Task::batch(tasks);
+            }
+            Msg::EngTakeover(id, model, r) => {
+                if r.is_ok() { return self.update(Msg::EngDownload(model)); }
+                // it carries on in the engine, as it was
+                self.eng_paused.retain(|p| p.id != id); self.save_downloads();
+            }
+            Msg::EngHandoff(key, r) => {
+                match r {
+                    Ok(()) => self.downloads.retain(|d| d.key != key),
+                    Err(e) => { let e = short_err(&e); if let Some(d) = self.downloads.iter_mut().find(|d| d.key == key) { d.err = Some(e.clone()); } self.toast(e, true); }
+                }
+                self.save_downloads(); self.eng_warm = 10;
+                return self.engine_poll_task();
             }
             Msg::EngDlCancel(id) => { let Some(h) = self.eng.clone() else { return Task::none() }; return Task::perform(async move { crate::engine::cancel_download(&h, &id).await }, Msg::EngNoop); }
             Msg::EngDlPause(id) => {
@@ -1390,6 +1468,7 @@ impl App {
             }
             Msg::EngDlPauseFailed(id, e) => { self.eng_paused.retain(|p| p.id != id); self.save_downloads(); self.toast(short_err(&e), true); return self.engine_poll_task(); }
             Msg::EngDlResume(model) => {
+                if self.eng_recs.iter().any(|r| r.id == model) { return self.update(Msg::EngDownload(model)); }
                 let Some(h) = self.eng.clone() else { self.toast("The engine is still starting.", true); return Task::none() };
                 let Some(i) = self.eng_paused.iter().position(|p| p.model == model) else { return Task::none() };
                 let p = self.eng_paused.remove(i);
@@ -1493,14 +1572,18 @@ impl App {
                 if let Some(d) = self.downloads.iter_mut().find(|d| d.key == key && d.paused) {
                     let cancel = Arc::new(AtomicBool::new(false));
                     let k2 = key.clone();
-                    let (t, h) = Task::run(hf::download(d.repo.clone(), d.files.clone(), cancel.clone()), move |e| Msg::Dl(k2.clone(), e)).abortable();
+                    let (t, h) = match &d.eng {
+                        Some(e) => Task::run(hf::engine_download(e.files.clone(), cancel.clone()), move |e| Msg::Dl(k2.clone(), e)).abortable(),
+                        None => Task::run(hf::download(d.repo.clone(), d.files.clone(), cancel.clone()), move |e| Msg::Dl(k2.clone(), e)).abortable(),
+                    };
                     d.cancel = cancel; d.handle = Some(h); d.paused = false; d.t_mark = Instant::now(); d.d_mark = d.done; d.speed = 0.0;
                     self.save_downloads();
                     return t;
                 }
             }
             Msg::ClearDlHistory => {
-                self.downloads.retain(|d| !d.finished && d.err.is_none());
+                self.downloads.retain(|d| d.err.is_none() && (!d.finished || d.eng.is_some()));
+                self.save_downloads();
                 let done: Vec<_> = self.eng_dls.iter().filter(|d| d.finished || d.failed.is_some()).cloned().collect();
                 self.eng_dls.retain(|d| !d.finished && d.failed.is_none());
                 self.eng_dismissed.extend(done.iter().map(|d| (d.id.clone(), d.model.clone())));

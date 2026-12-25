@@ -196,22 +196,26 @@ pub fn dest_dir(repo: &str) -> PathBuf {
 }
 
 pub fn download(repo: String, files: Vec<(String, u64)>, cancel: Arc<AtomicBool>) -> impl futures::Stream<Item = DlEvent> {
+    let dir = dest_dir(&repo);
+    let items = files.iter().map(|(file, size)| Item { url: format!("https://huggingface.co/{repo}/resolve/main/{file}"), repo: repo.clone(), name: file_name(file).to_string(), target: dir.join(file_name(file)), size: *size, have: false }).collect();
+    fetch_all(items, cancel)
+}
+
+struct Item { url: String, repo: String, name: String, target: PathBuf, size: u64, have: bool }
+
+fn fetch_all(files: Vec<Item>, cancel: Arc<AtomicBool>) -> impl futures::Stream<Item = DlEvent> {
     iced::stream::channel(32, async move |mut out: futures::channel::mpsc::Sender<DlEvent>| {
-        let total: u64 = files.iter().map(|f| f.1).sum();
+        let total: u64 = files.iter().map(|f| f.size).sum();
         let mut done_prev: u64 = 0;
-        let dir = dest_dir(&repo);
         let token = crate::hftoken::get();
-        let mut first: Option<PathBuf> = None;
-        for (file, size) in &files {
-            let name = file_name(file).to_string();
-            let final_p = dir.join(&name);
-            if first.is_none() { first = Some(final_p.clone()); }
-            if final_p.exists() && std::fs::metadata(&final_p).map(|m| m.len()).unwrap_or(0) == *size && *size > 0 { done_prev += size; continue; }
-            let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+        let first = files.first().map(|f| f.target.clone()).unwrap_or_default();
+        for Item { url, repo, name, target, size, have } in &files {
+            if *have || (*size > 0 && std::fs::metadata(target).is_ok_and(|m| m.len() == *size)) { done_prev += size; continue; }
+            if let Some(dir) = target.parent() { let _ = std::fs::create_dir_all(dir); }
             let mut told = out.clone();
             // a full channel drops a progress report, never the download
             let mut progress = move |got: u64| { let _ = told.try_send(DlEvent::Progress { done: done_prev + got, total }); };
-            if let Err(e) = crate::fetch::file(&url, token.as_deref(), *size, &final_p, &cancel, &mut progress).await {
+            if let Err(e) = crate::fetch::file(url, token.as_deref(), *size, target, &cancel, &mut progress).await {
                 let e = match (e.starts_with("access refused"), token.is_some()) {
                     (true, false) => format!("{repo} is gated or private. Accept its terms on huggingface.co, then add your token in Settings."),
                     (true, true) => format!("Your token has no access to {repo}. Accept its terms on huggingface.co with the same account."),
@@ -220,11 +224,101 @@ pub fn download(repo: String, files: Vec<(String, u64)>, cancel: Arc<AtomicBool>
                 let _ = out.send(DlEvent::Error(e)).await;
                 return;
             }
-            done_prev += std::fs::metadata(&final_p).map(|m| m.len()).unwrap_or(*size);
+            done_prev += std::fs::metadata(target).map(|m| m.len()).unwrap_or(*size);
         }
         let _ = out.send(DlEvent::Progress { done: total, total }).await;
-        let _ = out.send(DlEvent::Done(first.unwrap())).await;
+        let _ = out.send(DlEvent::Done(first)).await;
     })
+}
+
+// ------------------------------------------------- Nightperch Engine models
+// The app downloads these into the engine's own store, under the names the engine looks for, so
+// that all the engine is left to do is check them.
+
+/// One file of an engine model.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EngFile { pub repo: String, pub rev: String, pub path: String, pub size: u64, pub sha: String }
+impl EngFile {
+    fn repo_dir(&self) -> PathBuf { crate::engine::engine_models_dir().join("hub").join(format!("models--{}", self.repo.replace('/', "--"))) }
+    fn target(&self) -> PathBuf { self.repo_dir().join("blobs").join(format!("lfs-sha256-{}", self.sha)) }
+    /// Whether the engine already keeps this file in a snapshot.
+    fn published(&self) -> bool {
+        std::fs::read_dir(self.repo_dir().join("snapshots")).is_ok_and(|d| d.flatten().any(|s| std::fs::metadata(s.path().join(&self.path)).is_ok_and(|m| m.len() == self.size)))
+    }
+}
+
+/// Which of a repository's files `path` stands for: itself, or every shard of a split model.
+fn wanted(path: &str, file: &str) -> bool {
+    if path == file { return true; }
+    let Some((stem, of)) = path.strip_suffix(".gguf").and_then(|p| p.rsplit_once("-00001-of-")) else { return false };
+    file.strip_suffix(".gguf").and_then(|f| f.strip_prefix(stem)).and_then(|f| f.strip_prefix('-')).and_then(|f| f.split_once("-of-")).is_some_and(|(n, m)| m == of && n.len() == of.len() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The sizes and checksums of `want`, each a (repository, revision, path).
+pub async fn engine_files(want: Vec<(String, String, String)>) -> Result<Vec<EngFile>, String> {
+    let client = reqwest::Client::builder().user_agent("Nightperch").connect_timeout(std::time::Duration::from_secs(20)).timeout(std::time::Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+    let mut out: Vec<EngFile> = vec![];
+    for (repo, rev, path) in want {
+        let folder = path.rsplit_once('/').map(|p| format!("/{}", p.0)).unwrap_or_default();
+        let mut found = false;
+        // a pinned revision that has gone is looked for on main, as the engine does
+        for rev in [rev.as_str(), "main"] {
+            let mut next = Some(format!("https://huggingface.co/api/models/{repo}/tree/{rev}{folder}"));
+            while let Some(url) = next.take() {
+                let r = crate::hftoken::authorize(client.get(url)).send().await.map_err(|e| format!("couldn't reach Hugging Face: {e}"))?;
+                if r.status() == reqwest::StatusCode::NOT_FOUND { break; }
+                let r = r.error_for_status().map_err(refused)?;
+                next = r.headers().get(reqwest::header::LINK).and_then(|v| v.to_str().ok()).and_then(|l| l.split(',').find(|p| p.contains("rel=\"next\""))).and_then(|p| Some(p.split_once('<')?.1.split_once('>')?.0.to_string()));
+                let v: Value = r.json().await.map_err(|e| e.to_string())?;
+                for f in v.as_array().into_iter().flatten() {
+                    let (Some(p), Some(sha), Some(size)) = (f["path"].as_str(), f["lfs"]["oid"].as_str(), f["lfs"]["size"].as_u64()) else { continue };
+                    if !wanted(&path, p) { continue; }
+                    found = true;
+                    if !out.iter().any(|o| o.sha == sha && o.repo == repo) { out.push(EngFile { repo: repo.clone(), rev: rev.to_string(), path: p.to_string(), size, sha: sha.to_string() }); }
+                }
+            }
+            if found { break; }
+        }
+        if !found { return Err(format!("{repo} no longer has {path}")); }
+    }
+    Ok(out)
+}
+
+pub fn engine_download(files: Vec<EngFile>, cancel: Arc<AtomicBool>) -> impl futures::Stream<Item = DlEvent> {
+    let items = files.iter().map(|f| Item { url: format!("https://huggingface.co/{}/resolve/{}/{}", f.repo, f.rev, f.path), repo: f.repo.clone(), name: file_name(&f.path).to_string(), target: f.target(), size: f.size, have: f.published() }).collect();
+    fetch_all(items, cancel)
+}
+
+/// Take over what the engine's own downloader had fetched of these files: the part it vouches for
+/// is a plain start of the file, which the downloader carries on from (and checks at the end).
+pub fn engine_adopt(files: &[EngFile]) {
+    for f in files {
+        let target = f.target();
+        let beside = |s: &str| { let mut p = target.clone().into_os_string(); p.push(s); PathBuf::from(p) };
+        let (partial, record) = (beside(".incomplete"), beside(".integrity"));
+        if target.exists() || crate::fetch::partial(&target).exists() { continue; }
+        let Some(done) = std::fs::read(&record).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["completed_bytes"].as_u64()) else { continue };
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(&partial) else { continue };
+        if done == 0 || done >= f.size || file.metadata().map(|m| m.len()).unwrap_or(0) < done || file.set_len(done).is_err() { continue; }
+        drop(file);
+        if std::fs::rename(&partial, beside(".part")).is_ok() { let _ = std::fs::remove_file(&record); }
+    }
+}
+
+pub fn engine_on_disk(files: &[EngFile]) -> u64 {
+    files.iter().map(|f| if f.published() { f.size } else { std::fs::metadata(f.target()).map(|m| m.len()).unwrap_or_else(|_| crate::fetch::downloaded(&f.target())) }).sum()
+}
+
+/// Remove what a cancelled engine download left: unfinished files, and whole ones the engine has
+/// not taken in (those it has keep a record beside them).
+pub fn engine_discard(files: &[EngFile]) {
+    for f in files {
+        let target = f.target();
+        crate::fetch::discard(&target);
+        let mut record = target.clone().into_os_string();
+        record.push(".integrity");
+        if !std::path::Path::new(&record).exists() { let _ = std::fs::remove_file(&target); }
+    }
 }
 
 /// Models already on disk: (display name, first-file path, bytes). Indexes the chosen models
@@ -291,4 +385,16 @@ pub fn pretty(raw: &str) -> (String, String) {
         match ch.next() { Some(f) if f.is_alphabetic() => f.to_uppercase().collect::<String>() + ch.as_str(), _ => w.to_string() }
     }).collect();
     (if words.is_empty() { raw.to_string() } else { words.join(" ") }, quant)
+}
+
+#[cfg(test)]
+mod engine_tests {
+    #[test]
+    fn a_split_model_stands_for_all_its_shards_and_nothing_else() {
+        let first = "Q4/big-00001-of-00003.gguf";
+        for n in ["00001", "00002", "00003"] { assert!(super::wanted(first, &format!("Q4/big-{n}-of-00003.gguf"))); }
+        assert!(!super::wanted(first, "Q4/big-00001-of-00004.gguf"));
+        assert!(!super::wanted(first, "Q4/bigger-00001-of-00003.gguf"));
+        assert!(!super::wanted("small.gguf", "small-mmproj.gguf"));
+    }
 }

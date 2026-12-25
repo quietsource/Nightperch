@@ -2352,7 +2352,9 @@ async fn recoverable_download_bytes(
         return expected_size;
     }
     let Some(partial_len) = regular_file_len(&paths.partial).await else {
-        return 0;
+        // A whole blob without a checkpoint (put there by the app) takes no more space; the
+        // download checks its contents before using it.
+        return if regular_file_len(&paths.blob).await == Some(expected_size) { expected_size } else { 0 };
     };
     read_integrity_record(&paths.checkpoint)
         .await
