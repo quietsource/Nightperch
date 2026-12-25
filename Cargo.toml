@@ -1,6 +1,6 @@
 [package]
 name = "nightperch"
-version = "0.2.1"
+version = "0.3.0"
 license = "GPL-3.0-only"
 authors = ["quietsource"]
 edition = "2021"
@@ -29,6 +29,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphic
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Variant", "Win32_UI_Accessibility"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+merman = { version = "0.13", features = ["png", "system-fonts", "bundled-fonts", "parity-svg"] }
 
 [build-dependencies]
 embed-resource = "2"

@@ -135,6 +135,8 @@ impl App {
         if !self.maximized { layers.push(self.resize_edges()); }
         if let Some(s) = self.setup_layer() { layers.push(s); }
         if let Some(p) = self.picker_layer() { layers.push(p); }
+        if let Some(j) = self.jobs_layer() { layers.push(j); }
+        if let Some(v) = self.viewer_layer() { layers.push(v); }
         if let Some(p) = self.update_layer() { layers.push(p); }
         if let Some(d) = self.dialog_layer() { layers.push(d); }
         if let Some(m) = self.menu_layer() { layers.push(m); }
@@ -317,7 +319,9 @@ impl App {
         let mut col = column![top, gap(0.0, 8.0), scrollable(list).style(theme::scroll_style).height(Length::Fill)].spacing(8);
         if let Some(ind) = self.dl_indicator() { col = col.push(ind); }
         if let Some(b) = self.update_button() { col = col.push(b); }
-        let col = col.push(bottom).padding(pad(12.0, 12.0)).width(Length::Fixed(224.0)).height(Length::Fill);
+        // the build's own version, so it moves with every release
+        let version = container(txt(concat!("v", env!("CARGO_PKG_VERSION")), 10.5, alpha(FAINT, 0.75))).padding(Padding { left: 13.0, top: 2.0, ..Padding::ZERO });
+        let col = col.push(bottom).push(version).padding(Padding { bottom: 6.0, ..pad(12.0, 12.0) }).width(Length::Fixed(224.0)).height(Length::Fill);
         container(col).style(move |_| container::Style { background: Some(Background::Color(alpha(hex(0x0B0D11), 0.35))), ..Default::default() }).into()
     }
 
@@ -333,6 +337,10 @@ impl App {
         let mut r = row![].spacing(8).align_y(Alignment::Center);
         if show_toggle { r = r.push(self.icon_btn("tb-toggle", "panel", Some(Msg::ToggleSidebar), MUTED)); }
         r = r.push(crumbs).push(fill());
+        if chat {
+            if self.messages.iter().any(|m| m.role == "tool") { r = r.push(self.icon_btn("tb-flight", "route", Some(Msg::Feat(crate::feat::Act::Flight)), MUTED)); }
+            r = r.push(self.icon_btn("tb-jobs", "clock", Some(Msg::Feat(crate::feat::Act::Jobs(true))), if self.feat.jobs.iter().any(|j| j.enabled) { PRIMARY } else { MUTED }));
+        }
         let ctls = self.window_controls();
         // same inset and height as the sidebar's header row, so the two line up
         let left = mouse_area(container(container(r).center_y(33).width(Length::Fill)).padding(Padding { top: 12.0, right: 8.0, bottom: 0.0, left: 12.0 }).width(Length::Fill).height(45)).on_press(Msg::WinDrag).on_double_click(Msg::WinMax);
@@ -368,8 +376,8 @@ impl App {
                 b = b.push(self.think_header("think-live", -1, open, &label));
                 if open { let n = think_all.chars().count(); let tail: String = if n > 8000 { format!("…{}", think_all.chars().skip(n - 8000).collect::<String>()) } else { think_all.clone() }; b = b.push(self.think_body(tail, true)); }
             }
-            if !l.items.is_empty() {
-                b = b.push(iced::widget::markdown::view(&l.items, iced::widget::markdown::Settings::with_text_size(16.0, &theme::theme())).map(Msg::Link));
+            if !l.segs.is_empty() {
+                b = self.reply_body(b, &l.segs, -1, true);
             } else if think_all.is_empty() && l.calls.is_empty() {
                 let status = match self.prefill { Some((d, t, c)) if t > 0 && d < t => { let skipped = if c > 0 { format!(" · {} cached", fmt_n(c as usize)) } else { String::new() }; format!("Reading prompt {:.0}%{skipped}{}", (d as f32 / t as f32 * 100.0).min(100.0), self.dots()) } _ => format!("Working{}", self.dots()) };
                 b = b.push(txt(status, 14.0, MUTED));
@@ -506,7 +514,14 @@ impl App {
         if skip > 0 {
             col = col.push(container(self.btn("showearlier", Some("up"), &format!("Show {skip} earlier messages"), Some(Msg::ShowEarlier), Look::tonal().w(Length::Shrink).p(pad(7.0, 16.0)), MUTED)).center_x(Length::Fill));
         }
-        for m in vis_msgs.into_iter().skip(skip) { col = col.push(self.message(m)); }
+        let mut turn = None;
+        let mut rest = vis_msgs.into_iter().skip(skip).peekable();
+        while let Some(m) = rest.next() {
+            col = col.push(self.message(m));
+            if m.role == "user" { turn = Some(m.id); }
+            // the undo bar closes off the request whose files it restores
+            if rest.peek().is_none_or(|n| n.role == "user") { if let Some(bar) = turn.and_then(|t| self.rewind_bar(t)) { col = col.push(bar); } }
+        }
         if let Some(l) = &self.live { col = col.push(self.streaming_reply(l)); }
         // the call stays in view while it waits for approval and while it runs
         let waiting = self.pending.as_ref().map(|c| (c, false)).or_else(|| self.running.as_ref().filter(|_| self.busy_tool.is_some()).map(|c| (c, true)));
@@ -518,7 +533,7 @@ impl App {
         scrollable(container(inner).center_x(Length::Fill).padding(pad(10.0, 24.0))).id(SCROLL).on_scroll(Msg::Scrolled).style(theme::scroll_style).height(Length::Fill).into()
     }
     fn msg_visible(&self, m: &crate::store::Msg) -> bool {
-        match m.role.as_str() { "assistant" => self.rendered.get(&m.id).map(|r| !r.think.is_empty() || !r.items.is_empty()).unwrap_or(true), _ => true }
+        match m.role.as_str() { "assistant" => self.rendered.get(&m.id).map(|r| !r.think.is_empty() || !r.segs.is_empty()).unwrap_or(true), _ => true }
     }
     fn think_header<'a>(&self, key: &str, id: i64, open: bool, label: &str) -> El<'a> {
         self.tap(key, row![icon("brain", 13.0, FAINT), txt(label.to_string(), 12.5, MUTED), icon(if open { "down" } else { "right" }, 11.0, FAINT)].spacing(7).align_y(Alignment::Center), Some(Msg::ToggleThink(id)), Look::ghost().w(Length::Shrink).p(pad(4.0, 8.0)).r(10.0))
@@ -536,20 +551,23 @@ impl App {
     /// The app's loading indicator: the Nightperch mark, small.
     pub fn spinner(&self, px: f32) -> El<'_> { crate::art::Art::mini(self.t0.elapsed().as_secs_f32(), px).view() }
     /// True while anything the user is waiting on is loading.
-    pub fn loading_any(&self) -> bool { matches!(self.server, Server::Starting(_)) || self.eng_loading.is_some() || matches!(self.eng_state, EngState::Starting) || (self.eng_tab && self.eng_recs.is_empty() && self.eng.is_some()) || matches!(self.rt, RtState::Installing(_)) }
+    pub fn loading_any(&self) -> bool { self.rich.drawing() || matches!(self.server, Server::Starting(_)) || self.eng_loading.is_some() || matches!(self.eng_state, EngState::Starting) || (self.eng_tab && self.eng_recs.is_empty() && self.eng.is_some()) || matches!(self.rt, RtState::Installing(_)) }
     pub fn dots(&self) -> String { let n = ((self.t0.elapsed().as_secs_f32() * 2.5) as usize) % 4; ".".repeat(n) }
     pub(crate) fn message<'a>(&'a self, m: &'a crate::store::Msg) -> El<'a> {
         let hov = self.hmsg == Some(m.id) && self.live.is_none() && self.busy_tool.is_none();
         let hover_wrap = |c: El<'a>| -> El<'a> { mouse_area(c).on_enter(Msg::HoverMsg(m.id)).on_exit(Msg::UnhoverMsg(m.id)).into() };
         match m.role.as_str() {
             "user" => {
-                let bubble = container(txt(crate::slash::visible(&m.content).to_string(), 16.0, TEXT).width(Length::Shrink)).padding(pad(13.0, 20.0)).max_width(1000).style(|_| {
+                // a press on a surface reads as what was pressed, not as the message the model gets
+                let pressed = crate::a2ui::action_label(&m.content);
+                let said = pressed.unwrap_or_else(|| crate::slash::visible(&m.content).to_string());
+                let bubble = container(txt(said.clone(), 16.0, TEXT).width(Length::Shrink)).padding(pad(13.0, 20.0)).max_width(1000).style(|_| {
                     // manga speech bubble: round everywhere except the sharp corner pointing back at the speaker
                     let f = theme::cur_fade();
                     let radius = iced::border::Radius { top_left: 22.0, top_right: 22.0, bottom_right: 2.0, bottom_left: 22.0 };
                     container::Style { background: Some(Background::Color(fa(f, hex(0x262A33)))), border: Border { color: fa(f, alpha(Color::WHITE, 0.09)), width: 1.0, radius }, ..Default::default() }
                 });
-                let acts: El<'a> = if hov { row![fill(), self.act(format!("cp{}", m.id), "copy", "Copy", Msg::CopyText(crate::slash::visible(&m.content).to_string())), self.act(format!("rw{}", m.id), "undo", "Rewind", Msg::Rewind(m.id))].spacing(2).height(30).align_y(Alignment::Center).into() } else { space().height(30).into() };
+                let acts: El<'a> = if hov { row![fill(), self.act(format!("cp{}", m.id), "copy", "Copy", Msg::CopyText(said.clone())), self.act(format!("rw{}", m.id), "undo", "Rewind", Msg::Rewind(m.id))].spacing(2).height(30).align_y(Alignment::Center).into() } else { space().height(30).into() };
                 // what was sent with the message sits on top of it
                 let mut sent: Column<'a, Msg> = column![].spacing(6);
                 let files = crate::attach::heads(&m.content);
@@ -580,8 +598,9 @@ impl App {
                         b = b.push(self.think_header(&format!("think{}", m.id), m.id, open, &label));
                         if open { b = b.push(self.think_body(r.think.clone(), false)); }
                     }
-                    if !r.items.is_empty() { b = b.push(iced::widget::markdown::view(&r.items, iced::widget::markdown::Settings::with_text_size(16.0, &theme::theme())).map(Msg::Link)); }
+                    b = self.reply_body(b, &r.segs, m.id, false);
                 }
+                if let Some(receipts) = self.receipt_row(m.id) { b = b.push(receipts); }
                 let mut foot = row![].spacing(2).align_y(Alignment::Center).height(30);
                 if hov { let plain = self.rendered.get(&m.id).map(|r| r.plain.clone()).unwrap_or_default(); foot = foot.push(self.act(format!("cp{}", m.id), "copy", "Copy", Msg::CopyText(plain))).push(self.act(format!("rg{}", m.id), "refresh", "Regenerate", Msg::Regen(m.id))).push(gap(8.0, 0.0)); }
                 if let Some(line) = self.stats.get(&m.id).map(stat_line).filter(|l| !l.is_empty()) { foot = foot.push(txt(line, 12.0, FAINT)); }

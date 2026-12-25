@@ -31,6 +31,8 @@ pub const HOTKEYS: [(&str, &str); 5] = [("ctrl+alt+n", "Ctrl+Alt+N"), ("ctrl+shi
 pub enum Event { Show, Voice, Summon, NewChat, Quit, Hotkey(Result<(), String>) }
 
 static SINK: Mutex<Option<UnboundedSender<Event>>> = Mutex::new(None);
+/// Title and words of the next balloon.
+static NOTE: Mutex<Option<(String, String)>> = Mutex::new(None);
 static EARLY: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static ICON_UP: AtomicBool = AtomicBool::new(false);
@@ -140,6 +142,10 @@ unsafe fn add_icon(w: HWND) {
 }
 
 /// A one-off balloon from the tray icon.
+pub fn tell(title: &str, body: &str) {
+    *NOTE.lock().unwrap() = Some((title.to_string(), body.to_string()));
+    notice();
+}
 pub fn notice() {
     let w = WINDOW.load(Ordering::SeqCst);
     if w != 0 { unsafe { PostMessageW(w as HWND, NOTICE, 0, 0); } }
@@ -294,8 +300,9 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         NOTICE => {
             let mut d = icon_data(w);
             d.uFlags = NIF_INFO;
-            put(&mut d.szInfoTitle, "Nightperch is still running");
-            put(&mut d.szInfo, "It's in the system tray. Right-click the icon to quit.");
+            let (title, body) = NOTE.lock().unwrap().take().unwrap_or_else(|| ("Nightperch is still running".into(), "It's in the system tray. Right-click the icon to quit.".into()));
+            put(&mut d.szInfoTitle, &title);
+            put(&mut d.szInfo, &body);
             Shell_NotifyIconW(NIM_MODIFY, &d);
         }
         // Explorer restarted and forgot every tray icon

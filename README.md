@@ -21,6 +21,19 @@ Windows SmartScreen may warn you the first time.
   gets its vision file downloaded with it.
 - **Per-model settings** – context, GPU offload, batching, KV cache quantization, sampling and more.
 - **Projects and gated tools** – file, shell, browser, PC-control and MCP tools, confined per project, with ask-first approvals.
+- **Interfaces in the chat (A2UI)** – the model can answer with real controls (forms, choices, sliders, tabs, buttons)
+  following [A2UI](https://github.com/a2ui-project/a2ui) 1.0; what you enter goes back to it when you press a button.
+  Surfaces are data drawn by Nightperch, never code, and nothing is fetched from the web without your click.
+- **Mermaid diagrams** – drawn inside the app (by [merman](https://github.com/Latias94/merman), a Rust port of Mermaid;
+  no browser needed), with zoom and pan, PNG and SVG export, and a tool the model uses to check and save them.
+- **Receipts** – after work with tools, names, addresses and figures in the answer that appear nowhere in what the model
+  read are listed, so you know what to check. Plain text matching, no second model.
+- **Flight path** – one click draws what the agent actually did in a chat: each request, file, command and page.
+- **Rewind** – undo (or redo) every file the agent changed for a request, shell commands included, without git. Files
+  you have edited since are left alone. Dependency, build and `.git` folders are not covered, nor is anything outside
+  the workspace.
+- **Night Shift** – `/schedule weekdays 9am …` runs a request on time, from the tray if need be, loads the model for it,
+  frees it afterwards and tells you when it is done. Anything needing approval is refused.
 - **Live voice conversations** – press the microphone (or Ctrl+Alt+Space from anywhere) to open a live screen where the
   Nightperch bird listens, thinks and speaks with you. It waits for you to finish your thought and stops when you talk
   over it. First launch offers to install the voice engine (about 1 GB) and pick one of 28 voices; you can also do it

@@ -286,6 +286,7 @@ impl App {
 
     /// Send words as a message, leaving whatever is half-typed in the box alone.
     pub(crate) fn send_spoken(&mut self, text: String) -> Task<Msg> {
+        self.feat.unattended = false;
         let typed = std::mem::replace(&mut self.composer, text_editor::Content::with_text(&text));
         let files = std::mem::take(&mut self.attachments);
         let task = self.send();

@@ -42,6 +42,7 @@ pub enum Msg {
     Composer(text_editor::Action), Send, Stop, Llm(LlmEvent), ToolDone(String, Result<String, String>), Approve(bool), Deny,
     // live conversation and the on-screen bar
     Voice(crate::voice::Event), Overlay(crate::overlay::Event), VoiceToggle, VoiceMute, VoiceOutput, VoiceInstall, VoicePick(u8), VoiceSample(u8), VoiceSpeed(f32), LiveControl, LiveAsk, LivePick(Option<crate::live::Pick>), SetMic(String), Projectors(Result<Vec<(String, String, u64)>, String>), SetSpeaker(String), SetupDone, NamePick(String), NameType(String), NameSave, NameSkip, ToggleWake,
+    Rich(crate::rich::Act), Feat(crate::feat::Act),
     UpdateFound(Option<crate::update::Release>), UpdateOpen, UpdateClose, UpdateStart, UpdateCancel, Updating(crate::update::Event), ToggleUpdates,
     TogglePerm(&'static str), ToggleApproval, ToggleRamBuffer,
     // runtime & server
@@ -80,8 +81,8 @@ pub struct Stat { pub tok_s: f32, pub tokens: u32, pub think_secs: f32, /// prom
     #[serde(default)] pub prompt: u32, #[serde(default)] pub cached: u32 }
 
 /// `plain` is the reply as copied: no thinking, no tool-call syntax.
-pub struct Rendered { pub think: String, pub items: Vec<markdown::Item>, pub plain: String }
-pub struct Live { pub conv_id: String, pub text: String, pub think: String, pub handle: Option<task::Handle>, pub items: Vec<markdown::Item>, pub calls: Vec<crate::livecall::LiveCall>, /// files being rewritten, as they were
+pub struct Rendered { pub think: String, pub segs: Vec<crate::rich::Seg>, pub plain: String }
+pub struct Live { pub conv_id: String, pub text: String, pub think: String, pub handle: Option<task::Handle>, pub segs: Vec<crate::rich::Seg>, pub calls: Vec<crate::livecall::LiveCall>, /// files being rewritten, as they were
     pub before: HashMap<String, String>, pub dirty: bool, pub first: Option<Instant>, pub last: Instant, pub ntok: u32, pub think_t0: Option<Instant>, pub think_end: Option<Instant> }
 pub struct Download { pub key: String, pub repo: String, pub quant: String, pub done: u64, pub total: u64, pub cancel: Arc<AtomicBool>, pub handle: Option<task::Handle>, pub finished: bool, pub err: Option<String>, pub paused: bool, pub files: Vec<(String, u64)>, pub speed: f32, pub t_mark: Instant, pub d_mark: u64 }
 /// A Hugging Face download that has not finished, kept so it continues after a restart.
@@ -102,7 +103,7 @@ pub enum Server { Off, Starting(String), On { port: u16, model: String }, Failed
 pub type StoredMsg = crate::store::Msg;
 
 pub struct App {
-    pub store: Store, pub settings: Settings,
+    pub store: Store, pub settings: Settings, pub rich: crate::rich::Rich, pub feat: crate::feat::Features, pub ui_errors: Vec<String>,
     pub screen: Screen, pub anims: Anims, pub hover: HashSet<String>, pub t0: Instant,
     pub workspaces: Vec<Workspace>, pub convs: Vec<Conversation>, pub cur: Option<String>,
     pub messages: Vec<StoredMsg>, pub rendered: HashMap<i64, Rendered>, pub expanded: HashSet<i64>,
@@ -145,11 +146,12 @@ const ROOMY_CTX: usize = 12_000;
 impl App {
     pub fn boot() -> (App, Task<Msg>) {
         crate::contain::sweep_strays();
+        std::thread::spawn(crate::rewind::sweep);
         let store = Store::open().expect("database");
         crate::neural::attach(&store);
         let settings = store.settings();
         let mut app = App {
-            settings, screen: Screen::Board, anims: Anims::default(), hover: HashSet::new(), t0: Instant::now(),
+            settings, rich: Default::default(), feat: Default::default(), ui_errors: vec![], screen: Screen::Board, anims: Anims::default(), hover: HashSet::new(), t0: Instant::now(),
             workspaces: store.workspaces(), convs: store.conversations(), cur: None, messages: vec![], rendered: HashMap::new(), expanded: HashSet::new(),
             composer: text_editor::Content::new(), live: None, report: None, inspector: false,
             queue: vec![], pending: None, session_allow: HashSet::new(), busy_tool: None, running: None, in_flight: vec![], tool_handle: None, focused: true, rounds: 0, skill_mode: false, skill_saved: false, resume_after_start: false, compaction: None,
@@ -163,6 +165,7 @@ impl App {
             conn_tab: false, ep_kind: "openai".into(), ep_name: String::new(), ep_base: String::new(), ep_key: String::new(), ep_models: String::new(), ep_ctx: "128000".into(), ep_busy: HashSet::new(), ep_err: Default::default(),
             cache_last: None, prefill: None, cache_total: (0, 0), dl_panel: false, rt_seen: false, rt_handle: None, loaded_ctx: 0, want_scan: false, scan_toast: false, diff_tot: (0, 0), ctx_mark: 0, show_all: false, last_parse: Instant::now(), hmsg: None, stats: HashMap::new(), last_stat: None, follow: true, think_follow: true, scroll_y: 0.0, scroll_h: 0.0, think_y: 0.0, jump: None, marks: vec![], scrub: None, scrub_at: None, last_measure: Instant::now(), sk_open: false, conn_add: None, set_tab: 0, collapsed: HashSet::new(), attachments: vec![], slash_sel: 0, slash_closed: false, talk: Default::default(), todos: vec![], todos_hidden: false, todos_folded: false, fixups: 0, nudges: 0, menu: None, dialog: None, hidden: false, tray_told: false, usage: None, new_ws: None, proj_menu: false, sidebar_open: true, maximized: false, hw: Hardware::default(), cfg_for: None, cfg_edit: HashMap::new(), cfg_dirty: false, gguf: HashMap::new(), gguf_want: vec![], store,
         };
+        app.load_jobs();
         if let Some(r) = app.remote() { app.server = Server::On { port: 0, model: r.model.clone() }; app.loaded_ctx = r.ep.ctx.max(1024); }
         app.anims.snap("enter", 0.0, 1.0);
         app.anims.snap("side", 1.0, 1.0);
@@ -233,9 +236,10 @@ impl App {
         }
         if shot.as_deref() == Some("name") { app.talk.setup = true; app.ask_name(); }
         if shot.as_deref() == Some("live") { app.demo_live(); }
+        if let Some(s @ ("rich" | "proof" | "flight" | "jobs" | "zoom")) = shot.as_deref() { app.demo_features(s); tasks.push(app.take_diagrams()); }
         if eng_boot { tasks.push(Self::engine_task()); }
         if std::env::var("NIGHTPERCH_DEMO_DL").is_err() { tasks.extend(app.restore_downloads()); }
-        if matches!(app.rt, RtState::Missing) && app.settings.auto_runtime && demo.is_none() { tasks.push(app.start_install()); }
+        if matches!(app.rt, RtState::Missing) && app.settings.auto_runtime && demo.is_none() && shot.is_none() { tasks.push(app.start_install()); }
         for s in app.store.mcp_servers().into_iter().filter(|s| s.enabled) {
             app.mcp_busy.insert(s.id.clone());
             let id = s.id.clone();
@@ -260,7 +264,7 @@ impl App {
         self.server = Server::On { port: 0, model: "Demo".into() }; self.loaded_ctx = 65536;
         self.screen = Screen::Chat; self.anims.snap("enter", 1.0, 1.0);
         self.cache_last = Some((1065, 1001));
-        self.live = Some(Live { conv_id: cid, text: String::new(), think: String::new(), handle: None, items: vec![], calls: vec![], before: HashMap::new(), dirty: false, first: None, last: Instant::now(), ntok: 0, think_t0: None, think_end: None });
+        self.live = Some(Live { conv_id: cid, text: String::new(), think: String::new(), handle: None, segs: vec![], calls: vec![], before: HashMap::new(), dirty: false, first: None, last: Instant::now(), ntok: 0, think_t0: None, think_end: None });
         let reply = "## A small logger\n\nIt has **three levels** and writes to `stderr`:\n\n```rust\n#[derive(Debug, PartialEq, PartialOrd)]\npub enum Level { Info, Warn, Error }\n\npub fn log(min: &Level, level: Level, msg: &str) {\n    if level >= *min {\n        eprintln!(\"[{level:?}] {msg}\");\n    }\n}\n```\n\n- **Info** is for progress.\n- **Warn** is for things you can recover from.\n- **Error** means it failed, and this **bold text is still being typ".to_string();
         // a reply that is mostly tool calls, to watch them being written
         let reply = if std::env::var("NIGHTPERCH_DEMO_TOOL").is_ok() {
@@ -301,6 +305,7 @@ impl App {
         else if self.busy() || self.loading_any() { s.push(iced::time::every(Duration::from_millis(if self.focused { 45 } else { 100 })).map(Msg::Frame)); }
         if self.eng.is_some() && (self.screen == Screen::Models || self.eng_tab || self.eng_dls.iter().any(|d| !d.finished && d.failed.is_none()) || self.eng_loading.is_some() || self.eng_warm > 0) { s.push(iced::time::every(Duration::from_millis(1500)).map(|_| Msg::EngPoll)); }
         if self.settings.monitor && (self.live.is_some() || self.busy_tool.is_some()) { s.push(iced::time::every(Duration::from_millis(1000)).map(|_| Msg::SampleUsage)); }
+        if self.feat.jobs.iter().any(|j| j.enabled) { s.push(iced::time::every(Duration::from_secs(20)).map(|_| Msg::Feat(crate::feat::Act::Tick))); }
         if self.toast.is_some() { s.push(iced::time::every(Duration::from_millis(400)).map(|_| Msg::Tick)); }
         Subscription::batch(s)
     }
@@ -404,9 +409,15 @@ impl App {
     pub(crate) fn render(&mut self, m: &StoredMsg) {
         let (think, vis) = llm::split_think(&m.content);
         let shown = tools::strip_calls(&vis);
-        self.rendered.insert(m.id, Rendered { think, items: markdown::parse(&shown).collect(), plain: shown });
+        let segs = self.rich.segments(&shown);
+        self.rendered.insert(m.id, Rendered { think, segs, plain: shown });
     }
     fn read_todos(&self, cid: &str) -> Vec<crate::tools::Todo> { self.store.kv_get(&format!("todos:{cid}")).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default() }
+    /// Bring the chat's surfaces up to date with one reply; returns what was wrong in it.
+    fn apply_ui(&mut self, id: i64) -> Vec<String> {
+        let Some(shown) = self.rendered.get(&id).map(|r| r.plain.clone()) else { return vec![] };
+        self.rich.apply(id, &shown)
+    }
     pub fn working(&self) -> bool { self.live.is_some() || self.busy_tool.is_some() || self.pending.is_some() }
     /// End whatever the model is doing in the open chat, keeping what it already wrote.
     pub(crate) fn abort_turn(&mut self) {
@@ -432,23 +443,31 @@ impl App {
         self.todos = self.read_todos(id); self.todos_hidden = false;
         self.messages = self.store.messages(id);
         self.rendered.clear();
+        self.rich.ui.clear(); self.rich.live.clear(); self.rich.viewing = None;
+        self.load_ui(id);
         let ms = self.messages.clone();
         self.stats.clear();
-        for m in &ms { if m.role == "assistant" { self.render(m); if let Some(st) = self.store.kv_get(&format!("stat:{}", m.id)).and_then(|j| serde_json::from_str::<Stat>(&j).ok()) { self.stats.insert(m.id, st); } } }
+        for m in &ms { if m.role == "assistant" { self.render(m); self.apply_ui(m.id); if let Some(st) = self.store.kv_get(&format!("stat:{}", m.id)).and_then(|j| serde_json::from_str::<Stat>(&j).ok()) { self.stats.insert(m.id, st); } } }
         self.report = kept; self.live = None; self.queue.clear(); self.pending = None; self.rounds = 0; self.show_all = false; self.ctx_mark = 0;
         self.recompute_diff();
+        self.feat.receipts.clear();
+        self.load_rewinds();
+        for id in ms.iter().filter(|m| m.role == "assistant").map(|m| m.id) { self.audit(id); }
     }
+    pub(crate) fn load_conversation(&mut self, id: &str) { self.load_conv(id) }
     fn attach_stat(&mut self) {
         if let (Some(st), Some(m)) = (self.last_stat.take(), self.messages.last()) {
             if m.role == "assistant" { self.store.kv_set(&format!("stat:{}", m.id), &serde_json::to_string(&st).unwrap_or_default()); self.stats.insert(m.id, st); }
         }
     }
-    fn push_msg(&mut self, role: &str, content: &str) {
+    pub(crate) fn push_msg(&mut self, role: &str, content: &str) {
         if role == "tool" && !self.in_flight.is_empty() && ["write_file", "edit_file"].iter().any(|n| content.starts_with(&format!("<tool_result name=\"{n}\""))) { self.in_flight.remove(0); }
         let Some(c) = self.cur.clone() else { return };
         let m = self.store.add_message(&c, role, content);
+        let id = m.id;
         if role == "assistant" { self.render(&m); }
         self.messages.push(m);
+        if role == "assistant" { self.ui_errors = self.apply_ui(id); self.audit(id); }
         if role == "tool" { self.recompute_diff(); }
     }
     pub(crate) fn go(&mut self, s: Screen) {
@@ -580,9 +599,25 @@ impl App {
         let c = self.store.new_conversation(self.new_ws.as_deref());
         self.refresh(); self.load_conv(&c.id); c.id
     }
+    /// Send words the user did not type in the box (a button on a surface, a request to fix something),
+    /// leaving whatever is in the box alone.
+    pub(crate) fn send_text(&mut self, text: &str) -> Task<Msg> {
+        if self.working() { self.toast("Wait for the reply to finish first.", true); return Task::none(); }
+        self.ensure_conv();
+        self.follow = true; self.jump = None; self.scrub_at = None; self.fixups = 0; self.nudges = 0;
+        self.rich.viewing = None;
+        self.feat.unattended = false;
+        self.push_msg("user", text);
+        self.skill_mode = false; self.skill_saved = false; self.rounds = 0; self.queue.clear(); self.talk.opened = false;
+        self.refresh();
+        let t = self.start_generation();
+        Task::batch([t, self.scroll_end()])
+    }
     pub(crate) fn send(&mut self) -> Task<Msg> {
         let text = self.composer.text().trim().to_string();
         if (text.is_empty() && self.attachments.is_empty()) || self.live.is_some() || self.busy_tool.is_some() || self.pending.is_some() { return Task::none(); }
+        if self.local_command(&text) { self.composer = text_editor::Content::new(); return Task::batch([self.take_diagrams()]); }
+        self.feat.unattended = false;
         let note = match self.slash_note(&text) { Ok(n) => n, Err(why) => { self.toast(why, true); return Task::none(); } };
         let cid = self.ensure_conv();
         self.composer = text_editor::Content::new();
@@ -640,6 +675,11 @@ impl App {
             sys.push_str("\n\n"); sys.push_str(crate::guard::COMPUTER);
             if !self.sees_images() { sys.push_str("\n- You cannot see pictures: work from the control names that look gives you."); }
         }
+        if !self.talk.on {
+            // small context windows get the short form: the full one costs several hundred tokens
+            if self.ctx_window() >= ROOMY_CTX { sys.push_str("\n\n"); sys.push_str(crate::a2ui::PROMPT); }
+            sys.push_str("\n\n## Diagrams\nTo draw a diagram (flowchart, sequence, class, state, ER, gantt, pie, mindmap, timeline and every other Mermaid kind), write a ```mermaid fenced block; it is shown as a picture. Put labels containing brackets or punctuation in double quotes.");
+        }
         if self.talk.on {
             sys.push_str("\n\n"); sys.push_str(crate::guard::SPOKEN);
             if !self.settings.assistant_name.is_empty() { sys.push_str(&format!("\n- The user has named you {}; answer to it.", self.settings.assistant_name)); }
@@ -659,7 +699,7 @@ impl App {
         self.ctx_mark = self.messages.last().map(|m| m.id).unwrap_or(0);
         self.think_follow = true; self.think_y = 0.0;
         self.new_reply();
-        self.live = Some(Live { conv_id: conv.id, text: String::new(), think: String::new(), handle: None, items: vec![], calls: vec![], before: HashMap::new(), dirty: false, first: None, last: Instant::now(), ntok: 0, think_t0: None, think_end: None });
+        self.live = Some(Live { conv_id: conv.id, text: String::new(), think: String::new(), handle: None, segs: vec![], calls: vec![], before: HashMap::new(), dirty: false, first: None, last: Instant::now(), ntok: 0, think_t0: None, think_end: None });
         // memory assembly (DB + embeddings) runs off the UI thread so sending never hitches the window
         Task::perform(async move {
             tokio::task::spawn_blocking(move || memory::build(&store, &convc, wsc.as_ref(), &sys, ctx, maxt, &convs)).await.map_err(|e| e.to_string())
@@ -685,6 +725,12 @@ impl App {
         let (_, vis) = llm::split_think(&text);
         let calls = tools::parse_calls(&vis);
         if calls.is_empty() {
+            let wrong = std::mem::take(&mut self.ui_errors);
+            if !wrong.is_empty() && self.fixups < 1 && self.cur.as_deref() == Some(&cid) {
+                self.fixups += 1;
+                self.push_msg("tool", &format!("<tool_result name=\"interface_check\" status=\"error\">\nThe a2ui block could not be shown properly:\n- {}\nSend a corrected a2ui block with the same surfaceId.\n</tool_result>", wrong.join("\n- ")));
+                return Task::batch([self.generate(), self.scroll_end()]);
+            }
             if self.settings.full_code && self.fixups < 2 && self.cur.as_deref() == Some(&cid) {
                 if let Some(ask) = crate::guard::check_reply(&vis) {
                     self.fixups += 1;
@@ -736,7 +782,11 @@ impl App {
                     let cls = class_key(def.class);
                     // sending, paying and deleting wait for a yes whatever the setting is
                     let hands_free = self.talk.on && !self.settings.live_ask && matches!(def.class, tools::Class::Computer | tools::Class::Browser);
-                    if (tools::needs_approval(def, &perms) && !hands_free && !self.session_allow.contains(cls)) || crate::pc::risk(&call.name, &call.args).is_some() {
+                    if (tools::needs_approval(def, &perms) && !hands_free && !self.session_allow.contains(cls)) || (def.name == "diagram" && !call.args["save_as"].is_null() && perms.approval == Approval::Ask && !self.session_allow.contains("write")) || crate::pc::risk(&call.name, &call.args).is_some() {
+                        if self.feat.unattended {
+                            self.push_msg("tool", &format!("<tool_result name=\"{}\" status=\"denied\">\nThis is a scheduled run with nobody to approve it, so it was not done. Carry on without it and say what still needs doing.\n</tool_result>", call.name));
+                            continue;
+                        }
                         self.pending = Some(call); self.anims.snap("approve", 0.0, 1.0);
                         return self.scroll_end();
                     }
@@ -755,7 +805,7 @@ impl App {
         if let Some(d) = tools::catalog(&perms, self.cur_ws().is_some()).iter().find(|d| d.name == call.name) { self.note_action(d.class); }
         // get out of the way so the work can be watched; the bird moves to the desktop
         let aside = self.step_back();
-        let cx = tools::Ctx { root: self.cur_ws().map(|w| PathBuf::from(&w.root)), ws_id: self.cur_ws().map(|w| w.id.clone()), conv_id: self.cur.clone().unwrap_or_default(), store: self.store.clone() };
+        let cx = tools::Ctx { root: self.cur_ws().map(|w| PathBuf::from(&w.root)), ws_id: self.cur_ws().map(|w| w.id.clone()), conv_id: self.cur.clone().unwrap_or_default(), store: self.store.clone(), turn: self.turn_id() };
         let name = call.name.clone();
         tools::set_read_budget(self.ctx_window());
         crate::pc::set_vision(self.sees_images());
@@ -764,6 +814,7 @@ impl App {
         Task::batch([aside, t])
     }
     fn finish_turn(&mut self) -> Task<Msg> { self.in_flight.clear();
+        self.job_done();
         self.live = None;
         // something said during the last action that has not been answered yet
         if !self.talk.steer.is_empty() { self.end_action(); let said = std::mem::take(&mut self.talk.steer).join(" "); return self.send_spoken(said); }
@@ -988,6 +1039,7 @@ impl App {
                 let open = self.cur.as_deref() == Some(&id);
                 if open { self.abort_turn(); self.cur = None; self.messages.clear(); self.report = None; }
                 self.store.delete_conversation(&id);
+                crate::rewind::forget(&id);
                 self.refresh(); if open { self.go(Screen::Chat); }
             }
             Msg::MoveConv(ws) => { if let Some(c) = self.cur.clone() { self.store.move_conversation(&c, ws.as_deref()); self.refresh(); self.session_allow.clear(); } }
@@ -1041,6 +1093,8 @@ impl App {
                     None => self.toast("Use a name of two letters or more.", true),
                 }
             }
+            Msg::Rich(a) => return self.rich_act(a),
+            Msg::Feat(a) => return self.feat_act(a),
             Msg::UpdateFound(found) => if let Some(r) = found { self.update_found(r); },
             Msg::UpdateOpen => self.update.open = true,
             Msg::UpdateClose => self.update.open = false,
@@ -1089,6 +1143,8 @@ impl App {
                 if name == "skill_create" && r.is_ok() { self.skill_saved = true; self.toast("Skill saved to your library.", false); }
                 let dattr = tools::parse_diff(&body).map(|(a, r)| format!(" diff=\"+{a} -{r}\"")).unwrap_or_default();
                 self.push_msg("tool", &format!("<tool_result name=\"{name}\" status=\"{status}\"{dattr}>\n{body}\n</tool_result>"));
+                if name == "schedule_task" { self.load_jobs(); }
+                if matches!(name.as_str(), "write_file" | "edit_file" | "diagram" | "run_command") { self.load_rewinds(); }
                 return self.next_tool();
             }
             Msg::Approve(always) => {

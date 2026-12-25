@@ -26,7 +26,8 @@ pub struct ToolDef { pub name: String, pub desc: String, pub args: String, pub c
 #[derive(Clone, Debug)]
 pub struct ToolCall { pub name: String, pub args: Value }
 
-pub struct Ctx { pub root: Option<PathBuf>, pub ws_id: Option<String>, pub conv_id: String, pub store: Store }
+pub struct Ctx { pub root: Option<PathBuf>, pub ws_id: Option<String>, pub conv_id: String, pub store: Store, /// the request being worked on, so its file changes can be taken back
+    pub turn: i64 }
 
 fn d(name: &str, desc: &str, args: &str, class: Class, mutating: bool) -> ToolDef {
     ToolDef { name: name.into(), desc: desc.into(), args: args.into(), class, mutating }
@@ -55,6 +56,8 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
         d("skill_list", "List saved skills.", "{}", Memory, false),
         d("skill_use", "Load a saved skill's full instructions by name, then follow them.", r#"{"name":"..."}"#, Memory, false),
         d("skill_create", "Save a reusable skill (create or update by name). Use after something worked and the user wants it reusable.", r#"{"name":"kebab-case-name","description":"one line: when to use it","instructions":"markdown steps with exact commands/tools, placeholders, checks and pitfalls","scope":"global|workspace"}"#, Memory, false),
+        d("diagram", "Check that a Mermaid diagram draws (returns the error if not) and optionally save it in the workspace as .svg, .png or .mmd.", r#"{"source":"flowchart LR\n A-->B","save_as":"docs/flow.svg (optional)"}"#, Memory, false),
+        d("schedule_task", "Make a request run later or repeatedly by itself, when the user asks for that. 'when' is one of: daily 08:00, weekdays 9am, every 2h, in 45m, at 17:30.", r#"{"when":"daily 08:00","prompt":"what to do, complete on its own"}"#, Memory, true),
     ];
     if has_ws && perms.read {
         v.push(d("list_dir", "List files in a workspace directory.", r#"{"path":"."}"#, Read, false));
@@ -235,12 +238,16 @@ pub fn parse_calls(text: &str) -> Vec<Result<ToolCall, String>> {
     out
 }
 
-pub(crate) const KNOWN: &[&str] = &["open_app", "close_app", "window", "system", "browser_close", "todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_back", "browser_tab", "browser_eval", "look", "list_windows", "open_app", "click", "type_text", "press_keys", "scroll", "drag", "do_steps", "focus_window", "point", "wait"];
+pub(crate) const KNOWN: &[&str] = &["diagram", "schedule_task", "open_app", "close_app", "window", "system", "browser_close", "todo_write", "remember", "recall", "skill_list", "skill_use", "skill_create", "list_dir", "read_file", "search_files", "write_file", "edit_file", "run_command", "web_search", "web_fetch", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_back", "browser_tab", "browser_eval", "look", "list_windows", "open_app", "click", "type_text", "press_keys", "scroll", "drag", "do_steps", "focus_window", "point", "wait"];
+
+/// Diagram and interface blocks are content: a node called `wait{...}` in one is not a tool call.
+static DRAWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?ms)^[ \t]*(```|~~~)[ \t]*(?:mermaid|mmd|a2ui)\b.*?(?:^[ \t]*(?:```|~~~)[ \t]*\r?$|\z)").unwrap());
 
 /// Small models often drop the <tool_call> wrapper: accept `tool_name {json}` lines and bare
 /// `{"name":..,"arguments":..}` objects (also inside code fences), for known tool names only.
 fn lenient_calls(text: &str) -> Vec<Result<ToolCall, String>> {
     let mut out = vec![];
+    let text = &*DRAWN.replace_all(text, "");
     if !text.contains('{') { return out; }
     static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[\s`>*-]*([A-Za-z_][A-Za-z0-9_]*)\s*[:(]?\s*(\{.*\})\s*\)?[`\s]*$").unwrap());
     let line = &*LINE;
@@ -266,7 +273,7 @@ fn lenient_calls(text: &str) -> Vec<Result<ToolCall, String>> {
 
 /// Argument names that may start a new field when salvaging; anything else is part of the value,
 /// so a file that itself contains `", "name": "` is not cut apart.
-const FIELDS: &[&str] = &["path", "file_path", "filename", "content", "contents", "old", "old_string", "new", "new_string", "command", "url", "target", "text", "selector", "name", "description", "instructions", "scope", "fact", "query", "pattern", "js", "keys"];
+const FIELDS: &[&str] = &["path", "file_path", "filename", "content", "contents", "old", "old_string", "new", "new_string", "command", "url", "target", "text", "selector", "name", "description", "instructions", "scope", "fact", "query", "pattern", "js", "keys", "source", "save_as", "when", "prompt"];
 
 fn unescape(v: &str) -> String {
     // a value with real line breaks was not escaped, so its \n and \t are part of the code
@@ -323,9 +330,13 @@ pub fn strip_calls(text: &str) -> String {
     let text = &crate::calls::strip_wrappers(&kept);
     // nearly every message has no braces at all: skip the work
     if !text.contains('{') { return text.trim().to_string(); }
-    let t = text.as_str();
+    // set the drawn blocks aside so nothing below can cut lines out of them
+    let mut drawn: Vec<String> = vec![];
+    let t = DRAWN.replace_all(text.as_str(), |c: &regex::Captures| { drawn.push(c[0].to_string()); format!("\u{2}{}\u{2}", drawn.len() - 1) });
     let t = LINE.replace_all(&t, "");
-    FENCE.replace_all(&t, "").trim().to_string()
+    let mut out = FENCE.replace_all(&t, "").into_owned();
+    for (i, block) in drawn.iter().enumerate() { out = out.replacen(&format!("\u{2}{i}\u{2}"), block, 1); }
+    out.trim().to_string()
 }
 
 pub fn describe(c: &ToolCall) -> String {
@@ -510,7 +521,19 @@ async fn web_fetch(url: &str) -> Result<String, String> {
     if status.is_success() { Ok(text) } else { Err(format!("HTTP {status}\n{}", clip(text, 1500))) }
 }
 
+/// Run a tool, remembering how any file it changes was before.
 pub async fn execute(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
+    let key = match c.name.as_str() { "write_file" | "edit_file" => Some(PATH_KEYS), "diagram" => Some(&["save_as"][..]), _ => None };
+    let target = key.and_then(|k| arg(&c.args, k)).and_then(Value::as_str).filter(|p| !p.trim().is_empty()).zip(cx.root.as_ref()).and_then(|(p, r)| resolve(r, p).ok());
+    let before = target.as_ref().and_then(|p| crate::rewind::snapshot(p).ok());
+    let result = run(c, cx, perms).await;
+    if let (true, Some(p), Some(before)) = (result.is_ok(), target, before) {
+        if let Ok(after) = crate::rewind::snapshot(&p) { crate::rewind::record(&cx.conv_id, cx.turn, &p, before, after); }
+    }
+    result
+}
+
+async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
     let a = &c.args;
     let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let need = |keys: &[&str]| arg(a, keys).and_then(Value::as_str).filter(|v| !v.trim().is_empty()).map(str::to_string).ok_or_else(|| format!("'{}' is required", keys[0]));
@@ -594,6 +617,32 @@ pub async fn execute(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, St
             let re = Regex::new(&need(&["pattern", "query", "regex"])?).map_err(|e| format!("bad regex: {e}"))?;
             tokio::task::spawn_blocking(move || search(&r, &base, &re)).await.map_err(|e| e.to_string())
         }
+        "diagram" => {
+            let source = need(&["source", "code", "diagram", "mermaid"])?;
+            let source = source.trim().trim_start_matches("```mermaid").trim_matches('`').trim().to_string();
+            let d = crate::mermaid::render(source.clone()).await.map_err(|e| format!("The diagram does not draw: {e}"))?;
+            let save = s("save_as");
+            if save.trim().is_empty() { return Ok(format!("The diagram draws ({}x{}). Show it by putting the same source in a ```mermaid block in your answer.", d.width, d.height)); }
+            if !perms.write { return Err("writing files is not allowed in this conversation".into()); }
+            let p = resolve(&root()?, &save)?;
+            if let Some(par) = p.parent() { std::fs::create_dir_all(par).map_err(|e| e.to_string())?; }
+            let bytes = match p.extension().and_then(|x| x.to_str()).map(str::to_lowercase).as_deref() {
+                Some("svg") => std::fs::read(&d.svg), Some("png") => std::fs::read(&d.png), Some("mmd" | "mermaid") => Ok(source.into_bytes()),
+                _ => return Err("save_as must end in .svg, .png or .mmd".into()),
+            }.map_err(|e| e.to_string())?;
+            write_atomic(&p, &bytes)?;
+            Ok(format!("Saved the diagram to {save}."))
+        }
+        "schedule_task" => {
+            let (when, next, extra) = crate::schedule::parse(&format!("{} {}", need(&["when", "time", "schedule"])?, s("prompt")), chrono::Local::now()).ok_or("'when' must be like: daily 08:00, weekdays 9am, every 2h, in 45m, at 17:30")?;
+            if extra.trim().is_empty() { return Err("'prompt' is required".into()); }
+            let mut jobs: Vec<crate::schedule::Job> = cx.store.kv_get("schedules").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            let job = crate::schedule::Job { id: data::new_id(), prompt: extra, when, next, enabled: true, ws_id: cx.ws_id.clone(), last: None };
+            let said = format!("Scheduled ({}). The user can see and remove it with /schedule.", crate::schedule::describe(&job));
+            jobs.push(job);
+            cx.store.kv_set("schedules", &serde_json::to_string(&jobs).map_err(|e| e.to_string())?);
+            Ok(said)
+        }
         "write_file" => {
             let shown = path_arg()?;
             let p = resolve(&root()?, &shown)?;
@@ -628,7 +677,25 @@ pub async fn execute(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, St
         }
         "run_command" => {
             let r = root()?;
-            ps(&need(&["command", "cmd"])?, Some(&r), 60).await
+            let command = need(&["command", "cmd"])?;
+            // the workspace is looked over before and after, so Rewind covers what the command did
+            let look = |r: PathBuf| async move { tokio::task::spawn_blocking(move || crate::rewind::scan(&r)).await.map_err(|e| e.to_string()).and_then(|x| x) };
+            let before = look(r.clone()).await;
+            let result = ps(&command, Some(&r), 60).await;
+            let note = match before {
+                Ok(before) => match look(r.clone()).await {
+                    Ok(after) => {
+                        let lost = crate::rewind::record_tree(&cx.conv_id, cx.turn, &before, &after);
+                        (!lost.is_empty()).then(|| format!("{} changed file(s) are too large or locked to undo, such as {}", lost.len(), lost[0].display()))
+                    }
+                    Err(e) => Some(format!("this command cannot be undone: {e}")),
+                },
+                Err(e) => Some(format!("this command cannot be undone: {e}")),
+            };
+            match note {
+                Some(n) => result.map(|s| format!("{s}\n(Rewind: {n}.)")).map_err(|s| format!("{s}\n(Rewind: {n}.)")),
+                None => result,
+            }
         }
         "web_search" => {
             let count = arg(a, &["count", "max_results"]).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(8);
@@ -774,5 +841,17 @@ mod call_tests {
             assert_eq!((c.name.as_str(), c.args[key].as_str()), (name, Some(want)), "{raw}");
         }
         assert_eq!(super::parse_calls(r#"<tool_call>{"target":"506,46"}</tool_call>"#).remove(0).unwrap().name, "click");
+    }
+}
+
+#[cfg(test)]
+mod drawn_tests {
+    use super::*;
+
+    #[test]
+    fn diagram_lines_that_look_like_tools_survive() {
+        let t = "Here:\n```mermaid\nflowchart LR\n wait{Ready?}\n scroll{\"x\"}\n```\ndone";
+        assert_eq!(strip_calls(t), t);
+        assert!(parse_calls(t).is_empty());
     }
 }

@@ -20,7 +20,7 @@ pub enum Kind { Skill, Server, Action }
 #[derive(Clone, Debug)]
 pub struct Item { pub kind: Kind, pub name: String, pub desc: String }
 
-const ACTIONS: [(&str, &str); 6] = [("new", "Start a new chat"), ("models", "Open Models"), ("skills", "Open Skills"), ("connect", "Open Connect"), ("memory", "Open Memory"), ("settings", "Open Settings")];
+const ACTIONS: [(&str, &str); 8] = [("flight", "Draw what the agent did in this chat"), ("schedule", "Run requests later or on repeat (Night Shift)"), ("new", "Start a new chat"), ("models", "Open Models"), ("skills", "Open Skills"), ("connect", "Open Connect"), ("memory", "Open Memory"), ("settings", "Open Settings")];
 
 /// The command word while it is still being typed: "/" first, nothing but the name after it.
 fn typing(text: &str) -> Option<String> {
@@ -78,6 +78,7 @@ impl App {
         if item.kind == Kind::Action {
             self.composer = text_editor::Content::new();
             return Some(match item.name.as_str() {
+                "flight" => Msg::Feat(crate::feat::Act::Flight), "schedule" => Msg::Feat(crate::feat::Act::Jobs(true)),
                 "new" => Msg::NewBlank, "models" => Msg::Go(Screen::Models), "skills" => Msg::Go(Screen::Skills),
                 "connect" => Msg::Go(Screen::Connect), "memory" => Msg::Go(Screen::Memory), _ => Msg::Go(Screen::Settings),
             });

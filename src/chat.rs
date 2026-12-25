@@ -102,7 +102,8 @@ impl App {
         l.dirty = false;
         let (_, vis) = crate::llm::split_think(&l.text);
         let (shown, calls) = crate::livecall::scan(&vis);
-        l.items = iced::widget::markdown::parse(&heal(&shown)).collect();
+        self.rich.apply_live(&shown);
+        l.segs = self.rich.segments(&heal(&shown));
         // the task list moves as the model writes it, not once it has finished
         if let Some(c) = calls.iter().rev().find(|c| c.name == "todo_write") {
             let next = crate::livecall::merge_todos(&self.todos, c);
