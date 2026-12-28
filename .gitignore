@@ -10,3 +10,6 @@ target/
 
 # From engine/.gitignore's local outputs
 .seismic-cache/
+
+# The earlier Sapling checkout
+.sl/

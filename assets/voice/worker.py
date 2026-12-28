@@ -423,6 +423,98 @@ class Listener:
                     emit("hearing")
 
 
+# ------------------------------------------------------------ dictation
+class Dictation:
+    """Records one piece of speech for typing into another app. Borrows the recogniser and the
+    speech detector; the wake word is paused while it records."""
+
+    def __init__(self, ears, wake):
+        self.ears, self.wake = ears, wake
+        self.on = False
+        self.thread = None
+        self.stop_now = threading.Event()
+        self.cancelled = False
+        self.hold = False
+
+    def start(self, device, pause):
+        if self.on:
+            return
+        self.ears.load()
+        again = (self.wake.name, self.wake.device) if self.wake.on else None
+        self.wake.stop()
+        self.stop_now.clear()
+        self.cancelled, self.hold, self.on = False, False, True
+        self.thread = threading.Thread(target=self._run, args=(device, pause, again), daemon=True)
+        self.thread.start()
+
+    def finish(self, cancel=False):
+        self.cancelled = cancel
+        self.stop_now.set()
+
+    def _run(self, device, pause, again):
+        frames = queue.Queue()
+        stream = None
+        parts, chunk = [], []
+        try:
+            stream = open_stream(sd.InputStream, lambda i, *_: frames.put(i[:, 0].copy()), device)
+            vad = self.ears.vad
+            vad.reset()
+            rest = np.zeros(0, np.float32)
+            heard, silence, level_at, guessed = 0, 0.0, 0.0, time.time()
+            started = time.time()
+            while not self.stop_now.is_set():
+                try:
+                    f = frames.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                now = time.time()
+                if now - level_at > 0.08:
+                    level_at = now
+                    emit("level", v=round(float(np.sqrt(np.mean(f ** 2))), 4))
+                rest = np.concatenate([rest, f[:len(f) // 3 * 3].reshape(-1, 3).mean(axis=1)])
+                while len(rest) >= WINDOW:
+                    w, rest = rest[:WINDOW], rest[WINDOW:]
+                    chunk.append(w)
+                    vad.accept_waveform(w)
+                    voiced = vad.is_speech_detected()
+                    while not vad.empty():
+                        vad.pop()
+                    heard, silence = (heard + 32, 0.0) if voiced else (heard, silence + 0.032)
+                # long speech is written down in pieces, cut where the speaker drew breath
+                length = len(chunk) * WINDOW / ASR_RATE
+                if (length > 18 and silence > 0.25) or length > 28:
+                    parts.append(self.ears.transcribe(np.concatenate(chunk)))
+                    chunk = []
+                elif length > 1 and now - guessed > 1.2 and heard:
+                    guessed = now
+                    emit("partial", text=" ".join(parts + [self.ears.transcribe(np.concatenate(chunk))]).strip())
+                # a tap ends at a pause; a held key waits to be told
+                if not self.hold and heard >= 200 and silence >= pause:
+                    break
+                if (not self.hold and not heard and now - started > 8) or now - started > 600:
+                    break
+            if not self.cancelled:
+                emit("finishing")
+                # what arrived while the last pass was being written down
+                while not frames.empty():
+                    f = frames.get_nowait()
+                    rest = np.concatenate([rest, f[:len(f) // 3 * 3].reshape(-1, 3).mean(axis=1)])
+                if len(rest):
+                    chunk.append(rest)
+                if chunk:
+                    parts.append(self.ears.transcribe(np.concatenate(chunk)))
+                emit("dictated", text=" ".join(p for p in parts if p).strip())
+        except Exception as e:  # noqa: BLE001
+            emit("error", message=f"dictation failed: {e}")
+        finally:
+            if stream is not None:
+                stream.stop()
+                stream.close()
+            self.on = False
+            if again:
+                self.wake.start(*again)
+
+
 # ------------------------------------------------------------ waiting to be called
 KWS = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
 
@@ -549,6 +641,7 @@ def main():
     speaker = Speaker()
     ears = Listener(speaker)
     wake = Wake()
+    dictation = Dictation(ears, wake)
     emit("ready")
     shown = 0.0
     for line in commands():
@@ -576,7 +669,17 @@ def main():
                     sd._initialize()
                 i, o = devices("input"), devices("output")
                 emit("devices", inputs=i[0], outputs=o[0], input=i[1], output=o[1])
+            elif cmd == "record":
+                dictation.start(c.get("mic", ""), float(c.get("pause", 1.6)))
+            elif cmd == "record_hold":
+                dictation.hold = True
+            elif cmd == "record_stop":
+                dictation.finish()
+            elif cmd == "record_cancel":
+                dictation.finish(cancel=True)
             elif cmd == "wake":
+                if dictation.on:
+                    continue
                 if c.get("name"):
                     ears.stop()
                     wake.start(c["name"], c.get("mic", ""))

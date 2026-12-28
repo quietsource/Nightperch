@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nightperch</string>
+    <string name="access_about">Lets Nightperch read what is on the screen and press or type for you, when you ask it to. It asks before each action unless you turn that off. Passwords are never read or typed.</string>
+</resources>

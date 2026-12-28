@@ -2224,9 +2224,13 @@ fn link_entry(blob: &Path, destination: &Path) -> std::io::Result<()> {
         let relative = pathdiff(blob, destination.parent().unwrap_or(Path::new(".")));
         std::os::unix::fs::symlink(relative, destination)
     }
+    // Windows tools count each hard link as a file of its own, so a linked model looks twice its size.
+    // Refusing to link makes the store keep the one copy in the snapshot entry, as it does on drives
+    // without links (`snapshot_blobs::relocate`).
     #[cfg(not(unix))]
     {
-        std::fs::hard_link(blob, destination)
+        let _ = (blob, destination);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

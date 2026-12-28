@@ -1,0 +1,18 @@
+# Yarrow ignore rules (migrated from .gitignore)
+# Add patterns below to exclude files from `yarrow status` and `yarrow save`.
+
+# Local toolchains, build caches, models and app data
+/.tools/
+/dist/
+target/
+*.log
+
+# Local scratch
+/Cypher.toolstmps4.png
+/shot.ps1
+
+# From engine/.gitignore's local outputs
+.seismic-cache/
+
+# The earlier Sapling checkout
+.sl/

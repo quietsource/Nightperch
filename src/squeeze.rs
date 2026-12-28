@@ -7,6 +7,7 @@
 //!   1. mask old tool output down to its head and tail
 //!   2. fold big code blocks in old assistant turns to a few lines
 //!   3. squeeze old prose to the sentences that carry facts (numbers, paths, identifiers, decisions)
+//!
 //! The most recent messages are never touched, user messages are squeezed last and least, and every
 //! original stays in the memory database (the omitted-marker says so), so recall can bring it back.
 
@@ -25,7 +26,15 @@ pub const SCHEDULES: [(usize, usize, usize); 6] = [
 ];
 
 pub fn level_for(age: usize, sched: (usize, usize, usize)) -> Level {
-    if age >= sched.2 { 3 } else if age >= sched.1 { 2 } else if age >= sched.0 { 1 } else { 0 }
+    if age >= sched.2 {
+        3
+    } else if age >= sched.1 {
+        2
+    } else if age >= sched.0 {
+        1
+    } else {
+        0
+    }
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -33,7 +42,14 @@ fn strip_ansi(s: &str) -> String {
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         if c == '\u{1b}' {
-            if it.peek() == Some(&'[') { it.next(); for d in it.by_ref() { if d.is_ascii_alphabetic() { break; } } }
+            if it.peek() == Some(&'[') {
+                it.next();
+                for d in it.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
             continue;
         }
         out.push(c);
@@ -55,22 +71,38 @@ pub fn normalise(s: &str) -> String {
     let mut i = 0;
     while i < lines.len() {
         let mut j = i + 1;
-        while j < lines.len() && lines[j] == lines[i] { j += 1; }
+        while j < lines.len() && lines[j] == lines[i] {
+            j += 1;
+        }
         let n = j - i;
-        if lines[i].trim().is_empty() { if out.last().map(|l: &String| !l.is_empty()).unwrap_or(false) { out.push(String::new()); } }
-        else if n >= 3 { out.push(format!("{}  (×{n})", lines[i])); }
-        else { for _ in 0..n { out.push(lines[i].clone()); } }
+        if lines[i].trim().is_empty() {
+            if out.last().map(|l: &String| !l.is_empty()).unwrap_or(false) {
+                out.push(String::new());
+            }
+        } else if n >= 3 {
+            out.push(format!("{}  (×{n})", lines[i]));
+        } else {
+            for _ in 0..n {
+                out.push(lines[i].clone());
+            }
+        }
         i = j;
     }
-    while out.last().map(|l| l.is_empty()).unwrap_or(false) { out.pop(); }
+    while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+        out.pop();
+    }
     out.join("\n")
 }
 
-fn chars(s: &str) -> usize { s.chars().count() }
+fn chars(s: &str) -> usize {
+    s.chars().count()
+}
 
 /// Keep the first and last lines of `s` within roughly `max` chars, noting what was left out.
 pub fn mask(s: &str, max: usize) -> String {
-    if chars(s) <= max { return s.to_string(); }
+    if chars(s) <= max {
+        return s.to_string();
+    }
     let lines: Vec<&str> = s.lines().collect();
     if lines.len() <= 3 {
         // one huge line: cut by characters
@@ -82,17 +114,53 @@ pub fn mask(s: &str, max: usize) -> String {
     let (mut hu, mut tu) = (0usize, 0usize);
     let (hb, tb) = (max * 60 / 100, max * 40 / 100);
     let (mut hi, mut ti) = (0usize, lines.len());
-    while hi < ti { let l = lines[hi]; if hu + chars(l) + 1 > hb && !head.is_empty() { break; } hu += chars(l) + 1; head.push(l); hi += 1; }
-    while ti > hi { let l = lines[ti - 1]; if tu + chars(l) + 1 > tb && !tail.is_empty() { break; } tu += chars(l) + 1; tail.push(l); ti -= 1; }
+    while hi < ti {
+        let l = lines[hi];
+        if hu + chars(l) + 1 > hb && !head.is_empty() {
+            break;
+        }
+        hu += chars(l) + 1;
+        head.push(l);
+        hi += 1;
+    }
+    while ti > hi {
+        let l = lines[ti - 1];
+        if tu + chars(l) + 1 > tb && !tail.is_empty() {
+            break;
+        }
+        tu += chars(l) + 1;
+        tail.push(l);
+        ti -= 1;
+    }
     tail.reverse();
     let omitted = ti - hi;
-    if omitted == 0 { return s.to_string(); }
+    if omitted == 0 {
+        return s.to_string();
+    }
     // errors and warnings in the omitted middle are what a reader needs most: keep a few
-    let key = |l: &str| { let low = l.to_lowercase(); ["error", "fail", "panic", "exception", "traceback", "warning", "fatal", "denied", "not found", "assert"].iter().any(|k| low.contains(k)) };
+    let key = |l: &str| {
+        let low = l.to_lowercase();
+        ["error", "fail", "panic", "exception", "traceback", "warning", "fatal", "denied", "not found", "assert"]
+            .iter()
+            .any(|k| low.contains(k))
+    };
     let mut keep_mid: Vec<&str> = lines[hi..ti].iter().copied().filter(|l| key(l)).take(6).collect();
-    keep_mid.iter_mut().for_each(|l| if chars(l) > 200 { *l = &l[..l.char_indices().nth(200).map(|(i, _)| i).unwrap_or(l.len())]; });
-    if keep_mid.is_empty() { format!("{}\n… [{omitted} lines omitted; full output in memory] …\n{}", head.join("\n"), tail.join("\n")) }
-    else { format!("{}\n… [{} lines omitted; kept the error/warning lines below] …\n{}\n…\n{}", head.join("\n"), omitted, keep_mid.join("\n"), tail.join("\n")) }
+    keep_mid.iter_mut().for_each(|l| {
+        if chars(l) > 200 {
+            *l = &l[..l.char_indices().nth(200).map(|(i, _)| i).unwrap_or(l.len())];
+        }
+    });
+    if keep_mid.is_empty() {
+        format!("{}\n… [{omitted} lines omitted; full output in memory] …\n{}", head.join("\n"), tail.join("\n"))
+    } else {
+        format!(
+            "{}\n… [{} lines omitted; kept the error/warning lines below] …\n{}\n…\n{}",
+            head.join("\n"),
+            omitted,
+            keep_mid.join("\n"),
+            tail.join("\n")
+        )
+    }
 }
 
 /// Fold fenced code blocks longer than `keep_head + keep_tail + 2` lines.
@@ -104,59 +172,163 @@ fn fold_code(s: &str, keep_head: usize, keep_tail: usize) -> String {
         if l.trim_start().starts_with("```") {
             if in_block {
                 if block.len() > keep_head + keep_tail + 2 {
-                    for b in &block[..keep_head] { out.push_str(b); out.push('\n'); }
+                    for b in &block[..keep_head] {
+                        out.push_str(b);
+                        out.push('\n');
+                    }
                     out.push_str(&format!("… [{} lines of code omitted] …\n", block.len() - keep_head - keep_tail));
-                    for b in &block[block.len() - keep_tail..] { out.push_str(b); out.push('\n'); }
-                } else { for b in &block { out.push_str(b); out.push('\n'); } }
-                block.clear(); in_block = false;
-                out.push_str(l); out.push('\n');
-            } else { in_block = true; out.push_str(l); out.push('\n'); }
-        } else if in_block { block.push(l); } else { out.push_str(l); out.push('\n'); }
+                    for b in &block[block.len() - keep_tail..] {
+                        out.push_str(b);
+                        out.push('\n');
+                    }
+                } else {
+                    for b in &block {
+                        out.push_str(b);
+                        out.push('\n');
+                    }
+                }
+                block.clear();
+                in_block = false;
+                out.push_str(l);
+                out.push('\n');
+            } else {
+                in_block = true;
+                out.push_str(l);
+                out.push('\n');
+            }
+        } else if in_block {
+            block.push(l);
+        } else {
+            out.push_str(l);
+            out.push('\n');
+        }
     }
-    if in_block { for b in &block { out.push_str(b); out.push('\n'); } }
+    if in_block {
+        for b in &block {
+            out.push_str(b);
+            out.push('\n');
+        }
+    }
     out.trim_end().to_string()
 }
 
 /// How "factual" a line is: numbers, paths, identifiers, decisions and instructions score high.
 pub fn fact_score(l: &str) -> f32 {
     let t = l.trim();
-    if t.is_empty() { return 0.0; }
+    if t.is_empty() {
+        return 0.0;
+    }
     let mut s = 0.0;
     let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
-    if digits > 0 { s += 1.0 + (digits.min(6) as f32) * 0.1; }
-    if t.contains('/') || t.contains('\\') || t.contains("::") || t.contains('.') && t.split_whitespace().any(|w| w.contains('.') && w.len() > 3 && !w.ends_with('.')) { s += 1.0; }
-    if t.contains('`') || t.contains('=') || t.contains("()") || t.contains('_') { s += 0.8; }
-    let low = t.to_lowercase();
-    for k in ["must", "never", "always", "don't", "do not", "should", "need", "decid", "chose", "because", "error", "fail", "fixed", "todo", "next", "port", "version", "name", "password", "path", "important", "remember", "prefer", "use "] {
-        if low.contains(k) { s += 0.9; break; }
+    if digits > 0 {
+        s += 1.0 + (digits.min(6) as f32) * 0.1;
     }
-    if t.starts_with("- ") || t.starts_with("* ") || t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && t.contains(". ") { s += 0.4; }
+    if t.contains('/')
+        || t.contains('\\')
+        || t.contains("::")
+        || t.contains('.') && t.split_whitespace().any(|w| w.contains('.') && w.len() > 3 && !w.ends_with('.'))
+    {
+        s += 1.0;
+    }
+    if t.contains('`') || t.contains('=') || t.contains("()") || t.contains('_') {
+        s += 0.8;
+    }
+    let low = t.to_lowercase();
+    for k in [
+        "must",
+        "never",
+        "always",
+        "don't",
+        "do not",
+        "should",
+        "need",
+        "decid",
+        "chose",
+        "because",
+        "error",
+        "fail",
+        "fixed",
+        "todo",
+        "next",
+        "port",
+        "version",
+        "name",
+        "password",
+        "path",
+        "important",
+        "remember",
+        "prefer",
+        "use ",
+    ] {
+        if low.contains(k) {
+            s += 0.9;
+            break;
+        }
+    }
+    if t.starts_with("- ")
+        || t.starts_with("* ")
+        || t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && t.contains(". ")
+    {
+        s += 0.4;
+    }
     s
 }
 
 /// Keep the first line and the highest-value lines of prose within `max` chars, in original order.
 pub fn distil(s: &str, max: usize) -> String {
-    if chars(s) <= max { return s.to_string(); }
+    if chars(s) <= max {
+        return s.to_string();
+    }
     let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.len() <= 1 { return mask(s, max); }
+    if lines.len() <= 1 {
+        return mask(s, max);
+    }
     let mut idx: Vec<usize> = (0..lines.len()).collect();
     // the first line always stays; the last line too (it usually holds the conclusion / question)
-    let mut scored: Vec<(usize, f32)> = idx.drain(..).map(|i| (i, fact_score(lines[i]) + if i == 0 { 100.0 } else if i == lines.len() - 1 { 50.0 } else { 0.0 })).collect();
+    let mut scored: Vec<(usize, f32)> = idx
+        .drain(..)
+        .map(|i| {
+            (
+                i,
+                fact_score(lines[i])
+                    + if i == 0 {
+                        100.0
+                    } else if i == lines.len() - 1 {
+                        50.0
+                    } else {
+                        0.0
+                    },
+            )
+        })
+        .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut keep: Vec<usize> = vec![];
     let mut used = 0usize;
     for (i, _) in scored {
         let c = chars(lines[i]).min(max / 2) + 1;
-        if used + c > max { continue; }
-        used += c; keep.push(i);
+        if used + c > max {
+            continue;
+        }
+        used += c;
+        keep.push(i);
     }
     keep.sort();
     let mut out = String::new();
     let mut prev: Option<usize> = None;
     for i in keep {
-        if let Some(p) = prev { if i > p + 1 { out.push_str("…\n"); } }
+        if let Some(p) = prev {
+            if i > p + 1 {
+                out.push_str("…\n");
+            }
+        }
         let l = lines[i];
-        if chars(l) > max / 2 { let cut: String = l.chars().take(max / 2).collect(); out.push_str(&cut); out.push('…'); } else { out.push_str(l); }
+        if chars(l) > max / 2 {
+            let cut: String = l.chars().take(max / 2).collect();
+            out.push_str(&cut);
+            out.push('…');
+        } else {
+            out.push_str(l);
+        }
         out.push('\n');
         prev = Some(i);
     }
@@ -166,11 +338,38 @@ pub fn distil(s: &str, max: usize) -> String {
 
 /// Drop pleasantries that carry no information (opening filler, closing offers).
 pub fn strip_filler(s: &str) -> String {
-    let opens = ["sure!", "sure,", "sure thing", "certainly!", "certainly,", "of course!", "of course,", "absolutely!", "great question", "great!", "got it!", "got it.", "okay,", "ok,", "alright,"];
-    let ends = ["let me know", "hope this helps", "feel free to", "is there anything else", "happy to help", "don't hesitate"];
+    let opens = [
+        "sure!",
+        "sure,",
+        "sure thing",
+        "certainly!",
+        "certainly,",
+        "of course!",
+        "of course,",
+        "absolutely!",
+        "great question",
+        "great!",
+        "got it!",
+        "got it.",
+        "okay,",
+        "ok,",
+        "alright,",
+    ];
+    let ends =
+        ["let me know", "hope this helps", "feel free to", "is there anything else", "happy to help", "don't hesitate"];
     let mut lines: Vec<&str> = s.lines().collect();
-    if let Some(f) = lines.first() { let low = f.trim().to_lowercase(); if f.chars().count() < 70 && opens.iter().any(|o| low.starts_with(o)) && lines.len() > 1 { lines.remove(0); } }
-    if let Some(l) = lines.last() { let low = l.trim().to_lowercase(); if l.chars().count() < 140 && ends.iter().any(|e| low.contains(e)) && lines.len() > 1 { lines.pop(); } }
+    if let Some(f) = lines.first() {
+        let low = f.trim().to_lowercase();
+        if f.chars().count() < 70 && opens.iter().any(|o| low.starts_with(o)) && lines.len() > 1 {
+            lines.remove(0);
+        }
+    }
+    if let Some(l) = lines.last() {
+        let low = l.trim().to_lowercase();
+        if l.chars().count() < 140 && ends.iter().any(|e| low.contains(e)) && lines.len() > 1 {
+            lines.pop();
+        }
+    }
     lines.join("\n").trim().to_string()
 }
 
@@ -183,50 +382,60 @@ pub fn message(role: &str, content: &str, level: Level) -> String {
         ("tool", 0) => mask(&n, 8000),
         ("tool", 1) => mask(&n, 900),
         ("tool", 2) => mask(&n, 320),
-        ("tool", _) => { let first = n.lines().find(|l| !l.trim().is_empty()).unwrap_or(""); let total = n.lines().count(); let f: String = first.chars().take(110).collect(); format!("{f} [tool output, {total} lines, original in memory]") }
+        ("tool", _) => {
+            let first = n.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let total = n.lines().count();
+            let f: String = first.chars().take(110).collect();
+            format!("{f} [tool output, {total} lines, original in memory]")
+        }
         ("assistant", 0) => n,
         ("assistant", 1) => distil(&fold_code(&strip_filler(&n), 14, 4), 2000),
         ("assistant", 2) => distil(&fold_code(&strip_filler(&n), 5, 2), 450),
         ("assistant", _) => distil(&fold_code(&strip_filler(&n), 2, 1), 220),
         // the user's words carry the constraints: squeeze them last and least
-        (_, 0) | (_, 1) => if chars(&n) > 6000 { mask(&n, 6000) } else { n },
+        (_, 0) | (_, 1) => {
+            if chars(&n) > 6000 {
+                mask(&n, 6000)
+            } else {
+                n
+            }
+        }
         (_, 2) => distil(&n, 900),
         (_, _) => distil(&n, 320),
     }
 }
 
-/// Squeeze a whole transcript by age. `msgs` is oldest-first as (role, content).
-/// Identical tool outputs are kept once (the newest copy).
-pub fn transcript(msgs: &[(String, String)], sched: (usize, usize, usize)) -> Vec<String> {
-    let n = msgs.len();
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, (r, c)) in msgs.iter().enumerate() { if r == "tool" && c.len() > 200 { seen.insert(normalise(c), i); } }
-    msgs.iter().enumerate().map(|(i, (r, c))| {
-        let age = n - 1 - i;
-        let lvl = level_for(age, sched);
-        if r == "tool" && c.len() > 200 && lvl > 0 && seen.get(&normalise(c)).map(|&j| j != i).unwrap_or(false) {
-            return "[identical to a later tool output; omitted]".to_string();
-        }
-        message(r, c, lvl)
-    }).collect()
-}
-
-
 /// Level of message `i` when ages are measured from a frozen `anchor` (the message count when the schedule was chosen).
 /// Messages added after the anchor stay verbatim, so already-sent history never changes between turns (prompt-cache friendly).
 pub fn level_at(i: usize, anchor: usize, sched: (usize, usize, usize)) -> Level {
-    if i >= anchor { 0 } else { level_for(anchor - 1 - i, sched) }
+    if i >= anchor {
+        0
+    } else {
+        level_for(anchor - 1 - i, sched)
+    }
 }
 
 /// Like `transcript`, but ages are relative to a frozen anchor. `first` is the index of `msgs[0]` in the full history.
-pub fn transcript_anchored(msgs: &[(String, String)], first: usize, anchor: usize, sched: (usize, usize, usize)) -> Vec<String> {
+pub fn transcript_anchored(
+    msgs: &[(String, String)],
+    first: usize,
+    anchor: usize,
+    sched: (usize, usize, usize),
+) -> Vec<String> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (j, (r, c)) in msgs.iter().enumerate() { if r == "tool" && c.len() > 200 { seen.insert(normalise(c), j); } }
-    msgs.iter().enumerate().map(|(j, (r, c))| {
-        let lvl = level_at(first + j, anchor, sched);
-        if r == "tool" && c.len() > 200 && lvl > 0 && seen.get(&normalise(c)).map(|&k| k != j).unwrap_or(false) {
-            return "[identical to a later tool output; omitted]".to_string();
+    for (j, (r, c)) in msgs.iter().enumerate() {
+        if r == "tool" && c.len() > 200 {
+            seen.insert(normalise(c), j);
         }
-        message(r, c, lvl)
-    }).collect()
+    }
+    msgs.iter()
+        .enumerate()
+        .map(|(j, (r, c))| {
+            let lvl = level_at(first + j, anchor, sched);
+            if r == "tool" && c.len() > 200 && lvl > 0 && seen.get(&normalise(c)).map(|&k| k != j).unwrap_or(false) {
+                return "[identical to a later tool output; omitted]".to_string();
+            }
+            message(r, c, lvl)
+        })
+        .collect()
 }

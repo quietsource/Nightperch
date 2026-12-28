@@ -1,0 +1,45 @@
+[package]
+name = "nightperch-mobile"
+version = "0.4.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[lib]
+name = "nightperch_mobile"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# iced 0.14 with the changes that let it run on Android
+iced = { git = "https://github.com/Santuzius/iced", tag = "iced_android-v0.1.2", features = ["tokio", "markdown", "image", "svg", "canvas", "advanced", "x11"] }
+iced_android = { git = "https://github.com/Santuzius/iced_android", tag = "v0.1.2", features = ["emoji"] }
+jni = "0.21"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+ring = "0.17"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+pdf-extract = "0.12.1"
+log = "0.4"
+
+[patch."https://github.com/Santuzius/iced"]
+iced_wgpu = { path = "vendor/iced_wgpu" }
+
+[patch.crates-io]
+android-activity = { git = "https://github.com/Santuzius/android-activity", tag = "iced_android-v0.1.2" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 8
+strip = true
+panic = "unwind"

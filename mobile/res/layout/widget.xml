@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:background="@drawable/widget_bg" android:gravity="center_vertical" android:orientation="horizontal" android:padding="10dp">
+    <ImageView android:layout_width="34dp" android:layout_height="34dp" android:src="@mipmap/ic_launcher" android:contentDescription="Nightperch"/>
+    <TextView android:id="@+id/ask" android:layout_width="0dp" android:layout_weight="1" android:layout_height="40dp" android:gravity="center_vertical" android:paddingStart="12dp" android:text="Ask Nightperch" android:textColor="#FFBBBBBB" android:textSize="15sp"/>
+    <TextView android:id="@+id/mic" android:layout_width="44dp" android:layout_height="40dp" android:gravity="center" android:text="🎤" android:textSize="18sp"/>
+</LinearLayout>

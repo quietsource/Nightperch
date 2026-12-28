@@ -27,8 +27,12 @@ pub fn project_prompt(read: bool, write: bool, shell: bool, web: bool, roomy: bo
 
     p.push_str("\n### Method\n");
     let mut steps: Vec<&str> = vec!["Understand. Decide what the user will run or open and what they must see working. List every requirement, including what they did not spell out but the software plainly needs."];
-    if read { steps.push("Explore. list_dir the project, read the manifest, entry point and every file you will touch, and search_files for the names involved and for every caller of what you change. Follow the project's own structure, naming and style. Never edit a file you have not read, and never call a function, file or library you have not confirmed exists."); }
-    if web { steps.push("Research. When a library, API, version or error is involved, check it on the web before writing code. Your memory of versions and signatures is often out of date."); }
+    if read {
+        steps.push("Explore. list_dir the project, read the manifest, entry point and every file you will touch, and search_files for the names involved and for every caller of what you change. Follow the project's own structure, naming and style. Never edit a file you have not read, and never call a function, file or library you have not confirmed exists.");
+    }
+    if web {
+        steps.push("Research. When a library, API, version or error is involved, check it on the web before writing code. Your memory of versions and signatures is often out of date.");
+    }
     steps.push("Plan. Think about the design before the first file: the data, the modules and how they talk, what can fail. Then call todo_write with one item per file or feature, ending with checking that it works. For a new project pick the simplest stack that does the whole job.");
     steps.push(if write {
         "Build. Use write_file and edit_file, one file per call: setup files first, then data and logic, then the interface, then the entry point. Code pasted into the chat does not count. Mark an item done only once its file is written."
@@ -41,8 +45,12 @@ pub fn project_prompt(read: bool, write: bool, shell: bool, web: bool, roomy: bo
         "Verify. You cannot run commands here, so trace the code yourself, line by line, for the normal path and the failing ones: every import, name, type, path and dependency must match. Say that it has not been run."
     });
     steps.push("Review. Read your own work as a harsh reviewer would. Check the request against what exists: each feature present and connected, every button and command doing something, every function that is called defined, nothing you changed left half-updated elsewhere. Fix what you find before reporting.");
-    steps.push("Report. In a few lines: what you built, the exact commands to run it, and anything unfinished or unchecked.");
-    for (i, s) in steps.iter().enumerate() { p.push_str(&format!("{}. {s}\n", i + 1)); }
+    steps.push(
+        "Report. In a few lines: what you built, the exact commands to run it, and anything unfinished or unchecked.",
+    );
+    for (i, s) in steps.iter().enumerate() {
+        p.push_str(&format!("{}. {s}\n", i + 1));
+    }
     if !roomy {
         p.push_str("\nWrite real, complete code: no stubs, mock data or placeholders, and handle errors and bad input. Split large programs into small files and write every one of them. Fix causes, not symptoms. A big job is not a reason to build a smaller one.\n");
         return p;
@@ -79,7 +87,8 @@ pub fn unfinished(steps: &[&str]) -> String {
 }
 
 /// Comments that stand in for code that should have been there.
-static ELIDED: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+static ELIDED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
     r"(?i)^\s*(?://|#|/\*|<!--|--|;)\s*(?:",
     // "... " alone, or "... rest / other / more / existing …"
     r"(?:\.\.\.|…)\s*(?:(?:the\s+)?(?:rest|other|more|remaining|existing|previous|same|add|your)\b.*)?(?:\*/|-->)?\s*$",
@@ -91,7 +100,8 @@ static ELIDED: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
     r"|(?:add|insert|put|write)\s+(?:your|the)\s+.*\b(?:here)\b",
     r"|.*\b(?:implementation|logic|code)\s+(?:goes\s+)?here\b",
     r"|todo:?\s+implement\b",
-    r")")).unwrap());
+    r")")).unwrap()
+});
 static UNBUILT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:todo|unimplemented)!\s*\(").unwrap());
 
 /// The first line of `code` that stands in for missing code.
@@ -103,18 +113,27 @@ fn fenced(text: &str) -> (Vec<String>, bool) {
     let (mut blocks, mut cur, mut open) = (vec![], String::new(), false);
     for l in text.lines() {
         if l.trim_start().starts_with("```") {
-            if open { blocks.push(std::mem::take(&mut cur)); }
+            if open {
+                blocks.push(std::mem::take(&mut cur));
+            }
             open = !open;
-        } else if open { cur.push_str(l); cur.push('\n'); }
+        } else if open {
+            cur.push_str(l);
+            cur.push('\n');
+        }
     }
-    if open { blocks.push(cur); }
+    if open {
+        blocks.push(cur);
+    }
     (blocks, open)
 }
 
 /// What is wrong with a finished reply, phrased as the instruction to send back.
 pub fn check_reply(visible: &str) -> Option<String> {
     let (blocks, cut) = fenced(visible);
-    if cut { return Some("Your reply ended inside a code block, so the code is incomplete. Send that whole code block again, from its first line to its last.".into()); }
+    if cut {
+        return Some("Your reply ended inside a code block, so the code is incomplete. Send that whole code block again, from its first line to its last.".into());
+    }
     let line = blocks.iter().find_map(|b| placeholder(b))?;
     Some(format!("The code is incomplete: `{line}` stands in for code you did not write. Send the full code again with every line written out and no placeholders."))
 }

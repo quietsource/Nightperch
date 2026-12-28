@@ -16,24 +16,40 @@ const MAX_SIDE: f32 = 4096.0;
 const PAPER: &str = "#15181d";
 
 #[derive(Clone, Debug)]
-pub struct Drawing { pub png: PathBuf, pub svg: PathBuf, pub width: u32, pub height: u32 }
+pub struct Drawing {
+    pub png: PathBuf,
+    pub svg: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
 
 pub fn key(source: &str) -> String {
     let h = ring::digest::digest(&ring::digest::SHA256, format!("{STYLE}\n{}", source.trim()).as_bytes());
     h.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn folder() -> PathBuf { let p = data::home().join("diagrams"); let _ = std::fs::create_dir_all(&p); p }
+fn folder() -> PathBuf {
+    let p = data::home().join("diagrams");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
 
 fn cached(k: &str) -> Option<Drawing> {
-    let (png, svg, size) = (folder().join(format!("{k}.png")), folder().join(format!("{k}.svg")), folder().join(format!("{k}.size")));
+    let (png, svg, size) =
+        (folder().join(format!("{k}.png")), folder().join(format!("{k}.svg")), folder().join(format!("{k}.size")));
     let text = std::fs::read_to_string(size).ok()?;
     let (w, h) = text.split_once('x')?;
-    (png.exists() && svg.exists()).then_some(Drawing { png, svg, width: w.parse().ok()?, height: h.trim().parse().ok()? })
+    (png.exists() && svg.exists()).then_some(Drawing {
+        png,
+        svg,
+        width: w.parse().ok()?,
+        height: h.trim().parse().ok()?,
+    })
 }
 
 /// The fonts of this computer, found once.
-static FONTS: LazyLock<Option<NativeFontContext>> = LazyLock::new(|| NativeFontOptions::default().with_system_fonts(true).load(&OperationControl::new()).ok());
+static FONTS: LazyLock<Option<NativeFontContext>> =
+    LazyLock::new(|| NativeFontOptions::default().with_system_fonts(true).load(&OperationControl::new()).ok());
 
 fn theme() -> MermaidConfig {
     MermaidConfig::from_value(json!({
@@ -51,39 +67,58 @@ fn theme() -> MermaidConfig {
 
 fn renderer() -> Result<Renderer, String> {
     let mut b = Renderer::builder().with_site_config(theme());
-    if let Some(fonts) = FONTS.as_ref() { b = b.with_native_font_context(fonts.clone()).map_err(|e| e.to_string())?; }
+    if let Some(fonts) = FONTS.as_ref() {
+        b = b.with_native_font_context(fonts.clone()).map_err(|e| e.to_string())?;
+    }
     b.build().map_err(|e| e.to_string())
 }
 
 /// Width and height from a PNG's header.
-fn png_size(b: &[u8]) -> Option<(u32, u32)> { Some((u32::from_be_bytes(b.get(16..20)?.try_into().ok()?), u32::from_be_bytes(b.get(20..24)?.try_into().ok()?))) }
+fn png_size(b: &[u8]) -> Option<(u32, u32)> {
+    Some((u32::from_be_bytes(b.get(16..20)?.try_into().ok()?), u32::from_be_bytes(b.get(20..24)?.try_into().ok()?)))
+}
 
 fn draw(source: &str) -> Result<(u32, u32, String, Vec<u8>), String> {
     let r = renderer()?;
     let svg = r.render_svg(source).map_err(|e| e.to_string())?.svg().to_string();
     let paint = |scale: f32| -> Result<Vec<u8>, String> {
-        let request = merman::PngRequest { svg: r.default_svg_request(), options: RasterOptions::default().with_scale(scale).with_matte(PAPER) };
+        let request = merman::PngRequest {
+            svg: r.default_svg_request(),
+            options: RasterOptions::default().with_scale(scale).with_matte(PAPER),
+        };
         Ok(r.render_png_with(source, request, OperationControl::new()).map_err(|e| e.to_string())?.into_bytes())
     };
     // sharp on high-density screens
     let mut scale = 2.0;
     let mut png = paint(scale)?;
     let (w, h) = png_size(&png).ok_or("the diagram came out empty")?;
-    if w.max(h) as f32 > MAX_SIDE { scale *= MAX_SIDE / w.max(h) as f32; png = paint(scale)?; }
+    if w.max(h) as f32 > MAX_SIDE {
+        scale *= MAX_SIDE / w.max(h) as f32;
+        png = paint(scale)?;
+    }
     let (w, h) = png_size(&png).ok_or("the diagram came out empty")?;
-    if w == 0 || h == 0 { return Err("the diagram came out empty".into()); }
+    if w == 0 || h == 0 {
+        return Err("the diagram came out empty".into());
+    }
     Ok(((w as f32 / scale).round() as u32, (h as f32 / scale).round() as u32, svg, png))
 }
 
 /// Draw `source`, or say what is wrong with it. Takes a moment; keep it off the UI thread.
 pub fn render_blocking(source: &str) -> Result<Drawing, String> {
     let source = source.trim();
-    if source.is_empty() { return Err("the diagram is empty".into()); }
-    if source.len() > MAX_SOURCE { return Err("the diagram is too large to draw".into()); }
+    if source.is_empty() {
+        return Err("the diagram is empty".into());
+    }
+    if source.len() > MAX_SOURCE {
+        return Err("the diagram is too large to draw".into());
+    }
     let k = key(source);
-    if let Some(d) = cached(&k) { return Ok(d); }
+    if let Some(d) = cached(&k) {
+        return Ok(d);
+    }
     // a fault inside the renderer is a failed drawing, not a crash
-    let (w, h, svg, png) = std::panic::catch_unwind(|| draw(source)).map_err(|_| "the renderer could not handle this diagram".to_string())??;
+    let (w, h, svg, png) = std::panic::catch_unwind(|| draw(source))
+        .map_err(|_| "the renderer could not handle this diagram".to_string())??;
     let dir = folder();
     std::fs::write(dir.join(format!("{k}.png")), png).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(format!("{k}.svg")), svg).map_err(|e| e.to_string())?;
@@ -124,7 +159,12 @@ mod tests {
         let mut failed = vec![];
         for source in ok {
             match render_blocking(source) {
-                Ok(d) => assert!(d.width > 30 && d.height > 20 && std::fs::metadata(&d.png).unwrap().len() > 500, "{source}: {}x{}", d.width, d.height),
+                Ok(d) => assert!(
+                    d.width > 30 && d.height > 20 && std::fs::metadata(&d.png).unwrap().len() > 500,
+                    "{source}: {}x{}",
+                    d.width,
+                    d.height
+                ),
                 Err(e) => failed.push(format!("{source}: {e}")),
             }
         }

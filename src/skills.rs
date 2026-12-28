@@ -1,6 +1,6 @@
 //! Native skills: reusable procedures the AI (or the user) saves and the AI reuses on the fly.
-use crate::store::{Skill, Store};
 use crate::memory;
+use crate::store::{Skill, Store};
 use regex::Regex;
 use serde_json::Value;
 
@@ -14,11 +14,16 @@ pub fn normalize_name(n: &str) -> String {
 pub fn relevant(skills: &[Skill], query: &str) -> Vec<Skill> {
     let q = query.to_lowercase();
     let qv = memory::embed(query);
-    let mut scored: Vec<(f32, &Skill)> = skills.iter().filter(|s| s.enabled).map(|s| {
-        let named = q.contains(&s.name.to_lowercase()) || q.contains(&s.name.replace('-', " "));
-        let sim = memory::cosine(&qv, &memory::embed(&format!("{} {}", s.name.replace('-', " "), s.description)));
-        (if named { 1.0 } else { sim }, s)
-    }).filter(|(sc, _)| *sc > 0.30).collect();
+    let mut scored: Vec<(f32, &Skill)> = skills
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| {
+            let named = q.contains(&s.name.to_lowercase()) || q.contains(&s.name.replace('-', " "));
+            let sim = memory::cosine(&qv, &memory::embed(&format!("{} {}", s.name.replace('-', " "), s.description)));
+            (if named { 1.0 } else { sim }, s)
+        })
+        .filter(|(sc, _)| *sc > 0.30)
+        .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
     scored.into_iter().take(2).map(|(_, s)| s.clone()).collect()
 }
@@ -48,9 +53,14 @@ pub fn extraction_prompt(trail: &str) -> String {
 }
 
 pub fn parse_json_skill(text: &str) -> Option<(String, String, String)> {
-    let a = text.find('{')?; let b = text.rfind('}')?;
+    let a = text.find('{')?;
+    let b = text.rfind('}')?;
     let v: Value = serde_json::from_str(&text[a..=b]).ok()?;
-    let (n, d, i) = (normalize_name(v["name"].as_str()?), v["description"].as_str()?.to_string(), v["instructions"].as_str()?.to_string());
+    let (n, d, i) = (
+        normalize_name(v["name"].as_str()?),
+        v["description"].as_str()?.to_string(),
+        v["instructions"].as_str()?.to_string(),
+    );
     (!n.is_empty() && d.len() > 7 && i.len() > 29).then_some((n, d, i))
 }
 
@@ -60,12 +70,26 @@ pub fn parse_markdown(text: &str, fallback_name: &str) -> (String, String, Strin
     if let Some(rest) = text.strip_prefix("---") {
         if let Some(end) = rest.find("\n---") {
             for l in rest[..end].lines() {
-                if let Some((k, v)) = l.split_once(':') { match k.trim() { "name" => name = v.trim().trim_matches('"').into(), "description" => desc = v.trim().trim_matches('"').into(), _ => {} } }
+                if let Some((k, v)) = l.split_once(':') {
+                    match k.trim() {
+                        "name" => name = v.trim().trim_matches('"').into(),
+                        "description" => desc = v.trim().trim_matches('"').into(),
+                        _ => {}
+                    }
+                }
             }
             body = rest[end + 4..].trim().to_string();
         }
     }
-    if desc.is_empty() { desc = body.lines().find(|l| !l.trim().is_empty() && !l.starts_with('#')).unwrap_or("Imported skill").chars().take(140).collect(); }
+    if desc.is_empty() {
+        desc = body
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .unwrap_or("Imported skill")
+            .chars()
+            .take(140)
+            .collect();
+    }
     (normalize_name(&name), desc, body)
 }
 

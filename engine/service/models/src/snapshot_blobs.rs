@@ -241,6 +241,56 @@ fn record_line(repository_root: &Path, entry: &Path) -> io::Result<String> {
         .join("/"))
 }
 
+/// Give each file of the repository at `repository_root` that is stored under two names, its blob and
+/// a hard link to it in a snapshot, the one name of the relocated layout: the entries are recorded as
+/// holding the blob's bytes and the blob's own name is removed. No data moves. A blob that no entry
+/// shares bytes with is the only name of its file and stays. Its caller holds the repository's record.
+pub(crate) fn unlink_blobs(repository_root: &Path) -> io::Result<()> {
+    let Ok(blobs) = fs::read_dir(repository_root.join("blobs")) else {
+        return Ok(());
+    };
+    let mut entries = Vec::new();
+    regular_files(&repository_root.join("snapshots"), &mut entries)?;
+    for blob in blobs {
+        let blob = blob?.path();
+        // Records, checkpoints and partial downloads carry an extension; a linked blob is not a file.
+        if blob.extension().is_some() || !blob.symlink_metadata()?.is_file() {
+            continue;
+        }
+        let holders = entries
+            .iter()
+            .filter(|entry| same_file::is_same_file(entry, &blob).unwrap_or(false))
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>();
+        if holders.is_empty() {
+            continue;
+        }
+        // Recorded before the name goes, so an interruption leaves both in place.
+        edit_record(repository_root, &blob, &holders, &[])?;
+        fs::remove_file(&blob)?;
+    }
+    Ok(())
+}
+
+/// Every regular file below `directory`; links are neither listed nor followed.
+fn regular_files(directory: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            regular_files(&entry.path(), found)?;
+        } else if kind.is_file() {
+            found.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
 struct Roots {
     blobs: PathBuf,
     hub: PathBuf,
@@ -398,4 +448,31 @@ fn link_destination(parent: &Path, target: &Path) -> PathBuf {
         }
     }
     destination
+}
+
+#[cfg(all(test, windows))]
+mod single_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_linked_store_keeps_each_file_under_its_snapshot_name() {
+        let repository = std::env::temp_dir().join(format!("perchcore-single-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repository);
+        let (blobs, snapshot) = (repository.join("blobs"), repository.join("snapshots/revision/Q4"));
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snapshot).unwrap();
+        let entry = snapshot.join("model.gguf");
+        fs::write(blobs.join("published"), b"weights").unwrap();
+        fs::hard_link(blobs.join("published"), &entry).unwrap();
+        fs::write(blobs.join("unpublished"), b"still downloading").unwrap();
+
+        unlink_blobs(&repository).unwrap();
+        unlink_blobs(&repository).unwrap();
+
+        assert!(!blobs.join("published").exists());
+        assert_eq!(fs::read(&entry).unwrap(), b"weights");
+        assert!(publishes(&repository, &blobs.join("published"), &entry));
+        assert!(blobs.join("unpublished").exists(), "the only name of a file must stay");
+        let _ = fs::remove_dir_all(&repository);
+    }
 }

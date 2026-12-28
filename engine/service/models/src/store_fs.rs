@@ -572,8 +572,52 @@ pub(crate) async fn ensure_store_layout(root: &Path) -> Result<(), InventoryErro
     ensure_owned_directory(&root.join("hub")).await?;
     let committed = model_store(root)?;
     perchcore_service_utils::blocking::run(move || finish_removals(&committed)).await;
+    #[cfg(windows)]
+    {
+        let root = root.to_owned();
+        perchcore_service_utils::blocking::run(move || migrate_to_single_names(&root)).await;
+    }
     sweep(root.to_owned());
     Ok(())
+}
+
+/// Written in a store once each of its files has one name.
+#[cfg(windows)]
+const SINGLE_NAMES: &str = ".single-names";
+
+/// Move a store written with hard links to one name for each file, once
+/// ([`crate::snapshot_blobs::unlink_blobs`]). Windows tools count every hard link as a file of its own, so
+/// a linked model looks twice its size. A repository another holder is writing, or one that fails, is left
+/// as it is and the next opening tries again.
+#[cfg(windows)]
+fn migrate_to_single_names(root: &Path) {
+    let marker = root.join(SINGLE_NAMES);
+    let (false, Ok(store)) = (marker.exists(), model_store(root)) else {
+        return;
+    };
+    let repositories = match fs::read_dir(root.join("hub")) {
+        Ok(repositories) => repositories,
+        Err(error) => return tracing::warn!(%error, "the model store is not migrated"),
+    };
+    let mut complete = true;
+    for repository in repositories.filter_map(Result::ok) {
+        if !repository.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let record = Path::new("hub").join(repository.file_name());
+        let migrated = match hold_repository(&store, &record, false) {
+            Ok(Some(_held)) => crate::snapshot_blobs::unlink_blobs(&repository.path()).map_err(io_error),
+            Ok(None) => Err(io_error("in use")),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = migrated {
+            complete = false;
+            tracing::warn!(repository = %repository.path().display(), %error, "a model is not yet under one name");
+        }
+    }
+    if complete && let Err(error) = fs::write(&marker, b"") {
+        tracing::warn!(%error, "the model store's migration is not recorded");
+    }
 }
 
 /// Sweep the store at `root` on a thread of its own, off the opening path: what dead writers left

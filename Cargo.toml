@@ -1,6 +1,6 @@
 [package]
 name = "nightperch"
-version = "0.3.1"
+version = "0.4.0"
 license = "GPL-3.0-only"
 authors = ["quietsource"]
 edition = "2021"
@@ -11,6 +11,10 @@ iced = { version = "0.14", features = ["tokio", "markdown", "highlighter", "imag
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures = "0.3"
+# the API server for other programs
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,14 +29,22 @@ anyhow = "1"
 rfd = "0.15"
 base64 = "0.22"
 tungstenite = "0.24"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_SystemInformation", "Win32_System_Shutdown"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Variant", "Win32_UI_Accessibility"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_SystemInformation", "Win32_System_Shutdown", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Accessibility", "Win32_Storage_Xps"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_Accessibility", "Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Globalization", "Foundation_Collections"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 merman = { version = "0.13", features = ["png", "system-fonts", "bundled-fonts", "parity-svg"] }
+pdf-extract = "0.12.1"
 
 [build-dependencies]
 embed-resource = "2"
+
+[lints.clippy]
+# view functions and message payloads are naturally wide; naming each tuple would not make them clearer
+type_complexity = "allow"
+large_enum_variant = "allow"
+# a match guard would hide what the arm handles
+collapsible_match = "allow"
 
 [profile.dev]
 opt-level = 1

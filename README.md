@@ -1,7 +1,7 @@
 # Nightperch
 
-A local-first AI workbench for Windows, written in Rust + iced. Chat with models running on your own GPU, give them
-tools scoped to a project folder, and let them remember and learn.
+A local-first AI workbench for Windows and assistant for Android, written in Rust + iced. Chat with models running on
+your own hardware, give them tools, and let them remember and learn.
 
 ![Chat: the model writing a file, with live line counts and its task list](docs/chat.png)
 
@@ -12,8 +12,21 @@ tools scoped to a project folder, and let them remember and learn.
 ![Models: recommendations for this PC from the Nightperch Engine](docs/models.png)
 
 ## Download
-Get the installer from [Releases](https://github.com/quietsource/Nightperch/releases). The builds are not code-signed, so
-Windows SmartScreen may warn you the first time.
+Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
+
+- **Windows** – the installer. The builds are not code-signed, so Windows SmartScreen may warn you the first time.
+- **Android** – the APK (Android 11 or later, 64-bit ARM). See [mobile/](mobile/README.md).
+
+## New in 0.4.0
+- **Nightperch for Android** – the same Nightperch as your phone's assistant, with models that run on the phone.
+- **Desktop assistant** – a shortcut brings Nightperch up over whatever you are doing; it can look at the screen.
+- **Highlight and autocomplete** – act on text selected in any app, or take grey suggestions with Tab. Password boxes
+  are never read, and typed text is never sent to an online service.
+- **Dictation** – speak into any text box.
+- **Workspaces and documents** – a sidebar of workspaces and threads, documents answered from with citations, and
+  workspaces made straight from a repository URL, with git tools built in.
+- **API server** – an OpenAI-compatible endpoint for your other devices. Off until you turn it on.
+- A new look throughout, with the model's reasoning shown as it thinks.
 
 ## What it does
 - **Two local engines** – llama.cpp (set up automatically for your GPU: CUDA, Vulkan or CPU) and the bundled Nightperch Engine.
@@ -95,7 +108,7 @@ skip them if you use a normal Rust install.
 Models, chats, skills and settings are kept in `%LOCALAPPDATA%\Nightperch`, or in `NIGHTPERCH_HOME` if set.
 
 ## Version control
-This repository is developed with [Jujutsu](https://github.com/jj-vcs/jj). Plain Git works too.
+This repository is developed with Yarrow, a Git-compatible version control system. Plain Git works too.
 
 ## License
 Nightperch is licensed under the [GNU General Public License v3.0](LICENSE).

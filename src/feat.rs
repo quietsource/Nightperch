@@ -12,10 +12,20 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone)]
 pub enum Act {
     Rewind(i64),
-    Details(i64), Verify(i64),
+    Details(i64),
+    Verify(i64),
     Flight,
-    HubInput(String), HubSave, HubChecked(String, Result<String, bool>), HubRemove,
-    Jobs(bool), JobText(String), JobAdd, JobToggle(String), JobDelete(String), JobRun(String), Tick,
+    HubInput(String),
+    HubSave,
+    HubChecked(String, Result<String, bool>),
+    HubRemove,
+    Jobs(bool),
+    JobText(String),
+    JobAdd,
+    JobToggle(String),
+    JobDelete(String),
+    JobRun(String),
+    Tick,
 }
 
 #[derive(Default)]
@@ -37,49 +47,119 @@ pub struct Features {
 const JOBS_KEY: &str = "schedules";
 
 impl App {
-    pub(crate) fn load_jobs(&mut self) { self.feat.jobs = self.store.kv_get(JOBS_KEY).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(); }
-    fn save_jobs(&self) { self.store.kv_set(JOBS_KEY, &serde_json::to_string(&self.feat.jobs).unwrap_or_default()); }
+    pub(crate) fn load_jobs(&mut self) {
+        self.feat.jobs = self.store.kv_get(JOBS_KEY).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    }
+    fn save_jobs(&self) {
+        self.store.kv_set(JOBS_KEY, &serde_json::to_string(&self.feat.jobs).unwrap_or_default());
+    }
 
     /// The message that started the request now being worked on.
-    pub(crate) fn turn_id(&self) -> i64 { self.messages.iter().rev().find(|m| m.role == "user").map(|m| m.id).unwrap_or(0) }
+    pub(crate) fn turn_id(&self) -> i64 {
+        self.messages.iter().rev().find(|m| m.role == "user").map(|m| m.id).unwrap_or(0)
+    }
 
-    pub(crate) fn load_rewinds(&mut self) { self.feat.rewinds = self.cur.as_deref().map(rewind::load).unwrap_or_default(); }
+    pub(crate) fn load_rewinds(&mut self) {
+        self.feat.rewinds = self.cur.as_deref().map(rewind::load).unwrap_or_default();
+    }
 
     /// Check the details of a finished reply against what was read for its request.
     pub(crate) fn audit(&mut self, id: i64) {
         let Some(i) = self.messages.iter().position(|m| m.id == id) else { return };
         let m = &self.messages[i];
-        if m.role != "assistant" || !tools::parse_calls(&crate::llm::split_think(&m.content).1).is_empty() { return; }
+        if m.role != "assistant" || !tools::parse_calls(&crate::llm::split_think(&m.content).1).is_empty() {
+            return;
+        }
         let start = self.messages[..i].iter().rposition(|m| m.role == "user").unwrap_or(0);
-        let read_something = self.messages[start..i].iter().any(|m| m.role == "tool" && m.content.lines().next().is_some_and(|l| l.contains("status=\"ok\"")));
-        if !read_something { return; }
+        let read_something = self.messages[start..i]
+            .iter()
+            .any(|m| m.role == "tool" && m.content.lines().next().is_some_and(|l| l.contains("status=\"ok\"")));
+        if !read_something {
+            return;
+        }
         let Some(reply) = self.rendered.get(&id).map(|r| r.plain.clone()) else { return };
         // what the model read, what it was told, and what it asked for; never its own earlier prose
         let mut sources = chrono::Local::now().format("%d %B %Y %Y-%m-%d\n").to_string();
         for m in &self.messages[..i] {
             match m.role.as_str() {
-                "assistant" => for c in tools::parse_calls(&crate::llm::split_think(&m.content).1).into_iter().flatten() { sources.push_str(&c.args.to_string().replace("\\\\", "/")); sources.push('\n'); },
-                _ => { sources.push_str(&m.content); sources.push('\n'); }
+                "assistant" => {
+                    for c in tools::parse_calls(&crate::llm::split_think(&m.content).1).into_iter().flatten() {
+                        sources.push_str(&c.args.to_string().replace("\\\\", "/"));
+                        sources.push('\n');
+                    }
+                }
+                _ => {
+                    sources.push_str(&m.content);
+                    sources.push('\n');
+                }
             }
         }
         let report = receipts::check(&reply, &sources);
-        if report.traced + report.missing.len() > 0 { self.feat.receipts.insert(id, report); }
+        if report.traced + report.missing.len() > 0 {
+            self.feat.receipts.insert(id, report);
+        }
     }
 
     pub(crate) fn receipt_row<'a>(&'a self, id: i64) -> Option<El<'a>> {
         let r = self.feat.receipts.get(&id)?;
         let n = r.missing.len();
         if n == 0 {
-            return Some(row![icon("check", 12.0, TEAL), txt(format!("{} {} traced to what it read", r.traced, if r.traced == 1 { "detail" } else { "details" }), 12.0, FAINT)].spacing(7).align_y(Alignment::Center).into());
+            return Some(
+                row![
+                    icon("check", 12.0, TEAL),
+                    txt(
+                        format!(
+                            "{} {} traced to what it read",
+                            r.traced,
+                            if r.traced == 1 { "detail" } else { "details" }
+                        ),
+                        12.0,
+                        FAINT
+                    )
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center)
+                .into(),
+            );
         }
         let open = self.feat.open.contains(&id);
         let words = format!("{n} {} not found in anything it read", if n == 1 { "detail" } else { "details" });
-        let head = self.tap(&format!("rcpt{id}"), row![icon("shield", 13.0, AMBER), txt(words, 12.5, AMBER), icon(if open { "down" } else { "right" }, 10.0, FAINT)].spacing(7).align_y(Alignment::Center), Some(Msg::Feat(Act::Details(id))), Look::ghost().w(Length::Shrink).p(pad(4.0, 8.0)).r(10.0));
+        let head = self.tap(
+            &format!("rcpt{id}"),
+            row![
+                icon("shield", 13.0, AMBER),
+                txt(words, 12.5, AMBER),
+                icon(if open { "down" } else { "right" }, 10.0, FAINT)
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+            Some(Msg::Feat(Act::Details(id))),
+            Look::ghost().w(Length::Shrink).p(pad(4.0, 8.0)).r(10.0),
+        );
         let mut col = column![head].spacing(6);
         if open {
-            let list = column(r.missing.iter().map(|m| txt(m.clone(), 12.5, TEXT).font(iced::Font::MONOSPACE).into())).spacing(3);
-            let ask = self.btn(&format!("rcpv{id}"), Some("search"), "Ask it to check these", Some(Msg::Feat(Act::Verify(id))), Look::tonal().p(pad(5.0, 12.0)), TEXT);
-            col = col.push(container(column![list, txt("Matched by text, so a sum or conversion it worked out can show up here too.", 11.5, FAINT), ask].spacing(8)).padding(pad(10.0, 14.0)).style(theme::tinted(alpha(AMBER, 0.05), alpha(AMBER, 0.2), 12.0)));
+            let list = column(r.missing.iter().map(|m| txt(m.clone(), 12.5, TEXT).font(iced::Font::MONOSPACE).into()))
+                .spacing(3);
+            let ask = self.btn(
+                &format!("rcpv{id}"),
+                Some("search"),
+                "Ask it to check these",
+                Some(Msg::Feat(Act::Verify(id))),
+                Look::tonal().p(pad(5.0, 12.0)),
+                TEXT,
+            );
+            col = col.push(
+                container(
+                    column![
+                        list,
+                        txt("Matched by text, so a sum or conversion it worked out can show up here too.", 11.5, FAINT),
+                        ask
+                    ]
+                    .spacing(8),
+                )
+                .padding(pad(10.0, 14.0))
+                .style(theme::tinted(alpha(AMBER, 0.05), alpha(AMBER, 0.2), 12.0)),
+            );
         }
         Some(col.into())
     }
@@ -88,26 +168,62 @@ impl App {
     pub(crate) fn rewind_bar<'a>(&'a self, turn: i64) -> Option<El<'a>> {
         let t = self.feat.rewinds.get(&turn)?;
         let files = t.net();
-        if files.is_empty() { return None; }
-        let names: Vec<String> = files.iter().take(4).map(|c| c.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
-        let more = if files.len() > names.len() { format!(" and {} more", files.len() - names.len()) } else { String::new() };
-        let count = format!("{} {} {}", files.len(), if files.len() == 1 { "file" } else { "files" }, if t.undone { "put back as before" } else { "changed" });
-        let info = column![txt(count, 13.0, TEXT), txt(format!("{}{more}", names.join(", ")), 11.5, FAINT)].spacing(2).width(Length::Fill);
-        let button = self.btn(&format!("rwd{turn}"), Some(if t.undone { "refresh" } else { "undo" }), if t.undone { "Redo" } else { "Undo changes" }, (!self.working()).then_some(Msg::Feat(Act::Rewind(turn))), Look::tonal().p(pad(6.0, 13.0)), TEXT);
-        Some(container(row![icon("file", 15.0, TEAL), info, button].spacing(11).align_y(Alignment::Center)).padding(pad(9.0, 14.0)).max_width(720).style(theme::tinted(alpha(TEAL, 0.05), alpha(TEAL, 0.18), 14.0)).into())
+        if files.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = files
+            .iter()
+            .take(4)
+            .map(|c| c.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            .collect();
+        let more =
+            if files.len() > names.len() { format!(" and {} more", files.len() - names.len()) } else { String::new() };
+        let count = format!(
+            "{} {} {}",
+            files.len(),
+            if files.len() == 1 { "file" } else { "files" },
+            if t.undone { "put back as before" } else { "changed" }
+        );
+        let info = column![txt(count, 13.0, TEXT), txt(format!("{}{more}", names.join(", ")), 11.5, FAINT)]
+            .spacing(2)
+            .width(Length::Fill);
+        let button = self.btn(
+            &format!("rwd{turn}"),
+            Some(if t.undone { "refresh" } else { "undo" }),
+            if t.undone { "Redo" } else { "Undo changes" },
+            (!self.working()).then_some(Msg::Feat(Act::Rewind(turn))),
+            Look::tonal().p(pad(6.0, 13.0)),
+            TEXT,
+        );
+        Some(
+            container(row![icon("file", 15.0, TEAL), info, button].spacing(11).align_y(Alignment::Center))
+                .padding(pad(9.0, 14.0))
+                .max_width(720)
+                .style(theme::tinted(alpha(TEAL, 0.05), alpha(TEAL, 0.18), 14.0))
+                .into(),
+        )
     }
 
     fn flight_source(&self) -> Option<String> {
-        flight::diagram(&self.messages.iter().map(|m| flight::Message { role: &m.role, content: &m.content }).collect::<Vec<_>>())
+        flight::diagram(
+            &self.messages.iter().map(|m| flight::Message { role: &m.role, content: &m.content }).collect::<Vec<_>>(),
+        )
     }
 
     /// Commands handled here instead of going to the model. True if `text` was one.
     pub(crate) fn local_command(&mut self, text: &str) -> bool {
         let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         match word {
-            "/flight" => { let _ = self.feat_act(Act::Flight); true }
+            "/flight" => {
+                let _ = self.feat_act(Act::Flight);
+                true
+            }
             "/schedule" => {
-                if rest.trim().is_empty() { self.feat.jobs_open = true; } else { self.add_job(rest); }
+                if rest.trim().is_empty() {
+                    self.feat.jobs_open = true;
+                } else {
+                    self.add_job(rest);
+                }
                 true
             }
             _ => false,
@@ -116,14 +232,32 @@ impl App {
 
     fn add_job(&mut self, text: &str) -> bool {
         match self.make_job(text) {
-            Ok(said) => { self.toast(said, false); true }
-            Err(e) => { self.toast(e, true); false }
+            Ok(said) => {
+                self.toast(said, false);
+                true
+            }
+            Err(e) => {
+                self.toast(e, true);
+                false
+            }
         }
     }
     pub(crate) fn make_job(&mut self, text: &str) -> Result<String, String> {
-        let Some((when, next, prompt)) = schedule::parse(text.trim(), chrono::Local::now()) else { return Err("Start with a time: daily 08:00, weekdays 9am, every 2h, in 45m or at 17:30".into()) };
-        if prompt.trim().is_empty() { return Err("Say what to do after the time".into()); }
-        let job = Job { id: data::new_id(), prompt, when, next, enabled: true, ws_id: self.cur_ws().map(|w| w.id.clone()), last: None };
+        let Some((when, next, prompt)) = schedule::parse(text.trim(), chrono::Local::now()) else {
+            return Err("Start with a time: daily 08:00, weekdays 9am, every 2h, in 45m or at 17:30".into());
+        };
+        if prompt.trim().is_empty() {
+            return Err("Say what to do after the time".into());
+        }
+        let job = Job {
+            id: data::new_id(),
+            prompt,
+            when,
+            next,
+            enabled: true,
+            ws_id: self.cur_ws().map(|w| w.id.clone()),
+            last: None,
+        };
         let said = format!("Scheduled: {}", schedule::describe(&job));
         self.feat.jobs.push(job);
         self.save_jobs();
@@ -132,9 +266,10 @@ impl App {
 
     /// Start a scheduled request in a chat of its own.
     fn run_job(&mut self, job: Job) -> Task<Msg> {
-        let c = self.store.new_conversation(job.ws_id.as_deref().filter(|id| self.workspaces.iter().any(|w| w.id == *id)));
+        let c =
+            self.store.new_conversation(job.ws_id.as_deref().filter(|id| self.workspaces.iter().any(|w| w.id == *id)));
         self.refresh();
-        let _ = self.load_conversation(&c.id);
+        self.load_conversation(&c.id);
         let title: String = job.prompt.chars().take(40).collect();
         self.store.rename_conversation(&c.id, &format!("Night Shift · {title}"));
         self.go(Screen::Chat);
@@ -147,19 +282,39 @@ impl App {
     /// Whether a scheduled run can start without getting in anyone's way.
     fn free_for_job(&self) -> bool {
         let engine_ready = self.selected_eng().is_none() || self.eng.is_some();
-        let have_model = self.remote().is_some() || self.selected_eng().is_some() || self.settings.active_model.is_some() || self.port().is_some();
-        engine_ready && have_model && !self.working() && !self.talk.on && self.composer.text().trim().is_empty() && self.attachments.is_empty() && self.eng_loading.is_none() && !matches!(self.server, Server::Starting(_))
+        let have_model = self.remote().is_some()
+            || self.selected_eng().is_some()
+            || self.settings.active_model.is_some()
+            || self.port().is_some();
+        engine_ready
+            && have_model
+            && !self.working()
+            && !self.talk.on
+            && self.composer.text().trim().is_empty()
+            && self.attachments.is_empty()
+            && self.eng_loading.is_none()
+            && !matches!(self.server, Server::Starting(_))
     }
 
     /// A scheduled run has finished; say so if nobody was watching.
     pub(crate) fn job_done(&mut self) {
-        if !std::mem::take(&mut self.feat.unattended) { return; }
+        if !std::mem::take(&mut self.feat.unattended) {
+            return;
+        }
         if self.hidden || !self.focused {
-            let last = self.messages.iter().rev().find(|m| m.role == "assistant").and_then(|m| self.rendered.get(&m.id)).map(|r| short(&r.plain.replace(['\n', '#', '*'], " "), 180)).unwrap_or_else(|| "Finished.".into());
+            let last = self
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant")
+                .and_then(|m| self.rendered.get(&m.id))
+                .map(|r| short(&r.plain.replace(['\n', '#', '*'], " "), 180))
+                .unwrap_or_else(|| "Finished.".into());
             crate::tray::tell("Night Shift finished", &last);
         }
     }
 
+    #[cfg(debug_assertions)]
     /// Sample content for looking at these screens (`NIGHTPERCH_SCREEN`); use a throwaway data folder.
     pub(crate) fn demo_features(&mut self, screen: &str) {
         let c = self.store.new_conversation(None);
@@ -168,24 +323,40 @@ impl App {
         self.refresh();
         self.go(Screen::Chat);
         self.anims.snap("enter", 1.0, 1.0);
-        self.server = Server::On { port: 0, model: "Demo".into() }; self.loaded_ctx = 65536;
+        self.server = Server::On { port: 0, model: "Demo".into() };
+        self.loaded_ctx = 65536;
         if matches!(screen, "rich" | "zoom") {
             self.push_msg("user", "Help me plan a weekend away, and show how booking works.");
             self.push_msg("assistant", "Tell me what you want:\n\n```a2ui\n{\"createSurface\":{\"surfaceId\":\"trip\",\"components\":[{\"id\":\"root\",\"component\":\"Card\",\"child\":\"col\"},{\"id\":\"col\",\"component\":\"Column\",\"children\":[\"t\",\"city\",\"nights\",\"pace\",\"car\",\"go\"]},{\"id\":\"t\",\"component\":\"Text\",\"text\":\"Plan a trip\",\"variant\":\"h3\"},{\"id\":\"city\",\"component\":\"TextField\",\"label\":\"Where to\",\"value\":{\"@path\":\"/city\"}},{\"id\":\"nights\",\"component\":\"Slider\",\"label\":\"Nights\",\"min\":1,\"max\":14,\"value\":{\"@path\":\"/nights\"}},{\"id\":\"pace\",\"component\":\"ChoicePicker\",\"label\":\"Pace\",\"variant\":\"mutuallyExclusive\",\"options\":[{\"label\":\"Slow\",\"value\":\"slow\"},{\"label\":\"Balanced\",\"value\":\"mid\"},{\"label\":\"Packed\",\"value\":\"full\"}],\"value\":{\"@path\":\"/pace\"}},{\"id\":\"car\",\"component\":\"CheckBox\",\"label\":\"I will have a car\",\"value\":{\"@path\":\"/car\"}},{\"id\":\"go\",\"component\":\"Button\",\"variant\":\"primary\",\"child\":\"gt\",\"action\":{\"event\":{\"name\":\"plan_trip\",\"context\":{\"city\":{\"@path\":\"/city\"}}}}},{\"id\":\"gt\",\"component\":\"Text\",\"text\":\"Plan it\"}],\"dataModel\":{\"city\":\"Porto\",\"nights\":3,\"pace\":[\"mid\"],\"car\":false}}}\n```\n\nAnd this is how a booking goes:\n\n```mermaid\nflowchart LR\n A[Choose dates] --> B{Rooms free?}\n B -->|yes| C[Hold room]\n B -->|no| A\n C --> D[Pay]\n D --> E([Confirmed])\n```");
         } else if screen != "jobs" {
             self.push_msg("user", "Tidy the trip notes and tell me what it will cost.");
-            self.push_msg("assistant", "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"notes/trip.md\"}}</tool_call>");
+            self.push_msg(
+                "assistant",
+                "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"notes/trip.md\"}}</tool_call>",
+            );
             self.push_msg("tool", "<tool_result name=\"read_file\" status=\"ok\">\nPorto, 3 nights. Hotel 96 EUR per night. Train 24.50 each way.\n</tool_result>");
             self.push_msg("assistant", "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"notes/trip.md\",\"old\":\"a\",\"new\":\"b\"}}</tool_call>");
             self.push_msg("tool", "<tool_result name=\"edit_file\" status=\"ok\" diff=\"+4 -2\">\nEdit applied to notes/trip.md. [+4 -2]\n</tool_result>");
             let turn = self.turn_id();
-            rewind::record(&c.id, turn, &data::home().join("notes").join("trip.md"), Some(b"a".to_vec()), Some(b"b".to_vec()));
+            rewind::record(
+                &c.id,
+                turn,
+                &data::home().join("notes").join("trip.md"),
+                Some(b"a".to_vec()),
+                Some(b"b".to_vec()),
+            );
             self.load_rewinds();
             self.push_msg("assistant", "Done. The hotel is 96 EUR a night and the train 24.50 each way, so budget about 340 EUR. Breakfast at `Casa Ribeira` is extra.");
             self.feat.open.extend(self.feat.receipts.keys().copied());
         }
-        if screen == "flight" { let _ = self.feat_act(Act::Flight); }
-        if screen == "zoom" { if let Some(k) = self.rich.diagrams.keys().next().cloned() { self.rich.viewing = Some(k); } }
+        if screen == "flight" {
+            let _ = self.feat_act(Act::Flight);
+        }
+        if screen == "zoom" {
+            if let Some(k) = self.rich.diagrams.keys().next().cloned() {
+                self.rich.viewing = Some(k);
+            }
+        }
         if screen == "jobs" {
             if self.feat.jobs.is_empty() {
                 let _ = self.make_job("weekdays 9am Summarise what changed in this project since yesterday");
@@ -205,105 +376,259 @@ impl App {
     pub(crate) fn hub_settings(&self) -> El<'_> {
         let saved = crate::hftoken::get().is_some();
         let account = self.store.kv_get("hf_account").unwrap_or_default();
-        let status = match (saved, account.is_empty()) { (true, false) => format!("Signed in as {account}."), (true, true) => "A token is saved.".into(), _ => "No token saved.".into() };
-        let field = crate::menu::ctx(crate::menu::Target::Field(crate::menu::Field { value: self.feat.hub_input.clone(), secret: true, set: std::sync::Arc::new(|t| Msg::Feat(Act::HubInput(t))) }),
-            text_input("hf_…", &self.feat.hub_input).on_input(|t| Msg::Feat(Act::HubInput(t))).on_submit(Msg::Feat(Act::HubSave)).secure(true).padding(pad(10.0, 14.0)).size(14).style(theme::input_style));
-        let mut actions = row![container(field).width(Length::Fill), self.btn("hf-save", None, "Save", Some(Msg::Feat(Act::HubSave)), Look::primary().p(pad(9.0, 18.0)), ON_PRIMARY)].spacing(10).align_y(Alignment::Center);
-        if saved { actions = actions.push(self.btn("hf-remove", None, "Remove", Some(Msg::Feat(Act::HubRemove)), Look::tonal().p(pad(9.0, 16.0)), TEXT)); }
+        let status = match (saved, account.is_empty()) {
+            (true, false) => format!("Signed in as {account}."),
+            (true, true) => "A token is saved.".into(),
+            _ => "No token saved.".into(),
+        };
+        let field = crate::menu::ctx(
+            crate::menu::Target::Field(crate::menu::Field {
+                value: self.feat.hub_input.clone(),
+                secret: true,
+                set: std::sync::Arc::new(|t| Msg::Feat(Act::HubInput(t))),
+            }),
+            text_input("hf_…", &self.feat.hub_input)
+                .on_input(|t| Msg::Feat(Act::HubInput(t)))
+                .on_submit(Msg::Feat(Act::HubSave))
+                .secure(true)
+                .padding(pad(10.0, 14.0))
+                .size(14)
+                .style(theme::input_style),
+        );
+        let mut actions = row![
+            container(field).width(Length::Fill),
+            self.btn(
+                "hf-save",
+                None,
+                "Save",
+                Some(Msg::Feat(Act::HubSave)),
+                Look::primary().p(pad(9.0, 18.0)),
+                ON_PRIMARY
+            )
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if saved {
+            actions = actions.push(self.btn(
+                "hf-remove",
+                None,
+                "Remove",
+                Some(Msg::Feat(Act::HubRemove)),
+                Look::tonal().p(pad(9.0, 16.0)),
+                TEXT,
+            ));
+        }
         let mut col = column![txt("An access token opens gated and private models and raises Hugging Face's request limits. Make one with read access at huggingface.co/settings/tokens. It is stored encrypted and sent only to Hugging Face.", 12.0, FAINT), actions, txt(status, 12.5, MUTED)].spacing(10);
-        if let Some(n) = &self.feat.hub_note { col = col.push(txt(n.clone(), 12.5, AMBER)); }
+        if let Some(n) = &self.feat.hub_note {
+            col = col.push(txt(n.clone(), 12.5, AMBER));
+        }
         col.into()
     }
 
     pub(crate) fn feat_act(&mut self, a: Act) -> Task<Msg> {
         match a {
             Act::Rewind(turn) => {
-                if self.working() { return Task::none(); }
+                if self.working() {
+                    return Task::none();
+                }
                 let Some(cid) = self.cur.clone() else { return Task::none() };
                 let undoing = self.feat.rewinds.get(&turn).is_some_and(|t| !t.undone);
                 let (done, left) = rewind::flip(&cid, turn);
                 self.load_rewinds();
-                if left.is_empty() { self.toast(format!("{} {done} {}", if undoing { "Restored" } else { "Reapplied" }, if done == 1 { "file" } else { "files" }), false); }
-                else {
-                    let names: Vec<String> = left.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
+                if left.is_empty() {
+                    self.toast(
+                        format!(
+                            "{} {done} {}",
+                            if undoing { "Restored" } else { "Reapplied" },
+                            if done == 1 { "file" } else { "files" }
+                        ),
+                        false,
+                    );
+                } else {
+                    let names: Vec<String> =
+                        left.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
                     self.toast(format!("Left alone, changed since: {}", names.join(", ")), true);
                 }
             }
-            Act::Details(id) => { if !self.feat.open.remove(&id) { self.feat.open.insert(id); } }
+            Act::Details(id) => {
+                if !self.feat.open.remove(&id) {
+                    self.feat.open.insert(id);
+                }
+            }
             Act::Verify(id) => {
                 let Some(r) = self.feat.receipts.get(&id) else { return Task::none() };
                 let list = r.missing.join(", ");
                 return self.send_text(&format!("These details in your last answer are not in anything you read: {list}. Check each with your tools. Correct what is wrong, and say which you could not confirm."));
             }
             Act::Flight => match self.flight_source() {
-                Some(source) => { self.rich.want(&source); self.rich.viewing = Some(crate::mermaid::key(&source)); }
+                Some(source) => {
+                    self.rich.want(&source);
+                    self.rich.viewing = Some(crate::mermaid::key(&source));
+                }
                 None => self.toast("Nothing has been done with tools in this chat yet.", true),
             },
-            Act::HubInput(t) => { self.feat.hub_input = t; self.feat.hub_note = None; }
+            Act::HubInput(t) => {
+                self.feat.hub_input = t;
+                self.feat.hub_note = None;
+            }
             Act::HubSave => {
                 let token = self.feat.hub_input.trim().to_string();
-                if token.is_empty() || self.feat.hub_busy { return Task::none(); }
+                if token.is_empty() || self.feat.hub_busy {
+                    return Task::none();
+                }
                 self.feat.hub_busy = true;
                 self.feat.hub_note = Some("Checking with Hugging Face…".into());
-                return Task::perform(crate::hftoken::account(token.clone()), move |r| Msg::Feat(Act::HubChecked(token.clone(), r)));
+                return Task::perform(crate::hftoken::account(token.clone()), move |r| {
+                    Msg::Feat(Act::HubChecked(token.clone(), r))
+                });
             }
             Act::HubChecked(token, found) => {
                 self.feat.hub_busy = false;
-                if found == Err(true) { self.feat.hub_note = Some("Hugging Face does not accept that token, so it was not saved.".into()); return Task::none(); }
-                if let Err(e) = crate::hftoken::set(Some(&token)) { self.feat.hub_note = Some(format!("It could not be saved: {e}")); return Task::none(); }
+                if found == Err(true) {
+                    self.feat.hub_note = Some("Hugging Face does not accept that token, so it was not saved.".into());
+                    return Task::none();
+                }
+                if let Err(e) = crate::hftoken::set(Some(&token)) {
+                    self.feat.hub_note = Some(format!("It could not be saved: {e}"));
+                    return Task::none();
+                }
                 self.feat.hub_input.clear();
                 let account = found.clone().unwrap_or_default();
                 self.store.kv_set("hf_account", &account);
-                self.feat.hub_note = found.is_err().then(|| "Saved. Hugging Face could not be reached to check it.".into());
+                self.feat.hub_note =
+                    found.is_err().then(|| "Saved. Hugging Face could not be reached to check it.".into());
                 return self.engine_token_task();
             }
             Act::HubRemove => {
-                if let Err(e) = crate::hftoken::set(None) { self.feat.hub_note = Some(format!("It could not be removed: {e}")); return Task::none(); }
+                if let Err(e) = crate::hftoken::set(None) {
+                    self.feat.hub_note = Some(format!("It could not be removed: {e}"));
+                    return Task::none();
+                }
                 self.store.kv_set("hf_account", "");
                 self.feat.hub_note = None;
                 return self.engine_token_task();
             }
             Act::Jobs(open) => self.feat.jobs_open = open,
             Act::JobText(t) => self.feat.job_text = t,
-            Act::JobAdd => { let t = self.feat.job_text.clone(); if self.add_job(&t) { self.feat.job_text.clear(); } }
+            Act::JobAdd => {
+                let t = self.feat.job_text.clone();
+                if self.add_job(&t) {
+                    self.feat.job_text.clear();
+                }
+            }
             Act::JobToggle(id) => {
                 if let Some(j) = self.feat.jobs.iter_mut().find(|j| j.id == id) {
                     j.enabled = !j.enabled;
-                    if j.enabled { if let Some(n) = schedule::following(&j.when, chrono::Local::now()) { j.next = n; } }
+                    if j.enabled {
+                        if let Some(n) = schedule::following(&j.when, chrono::Local::now()) {
+                            j.next = n;
+                        }
+                    }
                 }
                 self.save_jobs();
             }
-            Act::JobDelete(id) => { self.feat.jobs.retain(|j| j.id != id); self.save_jobs(); }
+            Act::JobDelete(id) => {
+                self.feat.jobs.retain(|j| j.id != id);
+                self.save_jobs();
+            }
             Act::JobRun(id) => {
-                if !self.free_for_job() { self.toast("Pick a model and let the current reply finish first.", true); return Task::none(); }
+                if !self.free_for_job() {
+                    self.toast("Pick a model and let the current reply finish first.", true);
+                    return Task::none();
+                }
                 let Some(job) = self.feat.jobs.iter().find(|j| j.id == id).cloned() else { return Task::none() };
                 self.feat.jobs_open = false;
                 return self.run_job(job);
             }
             Act::Tick => {
-                if !self.free_for_job() { return Task::none(); }
-                if let Some(job) = schedule::take_due(&mut self.feat.jobs, chrono::Local::now()) { self.save_jobs(); return self.run_job(job); }
+                if !self.free_for_job() {
+                    return Task::none();
+                }
+                if let Some(job) = schedule::take_due(&mut self.feat.jobs, chrono::Local::now()) {
+                    self.save_jobs();
+                    return self.run_job(job);
+                }
             }
         }
         Task::none()
     }
 
     pub(crate) fn jobs_layer(&self) -> Option<El<'_>> {
-        if !self.feat.jobs_open { return None; }
-        let mut list: Column<'_, Msg> = column![].spacing(8);
-        if self.feat.jobs.is_empty() { list = list.push(txt("Nothing scheduled yet.", 13.0, FAINT)); }
-        for j in &self.feat.jobs {
-            let info = column![txt(short(&j.prompt, 70), 13.5, TEXT), txt(schedule::describe(j), 11.5, FAINT)].spacing(3).width(Length::Fill);
-            let small = |key: &str, ic: &'static str, a: Act, c: Color| self.icon_btn(&format!("{key}{}", j.id), ic, Some(Msg::Feat(a)), c);
-            list = list.push(container(row![info, small("jr", "play", Act::JobRun(j.id.clone()), TEAL), small("jp", if j.enabled { "pause" } else { "refresh" }, Act::JobToggle(j.id.clone()), MUTED), small("jd", "trash", Act::JobDelete(j.id.clone()), RED)].spacing(4).align_y(Alignment::Center)).padding(pad(9.0, 13.0)).style(theme::tinted(alpha(Color::WHITE, 0.025), alpha(Color::WHITE, 0.07), 12.0)));
+        if !self.feat.jobs_open {
+            return None;
         }
-        let entry = text_input("daily 08:00 summarise what changed in this project", &self.feat.job_text).on_input(|s| Msg::Feat(Act::JobText(s))).on_submit(Msg::Feat(Act::JobAdd)).padding(pad(10.0, 13.0)).size(14).font(crate::ui::sans()).style(theme::input_style);
-        let add = self.btn("jadd", Some("plus"), "Add", Some(Msg::Feat(Act::JobAdd)), Look::primary().p(pad(8.0, 16.0)), ON_PRIMARY);
-        let head = row![icon("clock", 18.0, PRIMARY), bold("Night Shift", 17.0, TEXT), space().width(Length::Fill), self.icon_btn("jx", "x", Some(Msg::Feat(Act::Jobs(false))), MUTED)].spacing(10).align_y(Alignment::Center);
+        let mut list: Column<'_, Msg> = column![].spacing(8);
+        if self.feat.jobs.is_empty() {
+            list = list.push(txt("Nothing scheduled yet.", 13.0, FAINT));
+        }
+        for j in &self.feat.jobs {
+            let info = column![txt(short(&j.prompt, 70), 13.5, TEXT), txt(schedule::describe(j), 11.5, FAINT)]
+                .spacing(3)
+                .width(Length::Fill);
+            let small = |key: &str, ic: &'static str, a: Act, c: Color| {
+                self.icon_btn(&format!("{key}{}", j.id), ic, Some(Msg::Feat(a)), c)
+            };
+            list = list.push(
+                container(
+                    row![
+                        info,
+                        small("jr", "play", Act::JobRun(j.id.clone()), TEAL),
+                        small("jp", if j.enabled { "pause" } else { "refresh" }, Act::JobToggle(j.id.clone()), MUTED),
+                        small("jd", "trash", Act::JobDelete(j.id.clone()), RED)
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding(pad(9.0, 13.0))
+                .style(theme::tinted(alpha(Color::WHITE, 0.025), alpha(Color::WHITE, 0.07), 12.0)),
+            );
+        }
+        let entry = text_input("daily 08:00 summarise what changed in this project", &self.feat.job_text)
+            .on_input(|s| Msg::Feat(Act::JobText(s)))
+            .on_submit(Msg::Feat(Act::JobAdd))
+            .padding(pad(10.0, 13.0))
+            .size(14)
+            .font(crate::ui::sans())
+            .style(theme::input_style);
+        let add = self.btn(
+            "jadd",
+            Some("plus"),
+            "Add",
+            Some(Msg::Feat(Act::JobAdd)),
+            Look::primary().p(pad(8.0, 16.0)),
+            ON_PRIMARY,
+        );
+        let head = row![
+            icon("clock", 18.0, PRIMARY),
+            bold("Night Shift", 17.0, TEXT),
+            space().width(Length::Fill),
+            self.icon_btn("jx", "x", Some(Msg::Feat(Act::Jobs(false))), MUTED)
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
         let note = txt("Runs while Nightperch is open or in the tray, loading the model and freeing it afterwards. Anything that needs your approval is refused. Times: daily, weekdays, every 2h, in 45m, at 17:30.", 12.0, FAINT);
-        let body = column![head, note, scrollable(list).style(theme::scroll_style).height(Length::Shrink), row![entry, add].spacing(8).align_y(Alignment::Center)].spacing(14);
-        let card = mouse_area(container(body).width(Length::Fixed(620.0)).max_height(560).padding(22).style(theme::floating(hex(0x1D2127), 20.0))).on_press(Msg::Noop);
-        let shade = mouse_area(container(space()).width(Length::Fill).height(Length::Fill).style(|_| container::Style { background: Some(Background::Color(alpha(Color::BLACK, 0.5))), border: Border::default(), ..Default::default() })).on_press(Msg::Feat(Act::Jobs(false)));
+        let body = column![
+            head,
+            note,
+            row![entry, add].spacing(8).align_y(Alignment::Center),
+            scrollable(list).style(theme::scroll_style).height(Length::Shrink)
+        ]
+        .spacing(14);
+        let card = mouse_area(
+            container(body)
+                .width(Length::Fixed(620.0))
+                .max_height(560)
+                .padding(22)
+                .style(theme::floating(hex(0x222226), 20.0)),
+        )
+        .on_press(Msg::Noop);
+        let shade =
+            mouse_area(container(space()).width(Length::Fill).height(Length::Fill).style(|_| container::Style {
+                background: Some(Background::Color(alpha(Color::BLACK, 0.5))),
+                border: Border::default(),
+                ..Default::default()
+            }))
+            .on_press(Msg::Feat(Act::Jobs(false)));
         Some(stack![shade, container(card).center_x(Length::Fill).center_y(Length::Fill)].into())
     }
 }

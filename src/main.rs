@@ -1,14 +1,90 @@
 #![windows_subsystem = "windows"]
-mod anim; mod app; mod art; mod cfg; mod gguf; mod browser; mod calls; mod chat; mod contain; mod data; mod dump; mod engine; mod guard; mod monitor; mod hf; mod icons; mod live; mod livecall; mod liveui; mod llm; mod mcp; mod memory; mod menu; mod neural; mod overlay; mod pc; mod runtime; mod search; mod skills; mod slash; mod attach; mod squeeze; mod store; mod theme; mod tools; mod tray; mod ui; mod ui2; mod ui3; mod voice; mod update; mod update_ui; mod a2ui; mod blocks; mod mermaid; mod rich; mod feat; mod flight; mod receipts; mod fetch; mod hftoken; mod rewind; mod schedule;
+mod a2ui;
+mod anim;
+mod apiserver;
+mod app;
+mod art;
+mod attach;
+mod blocks;
+mod browser;
+mod calls;
+mod cfg;
+mod chat;
+mod contain;
+mod data;
+mod desk;
+mod docs;
+mod dump;
+mod engine;
+mod extract;
+mod feat;
+mod fetch;
+mod flight;
+mod gguf;
+mod git;
+mod gitui;
+mod guard;
+mod hf;
+mod hftoken;
+mod icons;
+mod live;
+mod livecall;
+mod liveui;
+mod llm;
+mod mcp;
+mod memory;
+mod menu;
+mod mermaid;
+mod monitor;
+mod neural;
+mod newws;
+mod overlay;
+mod pc;
+mod receipts;
+mod rewind;
+mod rich;
+mod runtime;
+mod schedule;
+mod search;
+mod secret;
+mod side;
+mod skills;
+mod slash;
+mod squeeze;
+mod store;
+mod theme;
+mod tools;
+mod tray;
+mod ui;
+mod ui2;
+mod ui3;
+mod update;
+mod update_ui;
+mod voice;
 
 use app::{App, Msg};
 use iced::{window, Size, Task};
 
 fn update(app: &mut App, m: Msg) -> Task<Msg> {
-    let quiet = matches!(m, Msg::Frame(_) | Msg::Hover(_) | Msg::Unhover(_) | Msg::HoverMsg(_) | Msg::UnhoverMsg(_) | Msg::Scrolled(_) | Msg::ThinkScrolled(_) | Msg::ScrubHover(_) | Msg::ScrubLeave(_) | Msg::SampleUsage | Msg::Usage(_) | Msg::Voice(crate::voice::Event::Level(_) | crate::voice::Event::Out(_)));
+    let quiet = matches!(
+        m,
+        Msg::Frame(_)
+            | Msg::Hover(_)
+            | Msg::Unhover(_)
+            | Msg::HoverMessage(_)
+            | Msg::UnhoverMessage(_)
+            | Msg::Scrolled(_)
+            | Msg::ThinkScrolled(_)
+            | Msg::ScrubHover(_)
+            | Msg::ScrubLeave(_)
+            | Msg::SampleUsage
+            | Msg::Usage(_)
+            | Msg::Voice(crate::voice::Event::Level(_) | crate::voice::Event::Out(_))
+    );
     let t = app.update(m);
     // the task it returns unloads the engine's model when the app is resting in the tray
     let t = if quiet { t } else { Task::batch([t, app.after_update()]) };
+    let t = if quiet { t } else { Task::batch([t, app.git_watch()]) };
     let t = if app.take_scan() { Task::batch([t, App::scan_task()]) } else { t };
     Task::batch([t, app.take_headers(), app.take_diagrams()])
 }
@@ -19,16 +95,47 @@ fn main() -> iced::Result {
         dump::write(&out);
         return Ok(());
     }
+    // Direct3D 12 keeps far less memory than the backend wgpu would pick; an explicit choice still wins
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        std::env::set_var("WGPU_BACKEND", "dx12");
+    }
     // before anything can be started
     contain::contain();
     // a second launch just brings the running window forward
-    if !tray::claim() { return Ok(()); }
-    iced::application(App::boot, update, App::view)
-        .title("Nightperch")
+    if !tray::claim() {
+        return Ok(());
+    }
+    iced::daemon(boot, update, App::view_for)
+        .title(|_: &App, _: window::Id| "Nightperch".to_string())
         .subscription(App::subscription)
-        .theme(|_: &App| theme::theme())
+        .theme(|_: &App, _: window::Id| theme::theme())
         .default_font(ui::sans())
         .antialiasing(true)
-        .window(window::Settings { icon: window::icon::from_file_data(include_bytes!("../assets/nightperch-256.png"), None).ok(), size: Size::new(1360.0, 860.0), min_size: Some(Size::new(1100.0, 700.0)), exit_on_close_request: false, decorations: false, transparent: false, position: window::Position::Centered, platform_specific: window::settings::PlatformSpecific { undecorated_shadow: true, corner_preference: window::settings::platform::CornerPreference::Round, ..Default::default() }, ..Default::default() })
         .run()
+}
+
+fn boot() -> (App, Task<Msg>) {
+    let (mut app, task) = App::boot();
+    let (id, open) = window::open(main_window());
+    app.main_id = id;
+    (app, Task::batch([open.map(|_| Msg::Noop), task]))
+}
+
+fn main_window() -> window::Settings {
+    window::Settings {
+        icon: window::icon::from_file_data(include_bytes!("../assets/nightperch-256.png"), None).ok(),
+        size: Size::new(1360.0, 860.0),
+        min_size: Some(Size::new(1100.0, 700.0)),
+        exit_on_close_request: false,
+        decorations: false,
+        transparent: false,
+        position: window::Position::Centered,
+        platform_specific: window::settings::PlatformSpecific {
+            undecorated_shadow: true,
+            corner_preference: window::settings::platform::CornerPreference::Round,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
