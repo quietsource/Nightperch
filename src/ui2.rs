@@ -1484,8 +1484,19 @@ impl App {
                         Look::chip(s.hotkey == v).p(pad(5.0, 9.0)),
                     ));
                 }
+                let mut start = row![].spacing(4);
+                for (v, l) in [(crate::autostart::OFF, "Off"), (crate::autostart::WINDOW, "With the window"), (crate::autostart::TRAY, "In the tray")] {
+                    start = start.push(self.tap(
+                        &format!("start{v}"),
+                        txt(l, 12.0, if s.autostart == v { TEXT } else { MUTED }),
+                        Some(Msg::SetAutostart(v)),
+                        Look::chip(s.autostart == v).p(pad(5.0, 9.0)),
+                    ));
+                }
+                let starts = if cfg!(windows) { "Start with Windows" } else { "Start when you sign in" };
                 column![
                     card("Window", vec![
+                        cell(column![txt(starts, 14.0, TEXT), txt("Open Nightperch when you sign in, with its window or waiting quietly in the tray.", 12.0, FAINT), start.wrap()].spacing(8)),
                         self.setting("Keep running in the tray", "Closing the window leaves Nightperch ready in the system tray. Quit from the tray icon.", self.switch("trayclose", s.tray_close, Some(Msg::ToggleTrayClose))),
                         cell(column![txt("Shortcut to call it up", 14.0, TEXT), txt("Works from any app. Press it again to put the window away.", 12.0, FAINT), keys.wrap()].spacing(8)),
                         self.setting("Resource monitor", "CPU, memory and GPU use while a reply is being written.", self.switch("monitor", s.monitor, Some(Msg::ToggleMonitor))),

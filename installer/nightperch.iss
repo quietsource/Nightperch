@@ -1,6 +1,6 @@
 ; Nightperch installer — built with Inno Setup (installed under .tools\innosetup)
 #define AppName "Nightperch"
-#define AppVersion "0.4.0"
+#define AppVersion "0.4.1"
 
 [Setup]
 AppId={{6F1D7C1E-5B7A-4C57-9C0E-C7A9A1E3C7F1}
@@ -37,6 +37,10 @@ RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
+
+[Registry]
+; "Start with Windows" is set from inside the app; uninstalling takes the entry away with it
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Nightperch"; Flags: uninsdeletevalue dontcreatekey
 
 [InstallDelete]
 ; the search bundle is replaced whole, so nothing from an older one is left to be loaded

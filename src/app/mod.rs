@@ -348,6 +348,7 @@ pub enum Msg {
     Ui(crate::menu::Act),
     Tray(crate::tray::Event),
     ToggleTrayClose,
+    SetAutostart(u8),
     SetHotkey(String),
     Quit,
     CloseSheet,

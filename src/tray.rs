@@ -109,13 +109,17 @@ fn class_name() -> Vec<u16> {
 
 /// Claim this data folder. If another copy already holds it, ask that one to show
 /// itself and return false. The handles stay open for the life of the process.
-pub fn claim() -> bool {
+pub fn claim(quietly: bool) -> bool {
     unsafe {
         // the installer looks for this name to ask for the app to be closed first
         CreateMutexW(std::ptr::null(), 0, wide("NightperchRunning").as_ptr());
         let m = CreateMutexW(std::ptr::null(), 0, wide(&format!("Nightperch-{}", key())).as_ptr());
         if m.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
             return true;
+        }
+        // a second start at sign-in that was to stay in the tray has nothing to ask for
+        if quietly {
+            return false;
         }
         // the first copy may still be starting and not have its window yet
         for _ in 0..30 {
@@ -187,10 +191,10 @@ unsafe fn add_icon(w: HWND) {
     d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     put(&mut d.szTip, "Nightperch");
     d.uCallbackMessage = TRAY;
-    // resource 1 is the app icon compiled into the executable
+    // resource 2 is the mark drawn for small sizes (1, the app icon, is unreadable this small)
     d.hIcon = LoadImageW(
         GetModuleHandleW(std::ptr::null()),
-        std::ptr::dangling::<u16>(),
+        2 as *const u16,
         IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON),
         GetSystemMetrics(SM_CYSMICON),

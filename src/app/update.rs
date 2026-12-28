@@ -16,6 +16,7 @@ impl App {
             | Msg::Quit
             | Msg::Tray { .. }
             | Msg::ToggleTrayClose
+            | Msg::SetAutostart(_)
             | Msg::SetHotkey { .. }) => return self.window_msg(msg),
             msg @ (Msg::LlamaFound { .. }
             | Msg::RtQuiet { .. }

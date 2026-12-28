@@ -224,6 +224,10 @@ impl App {
             app.ensure_gguf(&p);
         }
         crate::tray::start(&app.settings.hotkey);
+        // an installed copy that has moved since it was asked to start at sign-in is pointed at again
+        if app.settings.autostart != crate::autostart::OFF && crate::update::installed_copy() {
+            let _ = crate::autostart::set(app.settings.autostart);
+        }
         crate::update::clean();
         // before any model server exists to hold its files
         runtime::clean_old();

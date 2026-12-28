@@ -76,7 +76,8 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Updates itself** – once, when it starts, Nightperch asks GitHub whether this repository has a newer release. If so, a
   button in the sidebar shows what changed; press **Update** and it downloads, checks the file against the release's SHA-256,
   installs and reopens. Turn the check off in Settings.
-- **Always close by** – system tray and a global hotkey (Ctrl+Alt+N). Put away in the tray, it unloads the model once its work is done and loads it again when you next need it.
+- **Always close by** – system tray and a global hotkey (Ctrl+Alt+N). It can start when you sign in, with its window or in
+  the tray. Put away in the tray, it unloads the model once its work is done and loads it again when you next need it.
 
 ## Build
 You need Rust (MSVC toolchain) and the Visual Studio C++ build tools.

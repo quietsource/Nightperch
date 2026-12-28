@@ -87,4 +87,25 @@ m.resize((512, 512), Image.LANCZOS).save("assets/nightperch.png")
 m.resize((256, 256), Image.LANCZOS).save("assets/nightperch-256.png")
 sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
 m.save("assets/nightperch.ico", sizes=sizes)
+
+# The tray shows the mark at 16 to 32 pixels, where the dithered one turns to mud: a plain
+# bright moon with the bird cut dark across it, filling the square, reads on light and dark bars.
+def tray(px=256, over=4):
+    n = px * over
+    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    p = img.load()
+    for j in range(n):
+        for i in range(n):
+            x, y = (i + 0.5) / n * 2 - 1, (j + 0.5) / n * 2 - 1
+            if math.hypot(x, y) > 0.99: continue
+            # the bird, drawn large, on a heavier perch
+            u, v = x * 0.80, y * 0.80 + 0.08
+            dark = bird(u, v) or abs(v - 0.52) < 0.065
+            p[i, j] = (16, 19, 28, 255) if dark and not eye(u, v) else (214, 226, 255, 255)
+    return img.resize((px, px), Image.LANCZOS)
+
+t = tray()
+t.save("assets/nightperch-tray.ico", sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64)])
+print("tray icon written")
+
 print("icon written")

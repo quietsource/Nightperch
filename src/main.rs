@@ -5,6 +5,7 @@ mod apiserver;
 mod app;
 mod art;
 mod attach;
+mod autostart;
 mod blocks;
 mod browser;
 mod calls;
@@ -103,7 +104,7 @@ fn main() -> iced::Result {
     // before anything can be started
     contain::contain();
     // a second launch just brings the running window forward
-    if !tray::claim() {
+    if !tray::claim(autostart::in_tray()) {
         return Ok(());
     }
     iced::daemon(boot, update, App::view_for)
@@ -117,7 +118,15 @@ fn main() -> iced::Result {
 
 fn boot() -> (App, Task<Msg>) {
     let (mut app, task) = App::boot();
-    let (id, open) = window::open(main_window());
+    let mut settings = main_window();
+    // started at sign-in to wait in the tray: the window is made, but not shown until asked for
+    if autostart::in_tray() {
+        settings.visible = false;
+        app.hidden = true;
+        app.focused = false;
+        app.splash = None;
+    }
+    let (id, open) = window::open(settings);
     app.main_id = id;
     (app, Task::batch([open.map(|_| Msg::Noop), task]))
 }

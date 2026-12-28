@@ -93,6 +93,13 @@ impl App {
                 self.settings.tray_close = !self.settings.tray_close;
                 self.save_settings();
             }
+            Msg::SetAutostart(mode) => match crate::autostart::set(mode) {
+                Ok(()) => {
+                    self.settings.autostart = mode;
+                    self.save_settings();
+                }
+                Err(e) => self.toast(format!("Could not change what starts at sign-in: {e}"), true),
+            },
             Msg::SetHotkey(k) => {
                 self.settings.hotkey = k;
                 self.save_settings();
