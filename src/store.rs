@@ -36,7 +36,7 @@ impl Perms {
             browser: false,
             computer: false,
             mcp: true,
-            web: false,
+            web: true,
             approval: Approval::Ask,
         }
     }
@@ -48,7 +48,7 @@ impl Perms {
             browser: false,
             computer: false,
             mcp: false,
-            web: false,
+            web: true,
             approval: Approval::Ask,
         }
     }

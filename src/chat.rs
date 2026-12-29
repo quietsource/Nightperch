@@ -12,6 +12,69 @@ use std::time::Instant;
 pub const THINK: &str = "think-scroll";
 /// Within this many pixels of the end counts as "reading the newest text".
 const NEAR_END: f32 = 48.0;
+/// A long conversation is drawn a stretch at a time: this many messages are brought in as the
+/// reader nears an end of the stretch, and no more than `KEEP` are ever laid out at once.
+pub const PAGE: usize = 30;
+pub const KEEP: usize = 90;
+/// How close to an end of the stretch, in pixels, the next page is fetched.
+const REACH: f32 = 600.0;
+
+/// The stretch after moving a page towards older (`up`) or newer messages.
+fn slid((from, to): (usize, usize), len: usize, up: bool) -> (usize, usize) {
+    if up {
+        let from = from.saturating_sub(PAGE);
+        (from, to.min(from + KEEP))
+    } else {
+        let to = (to + PAGE).min(len);
+        (from.max(to.saturating_sub(KEEP)), to)
+    }
+}
+
+fn anchor_id(id: i64) -> Id {
+    Id::from(format!("an-{id}"))
+}
+
+/// A message as it sits in the thread, findable when the stretch around it changes.
+pub fn anchored<'a>(id: i64, content: El<'a>) -> El<'a> {
+    container(content).id(anchor_id(id)).into()
+}
+
+/// Finds a message in the thread. Told where it used to be, it scrolls by how far it has moved,
+/// so that what is being read stays put while pages come and go around it.
+struct Anchor {
+    want: Id,
+    id: i64,
+    up: bool,
+    top: f32,
+    found: Option<f32>,
+    was: Option<f32>,
+}
+
+impl Operation<Msg> for Anchor {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Msg>)) {
+        operate(self);
+    }
+    fn scrollable(&mut self, id: Option<&Id>, _b: Rectangle, content: Rectangle, _t: Vector, _s: &mut dyn ScrollState) {
+        if id == Some(&Id::new(SCROLL)) {
+            self.top = content.y;
+        }
+    }
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.want) {
+            self.found = Some(bounds.y - self.top);
+        }
+    }
+    fn finish(&self) -> Outcome<Msg> {
+        match (self.found, self.was) {
+            (Some(y), Some(was)) => Outcome::Chain(Box::new(iced::advanced::widget::operation::scrollable::scroll_by(
+                Id::new(SCROLL),
+                AbsoluteOffset { x: 0.0, y: y - was },
+            ))),
+            (Some(y), None) => Outcome::Some(Msg::Slide(self.up, self.id, y)),
+            _ => Outcome::None,
+        }
+    }
+}
 
 /// Container id of a user message, so its position in the thread can be measured.
 pub fn mark_id(id: i64) -> Id {
@@ -93,6 +156,71 @@ impl Operation<(Vec<(i64, f32)>, Option<i64>)> for Measure {
 }
 
 impl App {
+    /// The stretch of messages that is laid out.
+    pub fn stretch(&self) -> (usize, usize) {
+        let to = self.view_to.unwrap_or(usize::MAX).min(self.messages.len());
+        (self.view_from.min(to), to)
+    }
+
+    /// Back to the newest messages.
+    pub fn tail(&mut self) {
+        self.view_to = None;
+        self.view_from = self.messages.len().saturating_sub(PAGE);
+        self.render_stretch();
+    }
+
+    /// Parse the replies inside the stretch and let go of the ones outside it.
+    pub fn render_stretch(&mut self) {
+        let (from, to) = self.stretch();
+        let inside: std::collections::HashSet<i64> = self.messages[from..to].iter().map(|m| m.id).collect();
+        self.rendered.retain(|id, _| inside.contains(id));
+        let fresh: Vec<crate::store::Msg> = self.messages[from..to]
+            .iter()
+            .filter(|m| m.role == "assistant" && !self.rendered.contains_key(&m.id))
+            .cloned()
+            .collect();
+        for m in &fresh {
+            self.render(m);
+            self.audit(m.id);
+        }
+    }
+
+    fn set_stretch(&mut self, (from, to): (usize, usize)) {
+        self.view_from = from;
+        self.view_to = (to < self.messages.len()).then_some(to);
+        self.render_stretch();
+    }
+
+    /// Bring a message into the stretch, for a jump to it.
+    pub fn reveal(&mut self, id: i64) {
+        let Some(i) = self.messages.iter().position(|m| m.id == id) else { return };
+        // the jump moves the view from here on: no page may slide in under it while it is measured
+        self.follow = false;
+        self.last_slide = Instant::now();
+        let (from, to) = self.stretch();
+        // room above it too, unless it is already well inside
+        if i < from || i >= to || (i < from + 2 && from > 0) {
+            let from = i.saturating_sub(PAGE / 2);
+            self.set_stretch((from, (from + KEEP).min(self.messages.len())));
+        }
+    }
+
+    /// The reader is near an end of the stretch: note where one message is, then move.
+    pub fn find_anchor(&mut self, up: bool) -> Task<Msg> {
+        let (from, to) = self.stretch();
+        let mut here = self.messages[from..to].iter().filter(|m| self.msg_visible(m));
+        let Some(id) = (if up { here.next() } else { here.next_back() }).map(|m| m.id) else { return Task::none() };
+        self.last_slide = Instant::now();
+        iced::advanced::widget::operate(Anchor { want: anchor_id(id), id, up, top: 0.0, found: None, was: None })
+    }
+
+    /// Move the stretch a page, holding message `id` where it was on screen.
+    pub fn slide(&mut self, up: bool, id: i64, was: f32) -> Task<Msg> {
+        let now = self.stretch();
+        self.set_stretch(slid(now, self.messages.len(), up));
+        iced::advanced::widget::operate(Anchor { want: anchor_id(id), id, up, top: 0.0, found: None, was: Some(was) })
+    }
+
     fn user_ids(&self) -> Vec<i64> {
         self.messages.iter().filter(|m| m.role == "user").map(|m| m.id).collect()
     }
@@ -116,14 +244,23 @@ impl App {
         let (content, view) = (v.content_bounds().height, v.bounds().height);
         let gap = (content - view - y).max(0.0);
         if self.jump.is_none() {
-            if gap < NEAR_END {
+            if gap < NEAR_END && self.view_to.is_none() {
                 self.follow = true;
             } else if y < self.scroll_y - 0.5 {
                 self.follow = false;
             }
         }
+        let rising = y < self.scroll_y - 0.5;
         self.scroll_y = y;
         self.scroll_h = view;
+        if self.jump.is_none() && self.last_slide.elapsed().as_millis() > 200 {
+            if !self.follow && (rising || y < 1.0) && y < REACH && self.stretch().0 > 0 {
+                return self.find_anchor(true);
+            }
+            if !rising && gap < REACH && self.view_to.is_some() {
+                return self.find_anchor(false);
+            }
+        }
         if self.last_measure.elapsed().as_millis() > 150 && !self.follow {
             self.last_measure = Instant::now();
             return self.measure(None);
@@ -239,8 +376,7 @@ impl App {
             if n < 2 {
                 return space().into();
             }
-            let step = ((size.height * 0.7) / n as f32).clamp(4.0, 15.0);
-            let top = ((size.height - step * n as f32) / 2.0).max(8.0);
+            let step = ((size.height * 0.7) / n as f32).clamp(8.0, 15.0);
             // the dot for the message being read; at the newest text that is the latest one
             let current = if self.follow {
                 users.last().map(|m| m.id)
@@ -253,11 +389,29 @@ impl App {
                             .map(|(m, _)| *m)
                             .last()
                     })
+                    // none of the measured ones is above: it is the one before the stretch
+                    .or_else(|| {
+                        let from = self.stretch().0;
+                        self.messages[..from].iter().rev().find(|m| m.role == "user").map(|m| m.id)
+                    })
                     .or_else(|| users.first().map(|m| m.id))
             };
+            let newest = users.last().map(|m| m.id);
+            // a very long chat has more messages than there is room for dots: those around the one
+            // being read are shown, and the newest always
+            let room = (((size.height * 0.85) / step) as usize).max(2);
+            let at = users.iter().position(|m| current == Some(m.id)).unwrap_or(n - 1);
+            let first = at.saturating_sub(room / 2).min(n.saturating_sub(room));
+            let mut shown: Vec<(usize, &crate::store::Msg)> =
+                users.iter().copied().enumerate().skip(first).take(room).collect();
+            if shown.last().is_some_and(|(i, _)| *i != n - 1) {
+                shown.pop();
+                shown.push((n - 1, users[n - 1]));
+            }
+            let top = ((size.height - step * shown.len() as f32) / 2.0).max(8.0);
             let f = theme::cur_fade();
             let mut dots = column![];
-            for m in &users {
+            for (_, m) in &shown {
                 let (cur, hot) = (current == Some(m.id), self.scrub == Some(m.id));
                 let d = if hot {
                     8.0
@@ -267,7 +421,15 @@ impl App {
                     5.0
                 };
                 let d = f32::min(d, step);
-                let col = if cur || hot { TEXT } else { alpha(Color::WHITE, 0.16) };
+                // the newest message is white like the New buttons; the one being read stands out too
+                let col = if newest == Some(m.id) {
+                    Color::WHITE
+                } else if cur || hot {
+                    TEXT
+                } else {
+                    alpha(Color::WHITE, 0.16)
+                };
+                let d = if newest == Some(m.id) { d.max(f32::min(7.0, step)) } else { d };
                 let dot = container(space()).width(d).height(d).style(move |_| container::Style {
                     background: Some(Background::Color(fa(f, col))),
                     border: Border { radius: (d / 2.0).into(), ..Default::default() },
@@ -287,9 +449,9 @@ impl App {
                 .width(Length::Fill)
                 .height(Length::Fill);
             let mut layers = stack![rail].width(Length::Fill).height(Length::Fill);
-            if let Some((i, m)) = users.iter().enumerate().find(|(_, m)| self.scrub == Some(m.id)) {
+            if let Some((row_at, (i, m))) = shown.iter().enumerate().find(|(_, (_, m))| self.scrub == Some(m.id)) {
                 let a = self.anims.get("scrub").clamp(0.0, 1.0);
-                let y = (top + step * i as f32 - 14.0).clamp(8.0, (size.height - 110.0).max(8.0));
+                let y = (top + step * row_at as f32 - 14.0).clamp(8.0, (size.height - 110.0).max(8.0));
                 let body =
                     short(&crate::slash::visible(&m.content).split_whitespace().collect::<Vec<_>>().join(" "), 180);
                 let card = container(
@@ -301,7 +463,8 @@ impl App {
                 )
                 .padding(pad(10.0, 14.0))
                 .max_width(320)
-                .style(theme::floating(alpha(hex(0x222226), a), 14.0));
+                // a plain card: no shadow and no outline around it
+                .style(theme::tinted(alpha(SURFACE2, a), Color::TRANSPARENT, 14.0));
                 layers = layers.push(
                     container(row![card])
                         .padding(Padding { top: y, left: 34.0 - (1.0 - a) * 6.0, ..Padding::ZERO })
@@ -312,5 +475,21 @@ impl App {
             layers.into()
         })
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_chat_is_drawn_a_stretch_at_a_time() {
+        // older pages come in at the top, and the newest go once there are too many
+        assert_eq!(slid((270, 300), 300, true), (240, 300));
+        assert_eq!(slid((210, 300), 300, true), (180, 270));
+        assert_eq!(slid((10, 100), 300, true), (0, 90));
+        // and back again
+        assert_eq!(slid((0, 90), 300, false), (30, 120));
+        assert_eq!(slid((200, 290), 300, false), (210, 300));
     }
 }

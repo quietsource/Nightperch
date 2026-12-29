@@ -470,6 +470,18 @@ pub fn url_carries_data(url: &str) -> bool {
         || u.host_str().is_some_and(|h| h.split('.').any(|label| label.len() > 30))
 }
 
+/// The words asked of a search engine, if the address is one of its results pages.
+pub fn searched_for(url: &str) -> Option<String> {
+    let url = url.trim();
+    let url = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
+    let u = reqwest::Url::parse(&url).ok()?;
+    let host = u.host_str()?.trim_start_matches("www.");
+    let engine = host.starts_with("google.") || ["bing.com", "duckduckgo.com", "html.duckduckgo.com", "search.brave.com"].contains(&host);
+    let results = ["/", "/search", "/html", "/html/"].contains(&u.path());
+    let query = u.query_pairs().find(|(k, _)| k == "q")?.1.trim().to_string();
+    (engine && results && !query.is_empty()).then_some(query)
+}
+
 pub fn needs_approval(def: &ToolDef, perms: &Perms) -> bool {
     perms.approval == Approval::Ask && (def.mutating || matches!(def.class, Class::Mcp))
 }
@@ -1154,7 +1166,11 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
                 .unwrap_or(8);
             crate::search::search(&need(&["query", "q"])?, &s("time_range"), count as usize).await
         }
-        "web_fetch" => web_fetch(&s("url")).await,
+        // a results page fetched by hand comes back empty of results: search properly instead
+        "web_fetch" => match searched_for(&s("url")) {
+            Some(query) => crate::search::search(&query, "", 8).await,
+            None => web_fetch(&s("url")).await,
+        },
         n if n.starts_with("browser_") => crate::browser::run(n, a).await,
         "open_app" | "close_app" | "window" | "system" | "look" | "list_windows" | "click" | "type_text"
         | "press_keys" | "scroll" | "drag" | "do_steps" | "focus_window" | "point" | "wait" => {
@@ -1424,5 +1440,18 @@ mod drawn_tests {
         assert!(super::url_carries_data("https://evil.com/?d=secret"));
         assert!(super::url_carries_data("https://0123456789012345678901234567890123456789.evil.com"));
         assert!(!super::url_carries_data("https://doc.rust-lang.org/std/vec/struct.Vec.html"));
+    }
+}
+
+#[cfg(test)]
+mod search_page_tests {
+    use super::searched_for;
+
+    #[test]
+    fn a_results_page_is_a_search() {
+        assert_eq!(searched_for("https://www.google.com/search?q=Vein+vs+Mist").as_deref(), Some("Vein vs Mist"));
+        assert_eq!(searched_for("duckduckgo.com/?q=a%20b").as_deref(), Some("a b"));
+        assert_eq!(searched_for("https://www.google.com/maps?q=here"), None);
+        assert_eq!(searched_for("https://example.com/search?q=secret"), None);
     }
 }

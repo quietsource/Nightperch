@@ -343,7 +343,8 @@ impl App {
                     );
                 }
             }
-            Msg::ShowEarlier => self.show_all = true,
+            Msg::Slide(up, id, was) => return self.slide(up, id, was),
+            Msg::ShowEarlier => return self.find_anchor(true),
             Msg::Built(cid, mut msgs, rep) => {
                 let ok = self.live.as_ref().map(|l| l.conv_id == cid && l.handle.is_none()).unwrap_or(false);
                 if !ok {
@@ -424,7 +425,7 @@ impl App {
                 }
             }
             Msg::Jump(id) => {
-                self.show_all = true;
+                self.reveal(id);
                 return self.measure(Some(id));
             }
             Msg::HoverMessage(id) => self.hmsg = Some(id),

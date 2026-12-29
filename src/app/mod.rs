@@ -330,6 +330,8 @@ pub enum Msg {
     Scanned(Vec<(String, PathBuf, u64)>),
     Headers(Vec<(String, Option<GgufInfo>)>),
     ShowEarlier,
+    /// move the stretch of a long chat: (older?, anchor message, where it was)
+    Slide(bool, i64, f32),
     OpenPop(Pop),
     ClosePop,
     HoverMessage(i64),
@@ -619,7 +621,10 @@ pub struct App {
     pub scan_toast: bool,
     pub diff_tot: (u32, u32),
     pub ctx_mark: i64,
-    pub show_all: bool,
+    /// the stretch of the chat that is laid out; `view_to` none means through the newest
+    pub view_from: usize,
+    pub view_to: Option<usize>,
+    pub last_slide: Instant,
     pub last_parse: Instant,
     pub hmsg: Option<i64>,
     pub stats: HashMap<i64, Stat>,

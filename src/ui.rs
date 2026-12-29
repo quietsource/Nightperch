@@ -1228,14 +1228,14 @@ impl App {
         if self.messages.is_empty() && self.live.is_none() {
             return self.hero();
         }
-        let vis_msgs: Vec<&crate::store::Msg> = self.messages.iter().filter(|m| self.msg_visible(m)).collect();
-        let skip = if self.show_all || vis_msgs.len() <= 120 { 0 } else { vis_msgs.len() - 90 };
-        if skip > 0 {
+        let (from, to) = self.stretch();
+        // scrolling brings these in by itself; the button is for a page too short to scroll
+        if from > 0 {
             col = col.push(
                 container(self.btn(
                     "showearlier",
                     Some("up"),
-                    &format!("Show {skip} earlier messages"),
+                    "Earlier messages",
                     Some(Msg::ShowEarlier),
                     Look::tonal().w(Length::Shrink).p(pad(7.0, 16.0)),
                     MUTED,
@@ -1243,21 +1243,24 @@ impl App {
                 .center_x(Length::Fill),
             );
         }
-        let mut turn = None;
-        let mut rest = vis_msgs.into_iter().skip(skip).peekable();
+        let vis_msgs = self.messages[from..to].iter().filter(|m| self.msg_visible(m));
+        // the request the first message shown belongs to
+        let mut turn = self.messages[..from].iter().rev().find(|m| m.role == "user").map(|m| m.id);
+        let mut rest = vis_msgs.peekable();
         while let Some(m) = rest.next() {
-            col = col.push(self.message(m));
+            col = col.push(crate::chat::anchored(m.id, self.message(m)));
             if m.role == "user" {
                 turn = Some(m.id);
             }
             // the undo bar closes off the request whose files it restores
-            if rest.peek().is_none_or(|n| n.role == "user") {
+            let next = rest.peek().copied().or_else(|| self.messages.get(to));
+            if next.is_none_or(|n| n.role == "user") {
                 if let Some(bar) = turn.and_then(|t| self.rewind_bar(t)) {
                     col = col.push(bar);
                 }
             }
         }
-        if let Some(l) = &self.live {
+        if let Some(l) = self.live.as_ref().filter(|_| self.view_to.is_none()) {
             col = col.push(self.streaming_reply(l));
         }
         // the call stays in view while it waits for approval and while it runs
@@ -1266,7 +1269,7 @@ impl App {
             .as_ref()
             .map(|c| (c, false))
             .or_else(|| self.running.as_ref().filter(|_| self.busy_tool.is_some()).map(|c| (c, true)));
-        if let Some((c, running)) = waiting {
+        if let Some((c, running)) = waiting.filter(|_| self.view_to.is_none()) {
             let changes = matches!(c.name.as_str(), "write_file" | "edit_file")
                 .then(|| self.in_flight.first())
                 .flatten()
@@ -1285,7 +1288,7 @@ impl App {
             .height(Length::Fill)
             .into()
     }
-    fn msg_visible(&self, m: &crate::store::Msg) -> bool {
+    pub(crate) fn msg_visible(&self, m: &crate::store::Msg) -> bool {
         match m.role.as_str() {
             "assistant" => self.rendered.get(&m.id).map(|r| !r.think.is_empty() || !r.segs.is_empty()).unwrap_or(true),
             _ => true,
@@ -1837,7 +1840,7 @@ impl App {
             pad: pad(9.0, 9.0),
             width: Length::Shrink,
         };
-        self.tap("web", icon("globe", 16.0, if on { PRIMARY } else { MUTED }), Some(Msg::TogglePerm("web")), look)
+        self.tap("web", icon("globe", 16.0, if on { Color::WHITE } else { FAINT }), Some(Msg::TogglePerm("web")), look)
     }
 
     /// Open the live conversation screen.

@@ -345,9 +345,14 @@ impl App {
                         && call.args["url"].as_str().is_some_and(tools::is_local_url);
                     // An address the model made up can carry what it has read to whoever answers it.
                     // One that could is asked about whatever the setting is.
+                    // Reading a public page is part of searching and is never asked about for being new.
+                    // A search engine's results page is searched for here and never visited.
+                    let browser = matches!(def.class, tools::Class::Browser);
                     let new_address = matches!(def.class, tools::Class::Web | tools::Class::Browser)
                         && call.args["url"].as_str().is_some_and(|url| {
-                            !self.was_given(url) && (perms.approval == Approval::Ask || tools::url_carries_data(url))
+                            !(def.name == "web_fetch" && tools::searched_for(url).is_some())
+                                && !self.was_given(url)
+                                && ((browser && perms.approval == Approval::Ask) || tools::url_carries_data(url))
                         });
                     // sending, paying and deleting wait for a yes whatever the setting is
                     let hands_free = self.talk.on

@@ -122,7 +122,9 @@ impl App {
             scan_toast: false,
             diff_tot: (0, 0),
             ctx_mark: 0,
-            show_all: false,
+            view_from: 0,
+            view_to: None,
+            last_slide: Instant::now(),
             last_parse: Instant::now(),
             hmsg: None,
             stats: HashMap::new(),
@@ -199,6 +201,16 @@ impl App {
             }
             app.save_settings();
             app.store.kv_set("cfg_v2", "1");
+        }
+        // web search began switched off, and its switch was easy to miss: it is on from here
+        if app.store.kv_get("web_on_v1").is_none() {
+            app.settings.free_perms.web = true;
+            app.save_settings();
+            for w in &mut app.workspaces {
+                w.perms.web = true;
+                app.store.save_workspace_perms(&w.id, &w.perms);
+            }
+            app.store.kv_set("web_on_v1", "1");
         }
         crate::engine::RAM_BUFFER.store(app.settings.ram_buffer, Ordering::SeqCst);
         // the engine is started when something needs it, not at every launch

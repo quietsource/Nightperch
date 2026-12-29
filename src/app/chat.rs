@@ -78,10 +78,19 @@ impl App {
         self.load_ui(id);
         let ms = self.messages.clone();
         self.stats.clear();
-        for m in &ms {
+        // only the newest page is parsed for the screen; older ones are parsed as they are scrolled to
+        self.view_to = None;
+        self.view_from = ms.len().saturating_sub(crate::chat::PAGE);
+        for (i, m) in ms.iter().enumerate() {
             if m.role == "assistant" {
-                self.render(m);
-                self.apply_ui(m.id);
+                if i >= self.view_from {
+                    self.render(m);
+                    self.apply_ui(m.id);
+                } else {
+                    // surfaces build on one another, so every reply is still applied
+                    let shown = tools::strip_calls(&llm::split_think(&m.content).1);
+                    self.rich.apply(m.id, &shown);
+                }
                 if let Some(st) =
                     self.store.kv_get(&format!("stat:{}", m.id)).and_then(|j| serde_json::from_str::<Stat>(&j).ok())
                 {
@@ -94,12 +103,11 @@ impl App {
         self.queue.clear();
         self.pending = None;
         self.rounds = 0;
-        self.show_all = false;
         self.ctx_mark = 0;
         self.recompute_diff();
         self.feat.receipts.clear();
         self.load_rewinds();
-        for id in ms.iter().filter(|m| m.role == "assistant").map(|m| m.id) {
+        for id in ms[self.view_from..].iter().filter(|m| m.role == "assistant").map(|m| m.id) {
             self.audit(id);
         }
         self.load_sources();
@@ -146,6 +154,11 @@ impl App {
         if role == "tool" {
             self.recompute_diff();
         }
+        // while the newest text is being followed, what has run far off the top is let go
+        if self.follow && self.view_to.is_none() && self.messages.len() - self.stretch().0 > crate::chat::KEEP {
+            self.view_from = self.messages.len() - 2 * crate::chat::PAGE;
+            self.render_stretch();
+        }
     }
 
     // ---- sending / generation ------------------------------------------
@@ -170,6 +183,7 @@ impl App {
         self.follow = true;
         self.jump = None;
         self.scrub_at = None;
+        self.tail();
         self.fixups = 0;
         self.nudges = 0;
         self.rich.viewing = None;
@@ -211,6 +225,7 @@ impl App {
         self.follow = true;
         self.jump = None;
         self.scrub_at = None;
+        self.tail();
         self.fixups = 0;
         self.nudges = 0;
         // a finished list belongs to the previous request
