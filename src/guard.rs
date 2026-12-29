@@ -131,7 +131,9 @@ fn fenced(text: &str) -> (Vec<String>, bool) {
 /// What is wrong with a finished reply, phrased as the instruction to send back.
 pub fn check_reply(visible: &str) -> Option<String> {
     let (blocks, cut) = fenced(visible);
-    if cut {
+    // an interface block that is whole needs no closing fence
+    let whole_ui = matches!(crate::blocks::split(visible).last(), Some(crate::blocks::Block::Ui { closed: true, .. }));
+    if cut && !whole_ui {
         return Some("Your reply ended inside a code block, so the code is incomplete. Send that whole code block again, from its first line to its last.".into());
     }
     let line = blocks.iter().find_map(|b| placeholder(b))?;

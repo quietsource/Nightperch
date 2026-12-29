@@ -50,7 +50,7 @@ pub fn split(text: &str) -> Vec<Block> {
                 _ => body.push_str(l),
             }
         }
-        let closed = end.is_some();
+        let mut closed = end.is_some();
         let lang = info.split_whitespace().next().unwrap_or("").to_lowercase();
         // small models often label A2UI as plain json
         let ui = lang == "a2ui"
@@ -58,6 +58,11 @@ pub fn split(text: &str) -> Vec<Block> {
                 && ["\"createSurface\"", "\"updateComponents\"", "\"updateDataModel\""]
                     .iter()
                     .any(|k| body.contains(k)));
+        // models often leave the fence open after a block that is otherwise whole
+        if ui && !closed {
+            let mut values = serde_json::Deserializer::from_str(&body).into_iter::<serde_json::Value>().peekable();
+            closed = values.peek().is_some() && values.all(|v| v.is_ok());
+        }
         let made = match lang.as_str() {
             "mermaid" | "mmd" => Some(Block::Diagram { source: body.trim_end().to_string(), closed }),
             _ if ui => Some(Block::Ui { source: body.trim_end().to_string(), closed }),
@@ -89,6 +94,13 @@ pub fn split(text: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_block_left_open_counts_as_closed() {
+        let open = |t: &str| matches!(split(t).last(), Some(Block::Ui { closed: false, .. }));
+        assert!(!open("```a2ui\n{\"createSurface\":{}} \n"));
+        assert!(open("```a2ui\n{\"createSurface\":{"));
+    }
 
     #[test]
     fn splits_only_what_is_drawn() {

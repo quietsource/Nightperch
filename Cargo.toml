@@ -7,6 +7,8 @@ edition = "2021"
 description = "Nightperch - a local-first AI workbench"
 
 [dependencies]
+# the same crate iced draws text with (patched below), to tell it how the screen is striped
+cryoglyph = "0.1"
 iced = { version = "0.14", features = ["tokio", "markdown", "highlighter", "image", "svg", "canvas", "advanced"] }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }

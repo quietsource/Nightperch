@@ -148,9 +148,9 @@ impl InnerAtlas {
                 GpuCacheStatus::SkipRasterization => continue,
             };
 
-            let image = crate::rasterize(cache, font_system, cache_key).unwrap();
+            let (image, striped) = crate::rasterize(cache, font_system, cache_key).unwrap();
 
-            let width = image.placement.width as usize;
+            let width = image.placement.width as usize * if striped { 3 } else { 1 };
             let height = image.placement.height as usize;
 
             queue.write_texture(
@@ -306,7 +306,9 @@ impl TextAtlas {
         content_type: ContentType,
     ) -> bool {
         let did_grow = match content_type {
-            ContentType::Mask => self.mask_atlas.grow(device, queue, font_system, cache),
+            ContentType::Mask | ContentType::Striped => {
+                self.mask_atlas.grow(device, queue, font_system, cache)
+            }
             ContentType::Color => self.color_atlas.grow(device, queue, font_system, cache),
         };
 
@@ -320,7 +322,7 @@ impl TextAtlas {
     pub(crate) fn inner_for_content_mut(&mut self, content_type: ContentType) -> &mut InnerAtlas {
         match content_type {
             ContentType::Color => &mut self.color_atlas,
-            ContentType::Mask => &mut self.mask_atlas,
+            ContentType::Mask | ContentType::Striped => &mut self.mask_atlas,
         }
     }
 
@@ -329,9 +331,10 @@ impl TextAtlas {
         device: &Device,
         multisample: MultisampleState,
         depth_stencil: Option<DepthStencilState>,
+        stripe: usize,
     ) -> RenderPipeline {
         self.cache
-            .get_or_create_pipeline(device, self.format, multisample, depth_stencil)
+            .get_or_create_pipeline(device, self.format, multisample, depth_stencil, stripe)
     }
 
     fn rebind(&mut self, device: &wgpu::Device) {

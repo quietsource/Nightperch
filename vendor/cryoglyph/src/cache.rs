@@ -28,6 +28,7 @@ struct Inner {
     pipeline_layout: PipelineLayout,
     cache: Mutex<
         Vec<(
+            usize,
             TextureFormat,
             MultisampleState,
             Option<DepthStencilState>,
@@ -196,6 +197,7 @@ impl Cache {
         format: TextureFormat,
         multisample: MultisampleState,
         depth_stencil: Option<DepthStencilState>,
+        stripe: usize,
     ) -> RenderPipeline {
         let Inner {
             cache,
@@ -209,8 +211,10 @@ impl Cache {
 
         cache
             .iter()
-            .find(|(fmt, ms, ds, _)| fmt == &format && ms == &multisample && ds == &depth_stencil)
-            .map(|(_, _, _, p)| p.clone())
+            .find(|(n, fmt, ms, ds, _)| {
+                *n == stripe && fmt == &format && ms == &multisample && ds == &depth_stencil
+            })
+            .map(|(_, _, _, _, p)| p.clone())
             .unwrap_or_else(|| {
                 let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
                     label: Some("glyphon pipeline"),
@@ -223,11 +227,16 @@ impl Cache {
                     },
                     fragment: Some(FragmentState {
                         module: shader,
-                        entry_point: Some("fs_main"),
+                        entry_point: Some(["fs_red", "fs_green", "fs_blue"][stripe]),
                         targets: &[Some(ColorTargetState {
                             format,
                             blend: Some(BlendState::ALPHA_BLENDING),
-                            write_mask: ColorWrites::default(),
+                            write_mask: [
+                                ColorWrites::RED,
+                                // the surface's own alpha is written once
+                                ColorWrites::GREEN | ColorWrites::ALPHA,
+                                ColorWrites::BLUE,
+                            ][stripe],
                         })],
                         compilation_options: PipelineCompilationOptions::default(),
                     }),
@@ -241,7 +250,7 @@ impl Cache {
                     cache: None,
                 });
 
-                cache.push((format, multisample, depth_stencil, pipeline.clone()));
+                cache.push((stripe, format, multisample, depth_stencil, pipeline.clone()));
 
                 pipeline
             })

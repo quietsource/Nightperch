@@ -952,6 +952,7 @@ dependencies = [
  "etagere",
  "lru",
  "rustc-hash 2.1.5",
+ "swash",
  "wgpu",
 ]
 
@@ -3630,6 +3631,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "cryoglyph",
  "dirs",
  "embed-resource",
  "futures",

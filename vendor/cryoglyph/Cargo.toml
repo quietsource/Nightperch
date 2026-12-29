@@ -47,3 +47,7 @@ version = "27"
 features = ["wgsl"]
 default-features = false
 
+
+[dependencies.swash]
+version = "0.2.0"
+features = ["render", "scale"]

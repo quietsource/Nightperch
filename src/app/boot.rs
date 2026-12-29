@@ -122,6 +122,7 @@ impl App {
             scan_toast: false,
             diff_tot: (0, 0),
             ctx_mark: 0,
+            rec: Default::default(),
             view_from: 0,
             view_to: None,
             last_slide: Instant::now(),

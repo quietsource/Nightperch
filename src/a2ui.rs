@@ -86,7 +86,8 @@ impl Store {
     pub fn apply(&mut self, home: i64, block: &str) -> Vec<String> {
         let (messages, mut errors) = read(block);
         let mut touched = vec![];
-        for m in messages {
+        for mut m in messages {
+            tidy(&mut m);
             if let Some(c) = m.get("createSurface") {
                 let id = c["surfaceId"].as_str().unwrap_or("main").to_string();
                 // making a surface again replaces it, where the new one was written
@@ -185,6 +186,25 @@ pub fn read(block: &str) -> (Vec<Value>, Vec<String>) {
         flatten(v, &mut out);
     }
     (out, errors)
+}
+
+/// Small models write a binding inside quotes, or `{}` for "nothing yet". Read them as meant.
+fn tidy(v: &mut Value) {
+    match v {
+        Value::String(s) if s.starts_with('{') && s.contains("\"@path\"") => {
+            if let Ok(bound @ Value::Object(_)) = serde_json::from_str(s) {
+                *v = bound;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(tidy),
+        Value::Object(o) => {
+            if o.get("value").is_some_and(|x| x.as_object().is_some_and(Map::is_empty)) {
+                o.remove("value");
+            }
+            o.values_mut().for_each(tidy);
+        }
+        _ => {}
+    }
 }
 
 fn flatten(v: Value, out: &mut Vec<Value>) {
@@ -780,19 +800,45 @@ pub fn action_label(content: &str) -> Option<String> {
 
 /// What the model is told about showing interfaces. Kept short: it is paid for on every turn.
 pub const PROMPT: &str = r#"## Interactive UI (A2UI 1.0)
-When the user would pick, fill in, configure or compare something, you can show real controls: write a ```a2ui fenced block holding JSON messages. Use it only when it beats plain text, and keep it small.
+This chat draws real controls. Write a ```a2ui fenced block holding JSON and the user sees buttons, pickers, sliders and fields they can use.
+You MUST use one, instead of writing the questions or choices as text, whenever:
+- you need the user to choose between options, including "which would you like?" at the end of a reply;
+- you need details from them before you can help (planning, configuring, recommending, setting up);
+- they ask for a form, quiz, checklist, survey, calculator, planner, tracker or settings panel.
+Plain facts, explanations and code stay plain text. One short sentence, then the block.
+A question with choices looks like this:
 ```a2ui
-{"createSurface":{"surfaceId":"trip","components":[
- {"id":"root","component":"Card","child":"col"},
- {"id":"col","component":"Column","children":["title","city","nights","go"]},
- {"id":"title","component":"Text","text":"Plan a trip","variant":"h3"},
- {"id":"city","component":"TextField","label":"City","value":{"@path":"/city"}},
- {"id":"nights","component":"Slider","label":"Nights","min":1,"max":14,"value":{"@path":"/nights"}},
- {"id":"go","component":"Button","variant":"primary","child":"go_t","action":{"event":{"name":"plan","context":{"city":{"@path":"/city"},"nights":{"@path":"/nights"}}}}},
- {"id":"go_t","component":"Text","text":"Plan it"}],
- "dataModel":{"city":"","nights":3}}}
+{"createSurface":{"surfaceId":"pick","components":[
+ {"id":"root","component":"Column","children":["q","go"]},
+ {"id":"q","component":"ChoicePicker","label":"What matters most?","variant":"mutuallyExclusive","options":[{"label":"Price","value":"price"},{"label":"Speed","value":"speed"}],"value":{"@path":"/q"}},
+ {"id":"go","component":"Button","variant":"primary","child":"go_t","action":{"event":{"name":"answer","context":{"q":{"@path":"/q"}}}}},
+ {"id":"go_t","component":"Text","text":"Continue"}],
+ "dataModel":{"q":[]}}}
 ```
+Write your own question and options for what was asked; do not copy these. Other fields go in the same list, for example {"id":"name","component":"TextField","label":"...","value":{"@path":"/name"}}, {"id":"size","component":"Slider","label":"...","min":1,"max":10,"value":{"@path":"/size"}} or {"id":"ok","component":"CheckBox","label":"...","value":{"@path":"/ok"}}, each listed in a Column's children and in the button's context. Always close the block with ```.
 Rules: a flat component list; children are ids; one component has id "root". Components: Text(text,variant h1-h5|body|caption), Row/Column(children,justify,align), List(children,direction), Card(child), Tabs(tabs:[{title,child}]), Modal(trigger,content), Divider, Button(child,action,variant), TextField(label,value,variant shortText|longText|number|obscured), CheckBox(label,value), ChoicePicker(label,options:[{label,value}],value:[..],variant mutuallyExclusive|multipleSelection), Slider(label,min,max,value), DateTimeInput(label,value,enableDate,enableTime), Icon(name), Image(url), Mermaid(source). Repeat over data with "children":{"path":"/items","componentId":"row"} and relative {"@path":"name"} inside. Change a shown surface later with updateDataModel{surfaceId,path,value} or updateComponents. When the user presses a button you receive <a2ui_action> with its name and context: act on it."#;
+
+/// The same, for context windows too small for the full description.
+pub const SHORT_PROMPT: &str = r#"## Interactive UI
+When the user has to choose or fill something in, do not ask in text. Write one short sentence, then:
+```a2ui
+{"createSurface":{"surfaceId":"pick","components":[{"id":"root","component":"Column","children":["q","go"]},{"id":"q","component":"ChoicePicker","label":"Which one?","options":[{"label":"A","value":"a"},{"label":"B","value":"b"}],"value":{"@path":"/q"}},{"id":"go","component":"Button","child":"t","action":{"event":{"name":"answer","context":{"q":{"@path":"/q"}}}}},{"id":"t","component":"Text","text":"Continue"}],"dataModel":{"q":[]}}}
+```
+Other components: TextField(label,value), CheckBox(label,value), Slider(label,min,max,value), Text(text), Row/Column(children)."#;
+
+/// Put beside a request that plainly calls for controls: a model follows what it read last.
+pub const REMINDER: &str = "\n\n(Answer with a ```a2ui block so I get real controls to use, not questions or a list of choices in text.)";
+
+pub fn wants_ui(request: &str) -> bool {
+    let r = format!(" {} ", request.to_lowercase());
+    [
+        "help me choose", "help me pick", "help me decide", "help me plan", "help me configure", "help me set up",
+        "which should i", "which one should i", "quiz", "a form", "checklist", "calculator", "survey", "planner",
+        "configurator", "ask me ", "give me options", "let me choose", "let me pick", "interactive", " a2ui", " ui to ",
+    ]
+    .iter()
+    .any(|k| r.contains(k))
+}
 
 #[cfg(test)]
 mod tests {
@@ -801,6 +847,19 @@ mod tests {
     const FORM: &str = r#"{"version":"1.0","createSurface":{"surfaceId":"f","catalogId":"x","sendDataModel":true}}
 {"version":"1.0","updateComponents":{"surfaceId":"f","components":[{"id":"root","component":"Column","children":["n","list","go"]},{"id":"n","component":"TextField","label":"Name","value":{"@path":"/name"},"@checks":[{"condition":{"@call":"required","args":{"value":{"@path":"/name"}}},"message":"Say who"}]},{"id":"list","component":"Column","children":{"path":"/items","componentId":"row"}},{"id":"row","component":"Text","text":{"@call":"formatString","args":{"value":"${@index(offset:1)}. ${label}: ${formatCurrency(value:${price}, currency:'USD')}"}}},{"id":"go","component":"Button","child":{"component":"Text","text":"Go"},"action":{"event":{"name":"send_it","context":{"who":{"@path":"/name"}}}}}]}}
 {"version":"1.0","updateDataModel":{"surfaceId":"f","path":"/items","value":[{"label":"Tea","price":1234.5}]}}"#;
+
+    #[test]
+    fn controls_are_asked_for_when_a_request_calls_for_them() {
+        assert!(wants_ui("Help me pick a laptop") && wants_ui("make me a tip calculator"));
+        assert!(!wants_ui("why is the sky blue?") && !wants_ui("fix the bug in form.rs"));
+        // the examples given to the model are themselves valid
+        for p in [PROMPT, SHORT_PROMPT] {
+            for block in p.split("```a2ui\n").skip(1) {
+                let json = block.split("\n```").next().unwrap();
+                assert!(serde_json::from_str::<serde_json::Value>(json).is_ok(), "{json}");
+            }
+        }
+    }
 
     #[test]
     fn a_stream_becomes_a_surface_with_bound_data() {

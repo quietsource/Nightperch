@@ -1,10 +1,10 @@
-//! The app side of Rewind, Receipts, Flight path and Night Shift.
+//! The app side of Rewind, Receipts and Night Shift. Flight path is in `flightview`.
 use crate::app::*;
 use crate::icons::icon;
 use crate::schedule::{self, Job};
 use crate::theme::{self, *};
 use crate::ui::*;
-use crate::{data, flight, receipts, rewind, tools};
+use crate::{data, receipts, rewind, tools};
 use iced::widget::{column, container, mouse_area, row, scrollable, space, stack, text_input, Column};
 use iced::{Alignment, Background, Border, Color, Length, Task};
 use std::collections::{HashMap, HashSet};
@@ -15,6 +15,11 @@ pub enum Act {
     Details(i64),
     Verify(i64),
     Flight,
+    FlightClose,
+    FlightPick(i64),
+    FlightOpen(usize),
+    FlightAll(bool),
+    FlightCopy,
     HubInput(String),
     HubSave,
     HubChecked(String, Result<String, bool>),
@@ -33,6 +38,7 @@ pub struct Features {
     pub rewinds: rewind::Journal,
     pub receipts: HashMap<i64, receipts::Report>,
     open: HashSet<i64>,
+    pub flight: Option<crate::flightview::Panel>,
     pub jobs: Vec<Job>,
     pub jobs_open: bool,
     /// the Hugging Face token being typed, and what became of saving it
@@ -201,12 +207,6 @@ impl App {
                 .max_width(720)
                 .style(theme::tinted(alpha(TEAL, 0.05), alpha(TEAL, 0.18), 14.0))
                 .into(),
-        )
-    }
-
-    fn flight_source(&self) -> Option<String> {
-        flight::diagram(
-            &self.messages.iter().map(|m| flight::Message { role: &m.role, content: &m.content }).collect::<Vec<_>>(),
         )
     }
 
@@ -460,13 +460,28 @@ impl App {
                 let list = r.missing.join(", ");
                 return self.send_text(&format!("These details in your last answer are not in anything you read: {list}. Check each with your tools. Correct what is wrong, and say which you could not confirm."));
             }
-            Act::Flight => match self.flight_source() {
-                Some(source) => {
-                    self.rich.want(&source);
-                    self.rich.viewing = Some(crate::mermaid::key(&source));
+            Act::Flight => self.flight_show(None),
+            Act::FlightClose => self.feat.flight = None,
+            Act::FlightPick(id) => self.flight_show(Some(id)),
+            Act::FlightOpen(i) => {
+                if let Some(p) = &mut self.feat.flight {
+                    if !p.open.remove(&i) {
+                        p.open.insert(i);
+                    }
                 }
-                None => self.toast("Nothing has been done with tools in this chat yet.", true),
-            },
+            }
+            Act::FlightAll(on) => {
+                if let Some(p) = &mut self.feat.flight {
+                    p.open = if on { (0..p.turn.steps.len()).collect() } else { Default::default() };
+                }
+            }
+            Act::FlightCopy => {
+                if let Some(p) = &self.feat.flight {
+                    let text = crate::flight::markdown(&p.turn);
+                    self.toast("Copied the whole record.", false);
+                    return iced::clipboard::write(text);
+                }
+            }
             Act::HubInput(t) => {
                 self.feat.hub_input = t;
                 self.feat.hub_note = None;

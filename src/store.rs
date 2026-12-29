@@ -242,6 +242,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS skills(id TEXT PRIMARY KEY, name TEXT UNIQUE, description TEXT, instructions TEXT, scope TEXT, source TEXT, uses INTEGER DEFAULT 0, created INTEGER, enabled INTEGER DEFAULT 1, emb BLOB);
              CREATE TABLE IF NOT EXISTS mcp_servers(id TEXT PRIMARY KEY, name TEXT, transport TEXT, command TEXT, args TEXT, env TEXT, url TEXT, enabled INTEGER DEFAULT 1);
              CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+             CREATE TABLE IF NOT EXISTS trace(msg_id INTEGER PRIMARY KEY, conv_id TEXT, data TEXT);
+             CREATE TABLE IF NOT EXISTS trace_text(conv_id TEXT, k TEXT, text TEXT, PRIMARY KEY(conv_id, k));
              CREATE TABLE IF NOT EXISTS nemb(id INTEGER PRIMARY KEY, v BLOB);
              CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, ws_id TEXT, name TEXT, path TEXT, size INTEGER, chars INTEGER, added INTEGER, pinned INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT, ws_id TEXT, page INTEGER, text TEXT, emb BLOB, nemb BLOB);
@@ -428,6 +430,8 @@ impl Store {
         let _ = c.execute("DELETE FROM nemb WHERE id IN (SELECT id FROM messages WHERE conv_id=?1)", params![id]);
         let _ = c.execute("DELETE FROM kv WHERE k IN (SELECT 'stat:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'rc:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'doc:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'src:'||id FROM messages WHERE conv_id=?1) OR k IN ('ep:'||?1, 'todos:'||?1)", params![id]);
         let _ = c.execute("DELETE FROM messages WHERE conv_id=?1", params![id]);
+        let _ = c.execute("DELETE FROM trace WHERE conv_id=?1", params![id]);
+        let _ = c.execute("DELETE FROM trace_text WHERE conv_id=?1", params![id]);
         let _ = c.execute("DELETE FROM facts WHERE scope='conversation' AND scope_id=?1", params![id]);
         let _ = c.execute("DELETE FROM conversations WHERE id=?1", params![id]);
     }
@@ -479,12 +483,49 @@ impl Store {
             let _ = c.execute("DELETE FROM kv WHERE k=?1", params![format!("stat:{i}")]);
         }
         let _ = c.execute("DELETE FROM messages WHERE conv_id=?1 AND id>=?2", params![conv, id]);
+        // flight records of the removed messages go too, with any text only they used
+        let _ = c.execute("DELETE FROM trace WHERE conv_id=?1 AND abs(msg_id)>=?2", params![conv, id]);
+        let _ = c.execute(
+            "DELETE FROM trace_text WHERE conv_id=?1 AND NOT EXISTS (SELECT 1 FROM trace t WHERE t.conv_id=?1 AND instr(t.data, '\"' || trace_text.k || '\"') > 0)",
+            params![conv],
+        );
         // the rolling summary may mention deleted turns: drop it, it is rebuilt from the log
         let _ = c.execute(
             "UPDATE conversations SET summary='', summarized_upto=0 WHERE id=?1 AND summarized_upto>=?2",
             params![conv, id],
         );
     }
+    /// The flight record of a message (of a request that got no reply: minus its id).
+    pub fn trace(&self, msg: i64) -> Option<String> {
+        self.conn.lock().unwrap().query_row("SELECT data FROM trace WHERE msg_id=?1", params![msg], |r| r.get(0)).ok()
+    }
+    pub fn set_trace(&self, msg: i64, conv: &str, data: &str) {
+        let _ = self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO trace(msg_id,conv_id,data) VALUES(?1,?2,?3)",
+            params![msg, conv, data],
+        );
+    }
+    /// The newest reply of a chat that has a record.
+    pub fn last_trace(&self, conv: &str) -> Option<(i64, String)> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT t.msg_id, t.data FROM trace t JOIN messages m ON m.id=t.msg_id WHERE t.conv_id=?1 AND m.role='assistant' ORDER BY t.msg_id DESC LIMIT 1",
+            params![conv],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()
+    }
+    pub fn trace_text(&self, conv: &str, k: &str) -> Option<String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT text FROM trace_text WHERE conv_id=?1 AND k=?2", params![conv, k], |r| r.get(0)).ok()
+    }
+    pub fn keep_trace_text(&self, conv: &str, k: &str, text: &str) {
+        let _ = self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO trace_text(conv_id,k,text) VALUES(?1,?2,?3)",
+            params![conv, k, text],
+        );
+    }
+
     pub fn kv_get(&self, k: &str) -> Option<String> {
         self.conn
             .lock()

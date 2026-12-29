@@ -8,6 +8,9 @@ use futures::channel::mpsc::{unbounded, UnboundedSender};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -241,6 +244,27 @@ pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, f: HFONT, color: COLORR
     SelectObject(dc, old);
 }
 
+/// Draw at four times the size and scale down, which smooths the edges plain GDI leaves jagged.
+/// `draw` is handed the enlarged canvas, already filled with `behind`.
+unsafe fn smooth(dc: HDC, r: RECT, behind: COLORREF, draw: impl FnOnce(HDC, i32)) {
+    const N: i32 = 4;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mem = CreateCompatibleDC(dc);
+    let bmp = CreateCompatibleBitmap(dc, w * N, h * N);
+    let old = SelectObject(mem, bmp as _);
+    fill(mem, RECT { left: 0, top: 0, right: w * N, bottom: h * N }, behind);
+    draw(mem, N);
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+    StretchBlt(dc, r.left, r.top, w, h, mem, 0, 0, w * N, h * N, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp as _);
+    DeleteDC(mem);
+}
+
 /// Paint through a memory bitmap so nothing flickers.
 pub(crate) unsafe fn buffered(w: HWND, draw: impl FnOnce(HDC, RECT)) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -262,30 +286,35 @@ unsafe fn paint_bar(dc: HDC, r: RECT) {
     let h = HUD.lock().unwrap().clone().unwrap_or_default();
     let k = scale();
     let px = |v: f32| (v * k) as i32;
-    fill(dc, r, KEY);
-    round(dc, r, px(44.0), rgb(19, 22, 28), rgb(58, 66, 84), 1);
+    // black, like the tray menu; the window's own rounded corners and hairline frame it
+    let back = rgb(18, 18, 18);
+    fill(dc, r, back);
 
     // the bird, alive, on the left
     let t = (now() % 3_600_000) as f32 / 1000.0;
     let art = Art::card(t, h.mood, h.level as f32 / 255.0);
     let cell = art.cell * k;
-    let (ax, ay) = (px(9.0), (r.bottom - (art.size() * k) as i32) / 2);
-    let brush = GetStockObject(DC_BRUSH);
-    for (x, y, c) in art.cells(1.0) {
-        SetDCBrushColor(dc, rgb((c.r * 255.0) as u8, (c.g * 255.0) as u8, (c.b * 255.0) as u8));
-        let (x0, y0) = (ax + (x as f32 * cell) as i32, ay + (y as f32 * cell) as i32);
-        let dot = ((cell - 0.6).max(1.0)) as i32;
-        FillRect(dc, &RECT { left: x0, top: y0, right: x0 + dot, bottom: y0 + dot }, brush);
-    }
+    let size = (art.size() * k).ceil() as i32;
+    let (ax, ay) = (px(9.0), (r.bottom - size) / 2);
+    smooth(dc, RECT { left: ax, top: ay, right: ax + size, bottom: ay + size }, back, |mem, n| {
+        let brush = GetStockObject(DC_BRUSH);
+        let cell = cell * n as f32;
+        for (x, y, c) in art.cells(1.0) {
+            SetDCBrushColor(mem, rgb((c.r * 255.0) as u8, (c.g * 255.0) as u8, (c.b * 255.0) as u8));
+            let (x0, y0) = ((x as f32 * cell) as i32, (y as f32 * cell) as i32);
+            let dot = (cell - 0.6 * n as f32).max(n as f32) as i32;
+            FillRect(mem, &RECT { left: x0, top: y0, right: x0 + dot, bottom: y0 + dot }, brush);
+        }
+    });
 
     let mut buttons: Vec<(Button, &str, COLORREF, COLORREF)> = vec![];
-    let quiet = (rgb(39, 44, 52), rgb(231, 234, 241));
+    let quiet = (rgb(45, 45, 45), rgb(255, 255, 255));
     if h.asking {
-        buttons.push((Button::Deny, "Deny", rgb(58, 40, 48), rgb(240, 150, 160)));
-        buttons.push((Button::Allow, "Allow", rgb(157, 176, 255), rgb(16, 20, 40)));
+        buttons.push((Button::Deny, "Deny", quiet.0, quiet.1));
+        buttons.push((Button::Allow, "Allow", rgb(255, 255, 255), rgb(11, 11, 13)));
     }
     if h.working && !h.asking {
-        buttons.push((Button::Stop, "Stop", rgb(122, 47, 60), rgb(255, 230, 232)));
+        buttons.push((Button::Stop, "Stop", rgb(91, 38, 46), rgb(255, 255, 255)));
     }
     if h.voice && !h.asking {
         buttons.push((Button::Mute, if h.muted { "Unmute" } else { "Mute" }, quiet.0, quiet.1));
@@ -305,7 +334,10 @@ unsafe fn paint_bar(dc: HDC, r: RECT) {
     for (id, label, bg, fg) in &buttons {
         let w = px(20.0) + label.len() as i32 * px(7.5);
         let b = RECT { left: x, top: r.bottom - px(44.0), right: x + w, bottom: r.bottom - px(14.0) };
-        round(dc, b, px(30.0), *bg, *bg, 1);
+        smooth(dc, b, back, |mem, n| {
+            let all = RECT { left: 0, top: 0, right: (b.right - b.left) * n, bottom: (b.bottom - b.top) * n };
+            round(mem, all, px(16.0) * n, *bg, *bg, 1);
+        });
         text(dc, label, b, bold, *fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         hit.push((RECT2 { x: b.left, y: b.top, w: b.right - b.left, h: b.bottom - b.top }, *id));
         x = b.right + px(6.0);
@@ -319,7 +351,7 @@ unsafe fn paint_bar(dc: HDC, r: RECT) {
         &h.title,
         RECT { left, top: px(16.0), right, bottom: px(36.0) },
         bold,
-        rgb(231, 234, 241),
+        rgb(255, 255, 255),
         DT_SINGLELINE | DT_END_ELLIPSIS,
     );
     text(
@@ -327,7 +359,7 @@ unsafe fn paint_bar(dc: HDC, r: RECT) {
         &h.line,
         RECT { left, top: px(40.0), right, bottom: px(94.0) },
         plain,
-        rgb(160, 168, 186),
+        rgb(171, 171, 179),
         DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
     );
     DeleteObject(bold as _);
@@ -452,8 +484,10 @@ unsafe fn window(class: &str, ex: u32, alpha: u8) -> HWND {
     wc.lpszClassName = name.as_ptr();
     wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
     RegisterClassW(&wc);
+    // the card is opaque, so that Windows can round its corners and draw the hairline
+    let layered = if alpha == 0 && class == "NightperchBar" { 0 } else { WS_EX_LAYERED };
     let w = CreateWindowExW(
-        ex | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        ex | layered | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         name.as_ptr(),
         name.as_ptr(),
         WS_POPUP,
@@ -467,7 +501,14 @@ unsafe fn window(class: &str, ex: u32, alpha: u8) -> HWND {
         std::ptr::null(),
     );
     if !w.is_null() {
-        SetLayeredWindowAttributes(w, KEY, alpha, LWA_COLORKEY | LWA_ALPHA);
+        if layered != 0 {
+            SetLayeredWindowAttributes(w, KEY, alpha, LWA_COLORKEY | LWA_ALPHA);
+        } else {
+            let round_corners = DWMWCP_ROUND;
+            DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round_corners as *const _ as *const _, 4);
+            let edge = rgb(52, 52, 52);
+            DwmSetWindowAttribute(w, DWMWA_BORDER_COLOR as u32, &edge as *const _ as *const _, 4);
+        }
         SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE);
     }
     w
@@ -600,7 +641,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 pub fn start() {
     std::thread::spawn(|| unsafe {
         let host = window("NightperchOverlayHost", 0, 0);
-        let bar = window("NightperchBar", 0, 252);
+        let bar = window("NightperchBar", 0, 0);
         let cursor = window("NightperchPointer", WS_EX_TRANSPARENT, 255);
         let sheet = window("NightperchMarks", WS_EX_TRANSPARENT, 235);
         BAR.store(bar as isize, Ordering::SeqCst);

@@ -398,6 +398,7 @@ impl App {
                         }
                     }
                 }
+                self.rec_sent(&msgs, &samp);
                 let (t, h) = Task::run(llm::stream_engine(engine, msgs, samp), Msg::Llm).abortable();
                 if let Some(l) = &mut self.live {
                     l.handle = Some(h);
@@ -747,9 +748,11 @@ impl App {
                     if let Some((cid, raw, _)) = self.take_live_raw() {
                         if !raw.trim().is_empty() && self.cur.as_deref() == Some(&cid) {
                             self.push_msg("assistant", raw.trim());
+                            self.rec_reply(true, Some(e.clone()));
                             self.attach_stat();
                         }
                     }
+                    self.rec_reply(false, Some(e.clone()));
                     self.resume_after_start = false;
                     self.prefill = None;
                     self.toast(e, true);
@@ -780,6 +783,7 @@ impl App {
                     "tool",
                     &format!("<tool_result name=\"{name}\" status=\"{status}\"{dattr}>\n{body}\n</tool_result>"),
                 );
+                self.rec_tool_done();
                 if name == "schedule_task" {
                     self.load_jobs();
                 }
@@ -800,12 +804,15 @@ impl App {
                             self.session_allow.insert((self.cur.clone().unwrap_or_default(), class_key(d.class)));
                         }
                     }
+                    self.rec.approval =
+                        if always { "you approved it for this chat" } else { "you approved it" }.into();
                     return self.run_tool(call);
                 }
             }
             Msg::Deny => {
                 if let Some(c) = self.pending.take() {
                     self.push_msg("tool", &format!("<tool_result name=\"{}\" status=\"denied\">\nThe user denied this action. Do not retry it; ask what they would prefer.\n</tool_result>", c.name));
+                    self.rec_refused("you said no");
                     return self.next_tool();
                 }
             }

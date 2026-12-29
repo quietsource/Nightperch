@@ -26,6 +26,28 @@ pub const TEAL: Color = hex(0x7ADBC4);
 pub const AMBER: Color = hex(0xFFC27A);
 pub const RED: Color = hex(0xFF8097);
 
+/// Tell the text renderer how the screen's pixels are striped. Windows knows from its ClearType
+/// settings; elsewhere text stays grey.
+pub fn match_screen_text() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let ask = |what: u32| {
+            let mut v: u32 = 0;
+            SystemParametersInfoW(what, 0, &mut v as *mut u32 as *mut _, 0);
+            v
+        };
+        let cleartype = ask(SPI_GETFONTSMOOTHING) != 0 && ask(SPI_GETFONTSMOOTHINGTYPE) == FE_FONTSMOOTHINGCLEARTYPE;
+        if cleartype {
+            cryoglyph::set_subpixel(if ask(SPI_GETFONTSMOOTHINGORIENTATION) == FE_FONTSMOOTHINGORIENTATIONBGR {
+                cryoglyph::Subpixel::Bgr
+            } else {
+                cryoglyph::Subpixel::Rgb
+            });
+        }
+    }
+}
+
 pub fn theme() -> Theme {
     // built once: the view asks for it for every message on every frame
     static THEME: std::sync::LazyLock<Theme> = std::sync::LazyLock::new(|| {

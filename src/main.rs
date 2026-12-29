@@ -21,6 +21,7 @@ mod extract;
 mod feat;
 mod fetch;
 mod flight;
+mod flightview;
 mod gguf;
 mod git;
 mod gitui;
@@ -96,6 +97,7 @@ fn main() -> iced::Result {
         dump::write(&out);
         return Ok(());
     }
+    theme::match_screen_text();
     // Direct3D 12 keeps far less memory than the backend wgpu would pick; an explicit choice still wins
     #[cfg(windows)]
     if std::env::var_os("WGPU_BACKEND").is_none() {

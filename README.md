@@ -41,7 +41,7 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
   no browser needed), with zoom and pan, PNG and SVG export, and a tool the model uses to check and save them.
 - **Receipts** – after work with tools, names, addresses and figures in the answer that appear nowhere in what the model
   read are listed, so you know what to check. Plain text matching, no second model.
-- **Flight path** – one click draws what the agent actually did in a chat: each request, file, command and page.
+- **Flight path** – a full record of every request: what the model was sent, what it thought and said, each tool with its arguments, result, time and who approved it, what was read, changed and run. Open any step, or copy the whole record.
 - **Fast downloads** – up to 16 connections per file from Hugging Face, resumable, for Discover and For this PC alike. Add an access token in Settings for gated
   models; it is stored encrypted.
 - **Rewind** – undo (or redo) every file the agent changed for a request, shell commands included, without git. Files

@@ -119,19 +119,7 @@ pub struct TextArea<'a> {
     pub default_color: Color,
 }
 
-/// Nightperch's one change to this crate: a glyph's coverage is drawn along an S-curve, so that
-/// faint fringes fade and near-solid strokes fill in. Plain coverage looks soft at 100% scaling.
-pub(crate) fn rasterize(
-    cache: &mut SwashCache,
-    font_system: &mut FontSystem,
-    key: cosmic_text::CacheKey,
-) -> Option<cosmic_text::SwashImage> {
-    let mut image = cache.get_image_uncached(font_system, key)?;
-    if matches!(image.content, cosmic_text::SwashContent::Mask) {
-        for c in &mut image.data {
-            let x = *c as f32 / 255.0;
-            *c = (x * x * (3.0 - 2.0 * x) * 255.0).round() as u8;
-        }
-    }
-    Some(image)
-}
+mod lcd;
+
+pub use lcd::{set_subpixel, Subpixel};
+pub(crate) use lcd::rasterize;

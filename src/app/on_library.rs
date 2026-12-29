@@ -25,6 +25,7 @@ impl App {
             Msg::DelFact(id) => self.store.delete_fact(id),
             Msg::Compacted(cid, upto, s) => {
                 self.store.set_summary(&cid, &s, upto);
+                self.rec_after(&cid, "Summarised older messages", &s);
                 self.refresh();
             }
             // ---------------- skills
@@ -101,6 +102,9 @@ impl App {
                     let p: Vec<&str> = s.split('\u{1}').collect();
                     if p.len() == 3 {
                         skills::save_ai(&self.store, None, p[0], p[1], p[2]);
+                        if let Some(c) = self.cur.clone() {
+                            self.rec_after(&c, "Saved a skill from this work", &format!("{}\n{}\n\n{}", p[0], p[1], p[2]));
+                        }
                         self.push_msg("assistant", &format!("I saved that as the skill **{}** — _{}_. I'll use it automatically when a task matches.", p[0], p[1]));
                         self.toast("Skill saved to your library.", false);
                     }

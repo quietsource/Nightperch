@@ -622,6 +622,8 @@ pub struct App {
     pub diff_tot: (u32, u32),
     pub ctx_mark: i64,
     /// the stretch of the chat that is laid out; `view_to` none means through the newest
+    /// what is being noted down for Flight path while a reply is written
+    pub rec: crate::flightview::Recorder,
     pub view_from: usize,
     pub view_to: Option<usize>,
     pub last_slide: Instant,

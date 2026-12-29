@@ -15,7 +15,7 @@ pub struct TextRenderer {
     staging_belt: StagingBelt,
     vertex_buffer: Buffer,
     vertex_buffer_size: u64,
-    pipeline: RenderPipeline,
+    pipelines: [RenderPipeline; 3],
     glyph_vertices: Vec<GlyphToRender>,
     glyphs_to_render: u32,
 }
@@ -36,13 +36,15 @@ impl TextRenderer {
             mapped_at_creation: false,
         });
 
-        let pipeline = atlas.get_or_create_pipeline(device, multisample, depth_stencil);
+        let pipelines = [0, 1, 2].map(|stripe| {
+            atlas.get_or_create_pipeline(device, multisample, depth_stencil.clone(), stripe)
+        });
 
         Self {
             staging_belt: StagingBelt::new(vertex_buffer_size),
             vertex_buffer,
             vertex_buffer_size,
-            pipeline,
+            pipelines,
             glyph_vertices: Vec::new(),
             glyphs_to_render: 0,
         }
@@ -102,7 +104,7 @@ impl TextRenderer {
                         atlas.color_atlas.glyphs_in_use.insert(cache_key);
                         details
                     } else {
-                        let Some(image) =
+                        let Some((image, striped)) =
                             crate::rasterize(cache, font_system, physical_glyph.cache_key)
                         else {
                             continue;
@@ -117,7 +119,14 @@ impl TextRenderer {
                             }
                         };
 
-                        let width = image.placement.width as usize;
+                        let content_type = if striped {
+                            ContentType::Striped
+                        } else {
+                            content_type
+                        };
+
+                        // a striped glyph keeps three coverages side by side for each pixel
+                        let width = image.placement.width as usize * content_type.texels();
                         let height = image.placement.height as usize;
 
                         let should_rasterize = width > 0 && height > 0;
@@ -226,7 +235,7 @@ impl TextRenderer {
 
                         x = bounds_min_x;
                         width = max_x - bounds_min_x;
-                        atlas_x += right_shift as u16;
+                        atlas_x += (right_shift * content_type.texels() as i32) as u16;
                     }
 
                     // Clip right edge
@@ -355,11 +364,14 @@ impl TextRenderer {
             return Ok(());
         }
 
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &atlas.bind_group, &[]);
         pass.set_bind_group(1, &viewport.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..4, 0..self.glyphs_to_render);
+        // red, green, then blue: each takes its own coverage from a striped glyph
+        for pipeline in &self.pipelines {
+            pass.set_pipeline(pipeline);
+            pass.draw(0..4, 0..self.glyphs_to_render);
+        }
 
         Ok(())
     }
@@ -370,6 +382,17 @@ impl TextRenderer {
 pub enum ContentType {
     Color = 0,
     Mask = 1,
+    /// coverage for each colour stripe, kept in the mask atlas
+    Striped = 2,
+}
+
+impl ContentType {
+    pub(crate) fn texels(self) -> usize {
+        match self {
+            ContentType::Striped => 3,
+            _ => 1,
+        }
+    }
 }
 
 #[repr(u16)]

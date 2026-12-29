@@ -75,6 +75,7 @@ impl App {
         self.rich.ui.clear();
         self.rich.live.clear();
         self.rich.viewing = None;
+        self.feat.flight = None;
         self.load_ui(id);
         let ms = self.messages.clone();
         self.stats.clear();
@@ -154,6 +155,7 @@ impl App {
         if role == "tool" {
             self.recompute_diff();
         }
+        self.flight_refresh();
         // while the newest text is being followed, what has run far off the top is let go
         if self.follow && self.view_to.is_none() && self.messages.len() - self.stretch().0 > crate::chat::KEEP {
             self.view_from = self.messages.len() - 2 * crate::chat::PAGE;

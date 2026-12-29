@@ -56,7 +56,9 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
 
     let corner_offset = vec2<u32>(width, height) * corner_position;
 
-    uv = uv + corner_offset;
+    // a striped glyph has three texels to the pixel
+    let texels = select(1u, 3u, (in_vert.content_type_with_srgb & 0xffffu) == 2u);
+    uv = uv + vec2<u32>(corner_offset.x * texels, corner_offset.y);
     pos = pos + vec2<i32>(corner_offset);
 
     var vert_output: VertexOutput;
@@ -98,7 +100,7 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
             dim = textureDimensions(color_atlas_texture);
             break;
         }
-        case 1u: {
+        case 1u, 2u: {
             dim = textureDimensions(mask_atlas_texture);
             break;
         }
@@ -112,8 +114,8 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
     return vert_output;
 }
 
-@fragment
-fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
+// Called once for each colour stripe; the pipeline keeps only that channel.
+fn shade(in_frag: VertexOutput, stripe: f32) -> vec4<f32> {
     switch in_frag.content_type {
         case 0u: {
             return textureSampleLevel(color_atlas_texture, atlas_sampler, in_frag.uv, 0.0);
@@ -121,8 +123,28 @@ fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
         case 1u: {
             return vec4<f32>(in_frag.color.rgb, in_frag.color.a * textureSampleLevel(mask_atlas_texture, atlas_sampler, in_frag.uv, 0.0).x);
         }
+        case 2u: {
+            // the pixel's centre falls on its middle (green) texel
+            let step = vec2<f32>(stripe / f32(textureDimensions(mask_atlas_texture).x), 0.0);
+            return vec4<f32>(in_frag.color.rgb, in_frag.color.a * textureSampleLevel(mask_atlas_texture, atlas_sampler, in_frag.uv + step, 0.0).x);
+        }
         default: {
             return vec4<f32>(0.0);
         }
     }
+}
+
+@fragment
+fn fs_red(in_frag: VertexOutput) -> @location(0) vec4<f32> {
+    return shade(in_frag, -1.0);
+}
+
+@fragment
+fn fs_green(in_frag: VertexOutput) -> @location(0) vec4<f32> {
+    return shade(in_frag, 0.0);
+}
+
+@fragment
+fn fs_blue(in_frag: VertexOutput) -> @location(0) vec4<f32> {
+    return shade(in_frag, 1.0);
 }

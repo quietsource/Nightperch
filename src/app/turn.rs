@@ -119,9 +119,14 @@ impl App {
         }
         if !self.talk.on {
             // small context windows get the short form: the full one costs several hundred tokens
+            // a small window only spends the room on this when the request calls for controls
+            let asked = self.messages.iter().rev().find(|m| m.role == "user");
             if self.ctx_window() >= ROOMY_CTX {
                 sys.push_str("\n\n");
                 sys.push_str(crate::a2ui::PROMPT);
+            } else if asked.is_some_and(|m| crate::a2ui::wants_ui(crate::slash::visible(&m.content))) {
+                sys.push_str("\n\n");
+                sys.push_str(crate::a2ui::SHORT_PROMPT);
             }
             sys.push_str("\n\n## Diagrams\nTo draw a diagram (flowchart, sequence, class, state, ER, gantt, pie, mindmap, timeline and every other Mermaid kind), write a ```mermaid fenced block; it is shown as a picture. Put labels containing brackets or punctuation in double quotes.");
         }
@@ -164,6 +169,8 @@ impl App {
             (cfg.max_tokens as usize).min(self.ctx_window() / 2),
         );
         let cid = conv.id.clone();
+        let remind = (!self.talk.on && crate::a2ui::wants_ui(crate::slash::visible(&last_user)))
+            .then(|| crate::slash::visible(&last_user).to_string());
         self.ctx_mark = self.messages.last().map(|m| m.id).unwrap_or(0);
         self.think_follow = true;
         self.think_y = 0.0;
@@ -198,6 +205,11 @@ impl App {
                             msgs.iter_mut().rev().find(|m| m.role == "user" && m.content.contains(&question))
                         {
                             m.content.push_str(&block);
+                        }
+                    }
+                    if let Some(asked) = remind {
+                        if let Some(m) = msgs.iter_mut().rev().find(|m| m.role == "user" && m.content.contains(&asked)) {
+                            m.content.push_str(crate::a2ui::REMINDER);
                         }
                     }
                     (msgs, rep)
@@ -248,11 +260,13 @@ impl App {
         self.speak(true);
         let Some((cid, raw, text)) = self.take_live_raw() else { return Task::none() };
         if raw.trim().is_empty() {
+            self.rec_reply(false, Some("The model returned an empty reply.".into()));
             self.toast("The model returned an empty reply.", true);
             return self.finish_turn();
         }
         if self.cur.as_deref() == Some(&cid) {
             self.push_msg("assistant", raw.trim());
+            self.rec_reply(true, None);
             self.attach_stat();
         }
         let (_, vis) = llm::split_think(&text);
@@ -369,12 +383,21 @@ impl App {
                     {
                         if self.feat.unattended {
                             self.push_msg("tool", &format!("<tool_result name=\"{}\" status=\"denied\">\nThis is a scheduled run with nobody to approve it, so it was not done. Carry on without it and say what still needs doing.\n</tool_result>", call.name));
+                            self.rec_refused("nobody there to approve it");
                             continue;
                         }
                         self.pending = Some(call);
                         self.anims.snap("approve", 0.0, 1.0);
                         return self.scroll_end();
                     }
+                    self.rec.approval = if allowed(cls) {
+                        "allowed earlier in this chat"
+                    } else if hands_free {
+                        "hands-free"
+                    } else {
+                        "ran without asking"
+                    }
+                    .into();
                     return self.run_tool(call);
                 }
             }
@@ -403,6 +426,7 @@ impl App {
     }
 
     pub(super) fn run_tool(&mut self, call: ToolCall) -> Task<Msg> {
+        self.rec.started = Some(Instant::now());
         self.busy_tool = Some(tools::describe(&call));
         self.running = Some(call.clone());
         let perms = self.perms();

@@ -28,6 +28,7 @@ impl App {
             {
                 return self.update(Msg::Go(self.set_back))
             }
+            Msg::Escape(id) if self.feat.flight.is_some() && !crate::desk::float::is_float(id) => self.feat.flight = None,
             Msg::Escape(id) if self.new_ws.is_some() && !crate::desk::float::is_float(id) => self.new_ws = None,
             Msg::Escape(id) => {
                 return if crate::desk::float::is_float(id) && self.pop.is_none() && self.dialog.is_none() {

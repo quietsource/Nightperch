@@ -363,6 +363,9 @@ impl App {
         if let Some(p) = self.picker_layer() {
             layers.push(p);
         }
+        if let Some(f) = self.flight_layer() {
+            layers.push(f);
+        }
         if let Some(j) = self.jobs_layer() {
             layers.push(j);
         }
@@ -755,7 +758,7 @@ impl App {
             if let Some(chip) = self.git_chip() {
                 r = r.push(chip);
             }
-            if self.messages.iter().any(|m| m.role == "tool") {
+            if !self.messages.is_empty() {
                 r = r.push(self.icon_btn("tb-flight", "route", Some(Msg::Feat(crate::feat::Act::Flight)), MUTED));
             }
             r = r.push(self.icon_btn(
