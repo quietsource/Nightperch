@@ -77,8 +77,6 @@ const NO_COPY: [&str; 12] = [
     "kitty.exe",
 ];
 /// The panel is black like the tray menu, not the app's blue-tinted greys.
-const PANEL: Color = theme::hex(0x121212);
-const PANEL_CARD: Color = theme::hex(0x1B1B1B);
 const CHIP: Color = theme::hex(0x242424);
 const CHIP_HOVER: Color = theme::hex(0x333333);
 pub const ASK_BOX: &str = "highlight-ask";

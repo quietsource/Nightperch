@@ -463,6 +463,11 @@ impl App {
                 self.settings.full_code = !self.settings.full_code;
                 self.save_settings();
             }
+            Msg::ToggleStudio => {
+                self.settings.open_generation = !self.settings.open_generation;
+                crate::studio::set_enabled(self.settings.open_generation);
+                self.save_settings();
+            }
             Msg::ToggleMonitor => {
                 self.settings.monitor = !self.settings.monitor;
                 self.save_settings();

@@ -573,7 +573,7 @@ impl App {
         container(page)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style { background: Some(Background::Color(BG)), ..Default::default() })
+            .style(|_| container::Style { background: Some(Background::Color(theme::PANEL)), ..Default::default() })
             .into()
     }
 

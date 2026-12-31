@@ -27,6 +27,14 @@ pub fn sans() -> Font {
 pub fn semi() -> Font {
     Font { weight: Weight::Semibold, ..Font::with_name("Segoe UI") }
 }
+/// Words that can be dragged over and copied, for what is said in a chat.
+pub fn words<'a>(s: impl Into<String>, size: f32, c: Color) -> iced_selection::Text<'a> {
+    let c = theme::fade(c);
+    iced_selection::text(s.into())
+        .size(size)
+        .font(sans())
+        .style(move |_: &iced::Theme| iced_selection::text::Style { color: Some(c), selection: theme::SELECTED })
+}
 pub fn txt<'a>(s: impl Into<String>, size: f32, c: Color) -> Text<'a> {
     text(s.into()).size(size).font(sans()).color(theme::fade(c))
 }
@@ -67,8 +75,8 @@ impl Look {
     }
     pub fn tonal() -> Look {
         Look {
-            base: alpha(SURFACE3, 0.55),
-            hover: SURFACE3,
+            base: alpha(theme::pick(SURFACE3, theme::hex(0x2E2E2E)), 0.55),
+            hover: theme::pick(SURFACE3, theme::hex(0x2E2E2E)),
             line: Color::TRANSPARENT,
             line_hover: Color::TRANSPARENT,
             radius: 999.0,
@@ -78,8 +86,8 @@ impl Look {
     }
     pub fn ghost() -> Look {
         Look {
-            base: alpha(SURFACE3, 0.0),
-            hover: alpha(SURFACE3, 0.9),
+            base: alpha(theme::pick(SURFACE3, theme::hex(0x2E2E2E)), 0.0),
+            hover: alpha(theme::pick(SURFACE3, theme::hex(0x2E2E2E)), 0.9),
             line: Color::TRANSPARENT,
             line_hover: Color::TRANSPARENT,
             radius: 12.0,
@@ -101,8 +109,8 @@ impl Look {
             }
         } else {
             Look {
-                base: alpha(SURFACE3, 0.0),
-                hover: alpha(SURFACE3, 0.7),
+                base: alpha(theme::pick(SURFACE3, theme::hex(0x2E2E2E)), 0.0),
+                hover: alpha(theme::pick(SURFACE3, theme::hex(0x2E2E2E)), 0.7),
                 line: Color::TRANSPARENT,
                 line_hover: Color::TRANSPARENT,
                 radius: 999.0,
@@ -261,6 +269,7 @@ impl App {
         match self.desk.float {
             Some((f, kind)) if f == id => {
                 theme::set_fade(1.0);
+                theme::set_in_panel(true);
                 match kind {
                     crate::desk::float::Kind::Highlight => self.highlight_view(),
                     crate::desk::float::Kind::Assistant => self.assistant_view(),
@@ -273,6 +282,7 @@ impl App {
     pub fn view(&self) -> El<'_> {
         let enter = self.anims.get("enter").clamp(0.0, 1.0);
         theme::set_fade(1.0);
+        theme::set_in_panel(false);
         // pages are listed in the sidebar, so it shows there even if it was put away
         let side_t = if self.screen.has_pages() { 1.0 } else { self.anims.get("side").clamp(0.0, 1.0) };
         // the sidebar slides out past the left edge as a whole; nothing inside it re-flows
@@ -1320,8 +1330,8 @@ impl App {
     }
     fn think_body<'a>(&self, md: &'a [iced::widget::markdown::Item], live: bool) -> El<'a> {
         let style = iced::widget::markdown::Settings::with_text_size(13.0, theme::theme());
-        let words = iced::widget::markdown::view(md, style).map(Msg::Link);
-        let text = container(words)
+        let said = iced_selection::markdown(md, style).map(Msg::Link);
+        let text = container(said)
             .style(|_| container::Style { text_color: Some(MUTED), ..Default::default() })
             .padding(pad(2.0, 14.0))
             .width(Length::Fill);
@@ -1375,10 +1385,12 @@ impl App {
                 // a press on a surface reads as what was pressed, not as the message the model gets
                 let pressed = crate::a2ui::action_label(&m.content);
                 let said = pressed.unwrap_or_else(|| crate::slash::visible(&m.content).to_string());
-                let bubble = container(txt(said.clone(), 16.0, TEXT).width(Length::Shrink))
+                let bubble = container(words(said.clone(), 16.0, TEXT).width(Length::Shrink))
                     .padding(pad(13.0, 20.0))
                     .max_width(1000)
-                    .style(|_| {
+                    .style({
+                    let fill_colour = theme::pick(hex(0x2C2C31), hex(0x242424));
+                    move |_: &iced::Theme| {
                         // manga speech bubble: round everywhere except the sharp corner pointing back at the speaker
                         let f = theme::cur_fade();
                         let radius = iced::border::Radius {
@@ -1388,11 +1400,11 @@ impl App {
                             bottom_left: 22.0,
                         };
                         container::Style {
-                            background: Some(Background::Color(fa(f, hex(0x2C2C31)))),
+                            background: Some(Background::Color(fa(f, fill_colour))),
                             border: Border { color: fa(f, alpha(Color::WHITE, 0.09)), width: 1.0, radius },
                             ..Default::default()
                         }
-                    });
+                    }});
                 let acts: El<'a> = if hov {
                     row![
                         fill(),
@@ -1445,7 +1457,7 @@ impl App {
                     head = head.push(self.diff_chip(a, r, 12.0));
                 }
                 let head = head.push(txt(shown, 12.0, FAINT).width(Length::Fill));
-                ctx(
+                let row = ctx(
                     Target::Message(m.id),
                     self.tap(
                         &format!("tool{}", m.id),
@@ -1461,7 +1473,11 @@ impl App {
                             width: Length::Fill,
                         },
                     ),
-                )
+                );
+                match crate::studio::made(&m.content) {
+                    Some(path) => column![row, self.made_view(m.id, path)].spacing(8).into(),
+                    None => row,
+                }
             }
             _ => {
                 let mut b: Column<'a, Msg> = column![].spacing(8);
@@ -1502,6 +1518,40 @@ impl App {
                 ctx(Target::Message(m.id), hover_wrap(column![b, acts].spacing(2).into()))
             }
         }
+    }
+
+    /// What a generation made: the picture itself, and ways to open it.
+    fn made_view<'a>(&'a self, id: i64, path: std::path::PathBuf) -> El<'a> {
+        use crate::menu::Act;
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let mut c = column![].spacing(8).padding(pad(0.0, 10.0));
+        if !path.is_file() {
+            return c.push(txt(format!("{name} is no longer there."), 12.0, FAINT)).into();
+        }
+        if crate::studio::is_picture(&path) {
+            c = c.push(
+                iced::widget::mouse_area(
+                    container(iced::widget::image(iced::widget::image::Handle::from_path(&path)).border_radius(12.0))
+                        .max_width(440)
+                        .max_height(440),
+                )
+                .interaction(mouse::Interaction::Pointer)
+                .on_press(Msg::Ui(Act::OpenFile(path.clone()))),
+            );
+        }
+        let button = |key: String, label: &str, act: Act| {
+            self.btn(&key, None, label, Some(Msg::Ui(act)), Look::tonal().p(pad(6.0, 13.0)), TEXT)
+        };
+        c.push(
+            row![
+                button(format!("made-open{id}"), "Open", Act::OpenFile(path.clone())),
+                button(format!("made-show{id}"), "Show in folder", Act::Reveal(path)),
+                txt(name, 12.0, FAINT)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .into()
     }
 
     /// Approval prompt docked directly above the composer.
@@ -1652,7 +1702,7 @@ impl App {
                 .max_height(230)
                 .padding(pad(10.0, 14.0))
                 .width(Length::Fill)
-                .style(theme::card_plain(hex(0x202024), 18.0))
+                .style(theme::card_plain(theme::pick(hex(0x202024), theme::PANEL_CARD), 18.0))
                 .into(),
         )
     }
@@ -1814,7 +1864,7 @@ impl App {
                 .padding(Padding { top: 14.0, left: 14.0, right: 14.0, bottom: 12.0 });
         // flat at rest; with the keyboard it comes up a few pixels and brightens
         let lift = self.anims.get("lift").clamp(0.0, 1.0);
-        let fill_col = theme::lerp(hex(0x252529), hex(0x2B2B30), lift);
+        let fill_col = theme::lerp(theme::pick(hex(0x252529), theme::PANEL_CARD), theme::pick(hex(0x2B2B30), hex(0x222222)), lift);
         let card = card.style(theme::tinted(fill_col, alpha(Color::WHITE, 0.07 + 0.07 * lift), 20.0));
         let mut stacked: Column<'_, Msg> = column![].spacing(8).max_width(COMPOSER_W);
         if let Some(t) = self.todo_card() {

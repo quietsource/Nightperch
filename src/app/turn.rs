@@ -325,7 +325,7 @@ impl App {
             self.queue.clear();
             self.talk.opened = false;
             self.push_msg("user", &said);
-            return Task::batch([self.generate(), self.scroll_end()]);
+            return Task::batch([self.start_generation(), self.scroll_end()]);
         }
         while !self.queue.is_empty() {
             match self.queue.remove(0) {
@@ -407,7 +407,8 @@ impl App {
             self.toast(format!("Stopped after {MAX_ROUNDS} tool rounds. Say “continue” to carry on."), true);
             return self.finish_turn();
         }
-        Task::batch([self.generate(), self.scroll_end()])
+        // loads the model again first if making something unloaded it
+        Task::batch([self.start_generation(), self.scroll_end()])
     }
 
     /// Whether this address came from the user, or from a search or a page, rather than the model.
@@ -443,14 +444,40 @@ impl App {
             turn: self.turn_id(),
         };
         let name = call.name.clone();
+        let engine = if crate::studio::is_tool(&name) { self.make_room() } else { None };
         tools::set_read_budget(self.ctx_window());
         crate::pc::set_vision(self.sees_images());
-        let (t, h) = Task::perform(async move { tools::execute(&call, &cx, &perms).await }, move |r| {
-            Msg::ToolDone(name.clone(), r)
-        })
+        let work = async move {
+            if let Some(h) = engine {
+                crate::engine::unload(&h).await;
+            }
+            tools::execute(&call, &cx, &perms).await
+        };
+        let (t, h) = Task::perform(work, move |r| Msg::ToolDone(name.clone(), r))
         .abortable();
         self.tool_handle = Some(h);
         Task::batch([aside, t])
+    }
+
+    /// A chat model and a picture or video model rarely fit on one card together: let go of ours.
+    /// The next reply loads it again. Returns the engine that still has to unload, if that is where
+    /// the model is. A model served from somewhere else is left alone.
+    fn make_room(&mut self) -> Option<crate::engine::Handle> {
+        match &self.settings.active_remote {
+            Some((e, _)) if e == crate::engine::ENGINE_ID => {
+                self.eng_loaded = None;
+                self.server = Server::Off;
+                self.loaded_ctx = 0;
+                self.eng.clone()
+            }
+            Some(_) => None,
+            None => {
+                crate::runtime::stop();
+                self.server = Server::Off;
+                self.loaded_ctx = 0;
+                None
+            }
+        }
     }
 
     pub(super) fn finish_turn(&mut self) -> Task<Msg> {

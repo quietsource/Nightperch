@@ -25,6 +25,23 @@ pub const ON_PRIMARY: Color = hex(0x111114);
 pub const TEAL: Color = hex(0x7ADBC4);
 pub const AMBER: Color = hex(0xFFC27A);
 pub const RED: Color = hex(0xFF8097);
+pub const SELECTED: Color = hex(0x4A4A52);
+
+/// The one black of everything that floats over other apps: the highlight panel, the assistant,
+/// the autocomplete words, the approval card and the tray menu.
+pub const PANEL: Color = hex(0x121212);
+pub const PANEL_CARD: Color = hex(0x1B1B1B);
+
+/// Set while a floating window is being drawn, so that the parts it shares with the main window
+/// take its black in place of the main window's blue-grey.
+static IN_PANEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_in_panel(on: bool) {
+    IN_PANEL.store(on, Ordering::Relaxed);
+}
+/// `main` in the main window, `panel` in a floating one.
+pub fn pick(main: Color, panel: Color) -> Color {
+    if IN_PANEL.load(Ordering::Relaxed) { panel } else { main }
+}
 
 /// Tell the text renderer how the screen's pixels are striped. Windows knows from its ClearType
 /// settings; elsewhere text stays grey.
@@ -51,9 +68,15 @@ pub fn match_screen_text() {
 pub fn theme() -> Theme {
     // built once: the view asks for it for every message on every frame
     static THEME: std::sync::LazyLock<Theme> = std::sync::LazyLock::new(|| {
-        Theme::custom(
+        Theme::custom_with_fn(
             "Nightperch".to_string(),
             Palette { background: BG, text: TEXT, primary: PRIMARY, success: TEAL, warning: AMBER, danger: RED },
+            |p| {
+                let mut all = iced::theme::palette::Extended::generate(p);
+                // what selected text sits on: the one made from a near-white primary would hide it
+                all.primary.weak.color = SELECTED;
+                all
+            },
         )
     });
     THEME.clone()

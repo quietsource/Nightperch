@@ -17,6 +17,11 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Windows** – the installer. The builds are not code-signed, so Windows SmartScreen may warn you the first time.
 - **Android** – the APK (Android 11 or later, 64-bit ARM). See [mobile/](mobile/README.md).
 
+## New in 0.5.0
+- **Pictures, video, 3D models, music and sounds** – with [Open Generation](https://github.com/quietsource/OpenGeneration)
+  installed, turn it on in Settings and the model in your chat can make them on this PC.
+- **Select and copy** – drag over the words of a message, a reply or the thinking behind it, then Ctrl+C.
+
 ## New in 0.4.0
 - **Nightperch for Android** – the same Nightperch as your phone's assistant, with models that run on the phone.
 - **Desktop assistant** – a shortcut brings Nightperch up over whatever you are doing; it can look at the screen.

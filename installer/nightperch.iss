@@ -1,6 +1,6 @@
 ; Nightperch installer — built with Inno Setup (installed under .tools\innosetup)
 #define AppName "Nightperch"
-#define AppVersion "0.4.2"
+#define AppVersion "0.5.0"
 
 [Setup]
 AppId={{6F1D7C1E-5B7A-4C57-9C0E-C7A9A1E3C7F1}

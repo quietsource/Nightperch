@@ -358,6 +358,7 @@ pub enum Msg {
     SetTab(u8),
     UserName(String),
     ToggleFullCode,
+    ToggleStudio,
     ToggleMonitor,
     SlashMove(i32),
     SlashPick(Option<usize>),

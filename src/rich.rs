@@ -137,7 +137,7 @@ fn panel<'a>(inner: El<'a>, line: Color) -> El<'a> {
         .padding(14)
         .width(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(fa(f, hex(0x191C22)))),
+            background: Some(Background::Color(fa(f, theme::pick(theme::SURFACE, theme::PANEL_CARD)))),
             border: Border { color: fa(f, line), width: 1.0, radius: 16.0.into() },
             ..Default::default()
         })
@@ -181,6 +181,8 @@ struct Draw<'s> {
     key: String,
     budget: usize,
     live: bool,
+    /// Inside a button, where words must leave the press to the button.
+    pressed: bool,
 }
 
 impl App {
@@ -195,7 +197,8 @@ impl App {
         for s in segs {
             b = match s {
                 Seg::Md(items) => b.push(
-                    markdown::view(items, markdown::Settings::with_text_size(16.0, theme::theme())).map(Msg::Link),
+                    iced_selection::markdown(items, markdown::Settings::with_text_size(16.0, theme::theme()))
+                        .map(Msg::Link),
                 ),
                 Seg::Diagram { source, closed } => b.push(self.diagram(source, *closed)),
                 Seg::Writing => b.push(panel(
@@ -374,7 +377,7 @@ impl App {
     }
 
     fn surface<'a>(&'a self, store: &'a a2ui::Store, s: &'a Surface, live: bool) -> El<'a> {
-        let mut d = Draw { s, data: store.data(s), key: a2ui::key(s), budget: BUDGET, live };
+        let mut d = Draw { s, data: store.data(s), key: a2ui::key(s), budget: BUDGET, live, pressed: false };
         let body = self.part(&mut d, "root", "", 0, 0);
         // a root that is already a card draws its own frame
         if s.parts.get("root").is_some_and(|c| c["component"] == "Card") {
@@ -470,16 +473,19 @@ impl App {
                 let t = at.string(if c["text"].is_null() { &c["content"] } else { &c["text"] });
                 let variant = c["variant"].as_str().or_else(|| c["usageHint"].as_str()).unwrap_or("body");
                 let t = t.trim_start_matches('#').trim_start().replace("**", "");
-                match variant {
-                    "h1" => bold(t, 24.0, TEXT),
-                    "h2" => bold(t, 20.0, TEXT),
-                    "h3" => bold(t, 17.0, TEXT),
-                    "h4" => bold(t, 15.0, TEXT),
-                    "h5" => bold(t, 13.5, TEXT),
-                    "caption" => txt(t, 12.0, MUTED),
-                    _ => txt(t, 14.5, TEXT),
+                if d.pressed {
+                    return txt(t, 13.5, TEXT).into();
                 }
-                .into()
+                let heading = |size| words(t.clone(), size, TEXT).font(semi()).into();
+                match variant {
+                    "h1" => heading(24.0),
+                    "h2" => heading(20.0),
+                    "h3" => heading(17.0),
+                    "h4" => heading(15.0),
+                    "h5" => heading(13.5),
+                    "caption" => words(t, 12.0, MUTED).into(),
+                    _ => words(t, 14.5, TEXT).into(),
+                }
             }
             "Icon" => icon(icon_name(&at.string(&c["name"])), 17.0, PRIMARY),
             "Divider" => {
@@ -628,7 +634,12 @@ impl App {
                 };
                 let inner: El<'a> = match c["child"].as_str().and_then(|ch| d.s.parts.get(ch)) {
                     Some(t) if t["component"] == "Text" => bold(at.string(&t["text"]), 13.5, fg).into(),
-                    Some(_) => self.part(d, c["child"].as_str().unwrap_or(""), scope, index, depth + 1),
+                    Some(_) => {
+                        let was = std::mem::replace(&mut d.pressed, true);
+                        let inner = self.part(d, c["child"].as_str().unwrap_or(""), scope, index, depth + 1);
+                        d.pressed = was;
+                        inner
+                    }
                     None => bold("OK", 13.5, fg).into(),
                 };
                 let a = &c["action"];

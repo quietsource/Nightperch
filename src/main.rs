@@ -54,6 +54,7 @@ mod skills;
 mod slash;
 mod squeeze;
 mod store;
+mod studio;
 mod theme;
 mod tools;
 mod tray;

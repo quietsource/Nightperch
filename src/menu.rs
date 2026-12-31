@@ -106,6 +106,8 @@ pub enum Act {
     CopyChat(String),
     ShowFolder(PathBuf),
     Reveal(PathBuf),
+    /// open a file with its usual program
+    OpenFile(PathBuf),
     OpenUrl(String),
     Copy(Editor),
     Cut(Editor),
@@ -310,6 +312,13 @@ impl App {
                     let _ = crate::contain::open_outside(std::process::Command::new("explorer").arg(p));
                 } else {
                     self.toast("That folder is no longer there.", true);
+                }
+            }
+            Act::OpenFile(p) => {
+                if p.is_file() {
+                    let _ = crate::contain::open_outside(std::process::Command::new("explorer").arg(p.display().to_string().replace('/', "\\")));
+                } else {
+                    self.toast("That file is no longer there.", true);
                 }
             }
             Act::Reveal(p) => {

@@ -150,6 +150,9 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
             true,
         ));
     }
+    if crate::studio::available() {
+        v.extend(crate::studio::TOOLS.iter().map(|t| d(t.0, t.3, t.4, Memory, false)));
+    }
     if perms.web {
         v.push(d(
             "web_search",
@@ -863,6 +866,9 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
     let allowed = catalog(perms, cx.root.is_some());
     if !allowed.iter().any(|t| t.name == c.name) {
         return Err(format!("tool '{}' is not available in this conversation", c.name));
+    }
+    if crate::studio::is_tool(&c.name) {
+        return crate::studio::run(&c.name, a).await;
     }
     match c.name.as_str() {
         "remember" => {

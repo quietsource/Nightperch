@@ -918,6 +918,11 @@ pub const KNOWN: &[&str] = &[
 ];
 #[cfg(not(target_os = "android"))]
 pub const KNOWN: &[&str] = &[
+    "generate_image",
+    "generate_video",
+    "generate_3d",
+    "generate_music",
+    "generate_sound",
     "git_status",
     "git_diff",
     "git_log",

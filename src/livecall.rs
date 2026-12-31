@@ -158,7 +158,7 @@ fn code<'a>(body: String, color: iced::Color) -> El<'a> {
     .width(Length::Fill)
     .clip(true)
     .style(move |_| container::Style {
-        background: Some(fa(f, hex(0x0F1216)).into()),
+        background: Some(fa(f, hex(0x141416)).into()),
         border: iced::Border { radius: 10.0.into(), ..Default::default() },
         ..Default::default()
     })
@@ -178,6 +178,11 @@ fn headline(c: &LiveCall) -> (&'static str, String) {
         "list_dir" => ("folder", with("Listing", path)),
         "search_files" => ("search", with("Searching for", first(a, &["pattern", "query"]))),
         "run_command" => ("terminal", "Running a command".into()),
+        "generate_image" => ("sparkles", with("Making a picture of", first(a, &["prompt"]))),
+        "generate_video" => ("sparkles", with("Making a video of", first(a, &["prompt"]))),
+        "generate_3d" => ("sparkles", with("Modelling", first(a, &["prompt"]))),
+        "generate_music" => ("sparkles", with("Composing", first(a, &["prompt"]))),
+        "generate_sound" => ("sparkles", with("Making the sound of", first(a, &["prompt"]))),
         "todo_write" => ("check", "Updating the task list".into()),
         "web_search" => ("search", with("Searching the web for", first(a, &["query", "q"]))),
         "web_fetch" => ("globe", with("Fetching", first(a, &["url"]))),
