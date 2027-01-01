@@ -1499,9 +1499,9 @@ impl App {
                         cell(column![txt(starts, 14.0, TEXT), txt("Open Nightperch when you sign in, with its window or waiting quietly in the tray.", 12.0, FAINT), start.wrap()].spacing(8)),
                         self.setting("Keep running in the tray", "Closing the window leaves Nightperch ready in the system tray. Quit from the tray icon.", self.switch("trayclose", s.tray_close, Some(Msg::ToggleTrayClose))),
                         cell(column![txt("Shortcut to call it up", 14.0, TEXT), txt("Works from any app. Press it again to put the window away.", 12.0, FAINT), keys.wrap()].spacing(8)),
-                        self.setting("Resource monitor", "CPU, memory and GPU use while a reply is being written.", self.switch("monitor", s.monitor, Some(Msg::ToggleMonitor))),
+                        self.setting("Resource monitor", "CPU, memory and GPU use, shown in the title bar.", self.switch("monitor", s.monitor, Some(Msg::ToggleMonitor))),
                     ]),
-                    card("Open Generation", vec![self.setting("Make pictures, video, 3D, music and sound", crate::studio::status(), self.switch("studio", s.open_generation, Some(Msg::ToggleStudio)))]),
+                    card("Studio", vec![self.setting("Let chat make pictures, video, 3D, music and sound", crate::studio::status(), self.switch("studio", s.open_generation, Some(Msg::ToggleStudio)))]),
                     card("Updates", vec![self.setting("Check for updates", "Once, each time Nightperch starts, it asks GitHub for a newer Nightperch release and a newer llama.cpp build. Nothing is installed unless you press Update, and Nightperch downloads are checked against the release's SHA-256.", self.switch("updates", s.check_updates, Some(Msg::ToggleUpdates)))]),
                     card("Your data", vec![cell(column![txt(crate::data::home().display().to_string(), 12.0, TEXT).font(iced::Font::MONOSPACE), txt("Models, runtime, chats, skills and the browser profile.", 12.0, FAINT)].spacing(6))]),
                 ].spacing(22).into()

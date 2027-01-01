@@ -291,7 +291,6 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill);
         let sidebar = container(slid).width(Length::Fixed(crate::side::WIDTH * side_t)).clip(true).height(Length::Fill);
-        let top = self.topbar();
         theme::set_fade(enter);
         let slide = (1.0 - enter) * 14.0;
         let body = match self.screen {
@@ -302,6 +301,7 @@ impl App {
             Screen::Settings => self.settings_view(),
             Screen::Live => self.live_view(),
             Screen::Workspace => self.workspace_view(),
+            Screen::Gallery | Screen::Studio => self.studio.view().map(Msg::Og),
         };
         let body =
             container(body).padding(Padding { top: slide, ..Padding::ZERO }).width(Length::Fill).height(Length::Fill);
@@ -310,7 +310,7 @@ impl App {
         let live = self.screen == Screen::Live;
         let side_t = if live { 0.0 } else { side_t };
         let sidebar: El<'_> = if live { gap(0.0, 0.0) } else { sidebar.into() };
-        let top: El<'_> = if live { self.live_header() } else { top };
+        let top: El<'_> = if live { self.live_header() } else { self.topbar(crate::side::WIDTH * side_t) };
         let chat = matches!(self.screen, Screen::Chat | Screen::Board);
         let f = theme::cur_fade();
         let inside: El<'_> = if live { body.into() } else { column![self.panel_head(chat), body].into() };
@@ -730,9 +730,30 @@ impl App {
     }
 
     /// The strip above the panel: somewhere to drag the window by, and the window's own buttons.
-    fn topbar(&self) -> El<'_> {
-        let left =
-            mouse_area(space().width(Length::Fill).height(48)).on_press(Msg::WinDrag).on_double_click(Msg::WinMax);
+    /// `side` is the width of the sidebar, which this bar starts after.
+    fn topbar(&self, side: f32) -> El<'_> {
+        // the meters sit at the middle of the window, though this bar only starts where the sidebar
+        // ends; a narrow window has them wherever there is room
+        let left = iced::widget::responsive(move |room| {
+            const BUTTONS: f32 = 3.0 * 46.0;
+            /// about what the four meters take
+            const METERS: f32 = 570.0;
+            let window = side + room.width + BUTTONS;
+            let off = side - BUTTONS;
+            // the mark and name are drawn over this bar's left end while the sidebar is away
+            let brand = (crate::side::WIDTH - side).max(0.0);
+            let (mut before, mut after) = ((-off).max(0.0), off.max(0.0));
+            if window / 2.0 - METERS / 2.0 - side < brand || room.width - off.abs() < METERS {
+                (before, after) = (brand, 0.0);
+            }
+            let meters = container(self.monitor_strip().unwrap_or_else(|| space().into()))
+                .padding(Padding { left: before, right: after, ..Padding::ZERO })
+                .center_x(Length::Fill)
+                .center_y(48)
+                .clip(true);
+            mouse_area(meters).on_press(Msg::WinDrag).on_double_click(Msg::WinMax).into()
+        })
+        .height(48);
         row![left, self.window_controls()].align_y(Alignment::Start).width(Length::Fill).into()
     }
 
@@ -1282,7 +1303,11 @@ impl App {
             .as_ref()
             .map(|c| (c, false))
             .or_else(|| self.running.as_ref().filter(|_| self.busy_tool.is_some()).map(|c| (c, true)));
-        if let Some((c, running)) = waiting.filter(|_| self.view_to.is_none()) {
+        let making = self.shelf.making.as_ref().filter(|_| self.busy_tool.is_some() && self.view_to.is_none());
+        if let Some(m) = making {
+            col = col.push(container(self.making_card(m)).padding(pad(0.0, 10.0)));
+        }
+        if let Some((c, running)) = waiting.filter(|(_, running)| self.view_to.is_none() && !(*running && making.is_some())) {
             let changes = matches!(c.name.as_str(), "write_file" | "edit_file")
                 .then(|| self.in_flight.first())
                 .flatten()
@@ -1432,6 +1457,11 @@ impl App {
                     hover_wrap(container(column![sent, acts].spacing(2)).id(crate::chat::mark_id(m.id)).into()),
                 )
             }
+            "tool" if crate::studio::made(&m.content).is_some() => {
+                // what was generated stands in the chat as itself, not as a line about a file
+                let path = crate::studio::made(&m.content).unwrap_or_default();
+                ctx(Target::Message(m.id), container(self.result_card(&path)).padding(pad(0.0, 10.0)))
+            }
             "tool" => {
                 let first = m.content.lines().next().unwrap_or("");
                 let ok = !first.contains("status=\"error\"") && !first.contains("status=\"denied\"");
@@ -1474,10 +1504,7 @@ impl App {
                         },
                     ),
                 );
-                match crate::studio::made(&m.content) {
-                    Some(path) => column![row, self.made_view(m.id, path)].spacing(8).into(),
-                    None => row,
-                }
+                row
             }
             _ => {
                 let mut b: Column<'a, Msg> = column![].spacing(8);
@@ -1518,40 +1545,6 @@ impl App {
                 ctx(Target::Message(m.id), hover_wrap(column![b, acts].spacing(2).into()))
             }
         }
-    }
-
-    /// What a generation made: the picture itself, and ways to open it.
-    fn made_view<'a>(&'a self, id: i64, path: std::path::PathBuf) -> El<'a> {
-        use crate::menu::Act;
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mut c = column![].spacing(8).padding(pad(0.0, 10.0));
-        if !path.is_file() {
-            return c.push(txt(format!("{name} is no longer there."), 12.0, FAINT)).into();
-        }
-        if crate::studio::is_picture(&path) {
-            c = c.push(
-                iced::widget::mouse_area(
-                    container(iced::widget::image(iced::widget::image::Handle::from_path(&path)).border_radius(12.0))
-                        .max_width(440)
-                        .max_height(440),
-                )
-                .interaction(mouse::Interaction::Pointer)
-                .on_press(Msg::Ui(Act::OpenFile(path.clone()))),
-            );
-        }
-        let button = |key: String, label: &str, act: Act| {
-            self.btn(&key, None, label, Some(Msg::Ui(act)), Look::tonal().p(pad(6.0, 13.0)), TEXT)
-        };
-        c.push(
-            row![
-                button(format!("made-open{id}"), "Open", Act::OpenFile(path.clone())),
-                button(format!("made-show{id}"), "Show in folder", Act::Reveal(path)),
-                txt(name, 12.0, FAINT)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .into()
     }
 
     /// Approval prompt docked directly above the composer.
@@ -1707,9 +1700,9 @@ impl App {
         )
     }
 
-    /// GPU, VRAM, CPU and memory while a reply is being written.
+    /// GPU, VRAM, CPU and memory, for the title bar.
     fn monitor_strip(&self) -> Option<El<'_>> {
-        if !self.settings.monitor || !(self.live.is_some() || self.busy_tool.is_some()) {
+        if !self.settings.monitor {
             return None;
         }
         let u = self.usage?;
@@ -1737,7 +1730,7 @@ impl App {
             format!("{:.1} / {:.0} GB", gb(u.ram_used), gb(u.ram_total)),
             u.ram_used as f32 / u.ram_total.max(1) as f32,
         ));
-        Some(container(r).center_x(Length::Fill).into())
+        Some(r.into())
     }
 
     fn composer_block(&self) -> El<'_> {
@@ -1869,9 +1862,6 @@ impl App {
         let mut stacked: Column<'_, Msg> = column![].spacing(8).max_width(COMPOSER_W);
         if let Some(t) = self.todo_card() {
             stacked = stacked.push(t);
-        }
-        if let Some(m) = self.monitor_strip() {
-            stacked = stacked.push(m);
         }
         if let Some(c) = &self.pending {
             stacked = stacked.push(self.approval_dock(c));

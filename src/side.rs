@@ -286,6 +286,36 @@ impl App {
                     .map(|(i, p)| (p.0, p.1, self.ws_tab == i as u8, Msg::Side(Act::Tab(i as u8))));
                 vec![(name, pages.collect())]
             }
+            Screen::Studio => {
+                use crate::og::app::{Msg as Og, Screen as Page};
+                let now = self.studio.screen;
+                let tab = self.studio.settings_tab;
+                let library = self.studio.models_library_tab;
+                let page = |ic, name, to: Page| (ic, name, now == to, Msg::Og(Og::Page(to, 0)));
+                let models = |ic, name, t: u8| (ic, name, now == Page::Models && library == (t == 0), Msg::Og(Og::Page(Page::Models, t)));
+                let setting = |ic, name, t: u8| (ic, name, now == Page::Settings && tab == t, Msg::Og(Og::Page(Page::Settings, t)));
+                vec![
+                    (
+                        "Studio".to_string(),
+                        vec![
+                            page("image", "Images", Page::Images),
+                            page("music", "Audio", Page::Audio),
+                            page("video", "Video", Page::Video),
+                            page("box", "3D", Page::Model3d),
+                        ],
+                    ),
+                    ("Studio models".to_string(), vec![models("cpu", "Library", 0), models("search", "Discover", 1)]),
+                    (
+                        "Studio settings".to_string(),
+                        vec![
+                            setting("folder", "Engines & storage", 0),
+                            setting("monitor", "Graphics memory", 1),
+                            setting("download", "Hugging Face", 2),
+                            setting("plug", "API & MCP", 3),
+                        ],
+                    ),
+                ]
+            }
             Screen::Models => {
                 let mut pages = vec![
                     ("cpu", "Library", !self.eng_tab && self.installed_tab, Msg::ModelsTab(true)),
@@ -353,7 +383,13 @@ impl App {
                 ));
             }
         }
-        column![back, scrollable(list).style(theme::scroll_style).height(Length::Fill)].spacing(2).into()
+        let mut page = column![back, scrollable(list).style(theme::scroll_style).height(Length::Fill)].spacing(2);
+        if self.screen == Screen::Studio {
+            for ind in self.studio.indicators() {
+                page = page.push(ind.map(Msg::Og));
+            }
+        }
+        page.into()
     }
 
     fn nav<'a>(&self, s: Screen) -> El<'a> {
@@ -373,7 +409,7 @@ impl App {
         )
     }
 
-    fn thread_row<'a>(&self, c: &Conversation, first: bool) -> El<'a> {
+    fn thread_row<'a>(&self, c: &Conversation) -> El<'a> {
         let on = self.cur.as_deref() == Some(&c.id) && matches!(self.screen, Screen::Chat | Screen::Board);
         let mut inside = row![].spacing(6).align_y(Alignment::Center);
         if c.pinned {
@@ -389,12 +425,8 @@ impl App {
             Some(Msg::OpenConv(c.id.clone())),
             flat(if on { ROW_DIM } else { alpha(ROW_DIM, 0.0) }, ROW_DIM, 6.0, pad(6.0, 9.0), Length::Fill),
         );
-        // the curve hangs the list from its workspace
-        let lead: El<'a> = container(if first { icon("elbow", 22.0, hex(0xC9C9CF)) } else { space().into() })
-            .width(Length::Fixed(24.0))
-            .align_x(iced::alignment::Horizontal::Right)
-            .into();
-        row![lead, ctx(Target::Chat(c.id.clone()), item)].spacing(2).align_y(Alignment::Center).into()
+        // room on the left for the rail
+        row![space().width(24), ctx(Target::Chat(c.id.clone()), item)].spacing(2).align_y(Alignment::Center).into()
     }
 
     fn workspace_block<'a>(&'a self, w: &'a Workspace, open: bool, query: &str) -> Option<El<'a>> {
@@ -464,12 +496,13 @@ impl App {
             list.sort_by_key(|c| !c.pinned);
             let all = self.ws_more.contains(&w.id) || !query.is_empty();
             let shown = if all { list.len() } else { list.len().min(THREADS) };
-            for (i, t) in list.iter().take(shown).enumerate() {
-                c = c.push(self.thread_row(t, i == 0));
+            let mut threads = column![].spacing(3);
+            for t in list.iter().take(shown) {
+                threads = threads.push(self.thread_row(t));
             }
             if list.len() > THREADS && query.is_empty() {
                 let label = if all { "Show fewer".to_string() } else { format!("{} more", list.len() - shown) };
-                c = c.push(
+                threads = threads.push(
                     container(self.tap(
                         &format!("wsm{}", w.id),
                         txt(label, 12.0, MUTED),
@@ -478,6 +511,12 @@ impl App {
                     ))
                     .padding(Padding { left: 26.0, ..Padding::ZERO }),
                 );
+            }
+            if shown > 0 {
+                // room under the last row for the line to turn into
+                let threads = threads.padding(Padding { bottom: 8.0, ..Padding::ZERO });
+                let rail = iced::widget::canvas(Rail).width(Length::Fixed(44.0)).height(Length::Fill);
+                c = c.push(iced::widget::stack![threads, rail]);
             }
             if query.is_empty() {
                 let plus = filled(icon("plus", 14.0, hex(0x0B0B0D)), Color::WHITE, 6.0).padding(5);
@@ -555,10 +594,15 @@ impl App {
         if let Some(ind) = self.dl_indicator() {
             card = card.push(ind);
         }
+        for ind in self.studio.indicators() {
+            card = card.push(ind.map(Msg::Og));
+        }
         if let Some(b) = self.update_button() {
             card = card.push(b);
         }
         let nav = column![
+            self.nav(Screen::Studio),
+            self.nav(Screen::Gallery),
             self.nav(Screen::Models),
             self.nav(Screen::Connect),
             self.nav(Screen::Memory),
@@ -745,5 +789,39 @@ impl App {
         column![card("In the linked folder", rows), card("Beyond the folder", beyond), card("Safety", vec![ask])]
             .spacing(22)
             .into()
+    }
+}
+
+/// The white line that hangs a workspace's threads from it: down from the name, round into the
+/// list, straight down beside every row, and round again under the last one.
+struct Rail;
+
+impl<M> iced::widget::canvas::Program<M> for Rail {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas::{Frame, LineCap, Path, Stroke};
+        use iced::Point;
+        let mut frame = Frame::new(renderer, bounds.size());
+        let end = bounds.height - 3.0;
+        let line = Path::new(|p| {
+            p.move_to(Point::new(10.5, 1.0));
+            p.line_to(Point::new(10.5, 9.0));
+            p.quadratic_curve_to(Point::new(10.5, 15.0), Point::new(16.5, 15.0));
+            p.line_to(Point::new(19.0, 15.0));
+            p.quadratic_curve_to(Point::new(24.5, 15.0), Point::new(24.5, 21.0));
+            p.line_to(Point::new(24.5, (end - 6.0).max(21.0)));
+            p.quadratic_curve_to(Point::new(24.5, end), Point::new(30.5, end));
+            p.line_to(Point::new(40.0, end));
+        });
+        frame.stroke(&line, Stroke::default().with_width(1.8).with_color(hex(0xC9C9CF)).with_line_cap(LineCap::Round));
+        vec![frame.into_geometry()]
     }
 }

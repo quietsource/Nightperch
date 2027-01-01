@@ -61,9 +61,13 @@ pub enum Screen {
     Settings,
     Live,
     Workspace,
+    /// everything the studios have made
+    Gallery,
+    /// images, audio, video and 3D, with their models and settings
+    Studio,
 }
 impl Screen {
-    pub const ALL: [Screen; 8] = [
+    pub const ALL: [Screen; 10] = [
         Screen::Board,
         Screen::Chat,
         Screen::Models,
@@ -72,13 +76,15 @@ impl Screen {
         Screen::Settings,
         Screen::Live,
         Screen::Workspace,
+        Screen::Gallery,
+        Screen::Studio,
     ];
     pub fn index(self) -> usize {
         Screen::ALL.iter().position(|s| *s == self).unwrap()
     }
     /// Screens with pages of their own: the sidebar lists them, with the way back on top.
     pub fn has_pages(self) -> bool {
-        matches!(self, Self::Settings | Self::Workspace | Self::Models | Self::Connect | Self::Memory)
+        matches!(self, Self::Settings | Self::Workspace | Self::Models | Self::Connect | Self::Memory | Self::Studio)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -90,6 +96,8 @@ impl Screen {
             Screen::Settings => "Settings",
             Screen::Live => "Live",
             Screen::Workspace => "Workspace",
+            Screen::Gallery => "Gallery",
+            Screen::Studio => "Studio",
         }
     }
     pub fn icon(self) -> &'static str {
@@ -102,6 +110,8 @@ impl Screen {
             Screen::Settings => "sliders",
             Screen::Live => "mic",
             Screen::Workspace => "gear",
+            Screen::Gallery => "grid",
+            Screen::Studio => "studio",
         }
     }
 }
@@ -364,6 +374,8 @@ pub enum Msg {
     SlashPick(Option<usize>),
     SlashClose,
     Usage(crate::monitor::Usage),
+    Shelf(crate::shelf::Act),
+    Og(crate::og::app::Msg),
     SampleUsage,
     HideTodos,
     FoldTodos,
@@ -665,6 +677,8 @@ pub struct App {
     pub hidden: bool,
     pub tray_told: bool,
     pub usage: Option<crate::monitor::Usage>,
+    pub shelf: crate::shelf::Shelf,
+    pub studio: Box<crate::og::app::App>,
     /// the workspace in view when no thread is open yet
     /// sources of each answer in the open thread, and which of their passages are unfolded
     pub main_id: window::Id,

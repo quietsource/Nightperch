@@ -23,6 +23,19 @@ pub(super) fn arrange(app: &mut App) -> Vec<Task<Msg>> {
             app.screen = *sc;
             app.anims.snap("enter", 1.0, 1.0);
         }
+        // the studios load their pages when gone to: "studio", or "studio:Models" and the like
+        let (screen, page) = s.split_once(':').unwrap_or((&s, ""));
+        if screen.eq_ignore_ascii_case("studio") || screen.eq_ignore_ascii_case("gallery") {
+            use crate::og::app::{Msg as Og, Screen as Page};
+            let to = if screen.eq_ignore_ascii_case("studio") { Screen::Studio } else { Screen::Gallery };
+            app.screen = to;
+            app.anims.snap("enter", 1.0, 1.0);
+            tasks.push(Task::done(Msg::Go(to)));
+            let all = [Page::Images, Page::Audio, Page::Video, Page::Model3d, Page::Models, Page::Settings];
+            if let Some(p) = all.into_iter().find(|p| p.label().eq_ignore_ascii_case(page)) {
+                tasks.push(Task::done(Msg::Og(Og::Page(p, 0))));
+            }
+        }
         if s == "installed" {
             app.screen = Screen::Models;
             app.installed_tab = true;

@@ -162,6 +162,8 @@ impl App {
             hidden: false,
             tray_told: false,
             usage: None,
+            shelf: Default::default(),
+            studio: Box::new(crate::og::app::App::boot().0),
             main_id: window::Id::unique(),
             desk: Default::default(),
             sources: HashMap::new(),
@@ -372,8 +374,16 @@ impl App {
         if self.eng.is_some() {
             s.push(iced::time::every(Duration::from_secs(30)).map(|_| Msg::EngIdle));
         }
-        if self.settings.monitor && (self.live.is_some() || self.busy_tool.is_some()) {
-            s.push(iced::time::every(Duration::from_millis(1000)).map(|_| Msg::SampleUsage));
+        if self.settings.monitor && !self.hidden {
+            s.push(iced::time::every(Duration::from_millis(2000)).map(|_| Msg::SampleUsage));
+        }
+        let studio_shown = matches!(self.screen, Screen::Studio | Screen::Gallery) && !self.hidden;
+        s.push(self.studio.subscription(studio_shown).map(Msg::Og));
+        if self.shelf.waiting() {
+            s.push(iced::time::every(Duration::from_millis(700)).map(|_| Msg::Shelf(crate::shelf::Act::Poll)));
+        }
+        if self.shelf.moving() && !self.hidden {
+            s.push(iced::time::every(Duration::from_millis(33)).map(|_| Msg::Shelf(crate::shelf::Act::Anim)));
         }
         if self.feat.jobs.iter().any(|j| j.enabled) {
             s.push(iced::time::every(Duration::from_secs(20)).map(|_| Msg::Feat(crate::feat::Act::Tick)));

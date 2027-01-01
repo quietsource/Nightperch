@@ -17,9 +17,17 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Windows** – the installer. The builds are not code-signed, so Windows SmartScreen may warn you the first time.
 - **Android** – the APK (Android 11 or later, 64-bit ARM). See [mobile/](mobile/README.md).
 
+## New in 0.6.0
+- **Studio, built in** – Open Generation is now part of Nightperch: images, audio, video and 3D, with their own
+  model library and one gallery. Engines and missing model files are fetched the first time they are needed, shown
+  in Downloads, and repaired if they break. If you used the Open Generation app, your models, results and settings
+  carry straight over.
+
 ## New in 0.5.0
 - **Pictures, video, 3D models, music and sounds** – with [Open Generation](https://github.com/quietsource/OpenGeneration)
   installed, turn it on in Settings and the model in your chat can make them on this PC.
+- **A shared gallery** – results appear in the chat as the picture, video, sound or 3D model itself, and everything
+  made in either app is in one gallery.
 - **Select and copy** – drag over the words of a message, a reply or the thinking behind it, then Ctrl+C.
 
 ## New in 0.4.0

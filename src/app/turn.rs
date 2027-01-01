@@ -426,7 +426,27 @@ impl App {
         })
     }
 
-    pub(super) fn run_tool(&mut self, call: ToolCall) -> Task<Msg> {
+    /// If the model sent an old prompt for a new request: what the user asked for this time,
+    /// and whether the model has already been told once.
+    fn recycled_prompt(&self, call: &ToolCall) -> Option<(String, bool)> {
+        let prompt = call.args["prompt"].as_str()?;
+        let at = self.messages.iter().rposition(|m| m.role == "user")?;
+        let earlier: Vec<String> = self.messages[..at]
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .flat_map(|m| crate::calls::parse_calls(&crate::calls::clean(&m.content)))
+            .filter_map(Result::ok)
+            .filter(|c| crate::studio::is_tool(&c.name))
+            .filter_map(|c| c.args["prompt"].as_str().map(str::to_string))
+            .collect();
+        let asked = self.messages[at].content.trim();
+        crate::studio::copied_prompt(prompt, &earlier, asked).then(|| {
+            let told = self.messages[at..].iter().any(|m| m.role == "tool" && m.content.contains(crate::studio::COPIED));
+            (asked.to_string(), told)
+        })
+    }
+
+    pub(super) fn run_tool(&mut self, mut call: ToolCall) -> Task<Msg> {
         self.rec.started = Some(Instant::now());
         self.busy_tool = Some(tools::describe(&call));
         self.running = Some(call.clone());
@@ -444,7 +464,25 @@ impl App {
             turn: self.turn_id(),
         };
         let name = call.name.clone();
+        if crate::studio::is_tool(&name) {
+            match self.recycled_prompt(&call) {
+                // one chance to write it properly
+                Some((asked, false)) => {
+                    let why = format!(
+                        "{} The user now asks: \"{asked}\". Call {name} again with a new prompt that describes that.",
+                        crate::studio::COPIED
+                    );
+                    return Task::batch([aside, Task::done(Msg::ToolDone(name, Err(why)))]);
+                }
+                // and after that their own words, which at least are what they asked for
+                Some((asked, true)) => call.args["prompt"] = serde_json::Value::String(asked),
+                None => {}
+            }
+        }
         let engine = if crate::studio::is_tool(&name) { self.make_room() } else { None };
+        if crate::studio::is_tool(&name) {
+            self.shelf.making = Some(crate::shelf::Making::new(&name, &call.args));
+        }
         tools::set_read_budget(self.ctx_window());
         crate::pc::set_vision(self.sees_images());
         let work = async move {
@@ -462,7 +500,7 @@ impl App {
     /// A chat model and a picture or video model rarely fit on one card together: let go of ours.
     /// The next reply loads it again. Returns the engine that still has to unload, if that is where
     /// the model is. A model served from somewhere else is left alone.
-    fn make_room(&mut self) -> Option<crate::engine::Handle> {
+    pub(crate) fn make_room(&mut self) -> Option<crate::engine::Handle> {
         match &self.settings.active_remote {
             Some((e, _)) if e == crate::engine::ENGINE_ID => {
                 self.eng_loaded = None;

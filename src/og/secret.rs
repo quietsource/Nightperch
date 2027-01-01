@@ -1,0 +1,143 @@
+//! Secrets at rest. On Windows they are encrypted with the user's own Windows credentials (DPAPI);
+//! elsewhere with AES-256-GCM under a key kept in a file only the owner can read.
+
+pub fn seal(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    match protect(text.as_bytes()) {
+        Some(sealed) => format!("{PREFIX}{}", sealed.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        None => text.to_string(),
+    }
+}
+
+pub fn open(stored: &str) -> String {
+    let Some(hex) = stored.strip_prefix(PREFIX) else { return stored.to_string() };
+    let bytes: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|i| hex.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .collect();
+    bytes.and_then(|b| unprotect(&b)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
+}
+
+#[cfg(test)]
+pub fn is_sealed(stored: &str) -> bool {
+    stored.is_empty() || stored.starts_with(PREFIX)
+}
+
+pub mod field {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &str, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::seal(value))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        Ok(super::open(&String::deserialize(d)?))
+    }
+}
+
+#[cfg(windows)]
+const PREFIX: &str = "enc:dpapi:";
+#[cfg(not(windows))]
+const PREFIX: &str = "enc:aes:";
+
+#[cfg(windows)]
+pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+    dpapi(data, true)
+}
+
+#[cfg(windows)]
+pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    dpapi(data, false)
+}
+
+#[cfg(windows)]
+fn dpapi(data: &[u8], seal: bool) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    unsafe {
+        let ok = if seal {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData as _);
+        Some(bytes)
+    }
+}
+
+#[cfg(not(windows))]
+fn key() -> Option<ring::aead::LessSafeKey> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = crate::og::data::home().join("secret.key");
+    if !path.exists() {
+        let mut fresh = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut fresh).ok()?;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            f.write_all(&fresh).ok()?;
+        }
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &bytes).ok().map(ring::aead::LessSafeKey::new)
+}
+
+#[cfg(not(windows))]
+pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+    use ring::aead::{Aad, Nonce, NONCE_LEN};
+    let mut nonce = [0u8; NONCE_LEN];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).ok()?;
+    let mut sealed = data.to_vec();
+    key()?.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut sealed).ok()?;
+    Some([nonce.as_slice(), &sealed].concat())
+}
+
+#[cfg(not(windows))]
+pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    use ring::aead::{Aad, Nonce, NONCE_LEN};
+    if data.len() < NONCE_LEN {
+        return None;
+    }
+    let (nonce, sealed) = data.split_at(NONCE_LEN);
+    let mut sealed = sealed.to_vec();
+    let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+    let plain = key()?.open_in_place(nonce, Aad::empty(), &mut sealed).ok()?;
+    Some(plain.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn secret_round_trips_and_is_not_plaintext() {
+        let stored = super::seal("TOKEN=abc123secret");
+        assert!(super::is_sealed(&stored) && !stored.contains("abc123"));
+        assert_eq!(super::open(&stored), "TOKEN=abc123secret");
+        assert_eq!(super::open("legacy-plain"), "legacy-plain");
+        assert_eq!(super::seal(""), "");
+    }
+}

@@ -4,6 +4,50 @@ use super::*;
 impl App {
     // ---- update ---------------------------------------------------------
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let task = self.handle(msg);
+        // whatever happened, decode the results that are now in the chat
+        let paths: Vec<std::path::PathBuf> = if matches!(self.screen, Screen::Chat | Screen::Board) {
+            let (from, to) = self.stretch();
+            self.messages[from..to].iter().filter(|m| m.role == "tool").filter_map(|m| crate::studio::made(&m.content)).collect()
+        } else {
+            vec![]
+        };
+        Task::batch([task, self.shelf.want(&paths)])
+    }
+
+    /// A message for the studios, and what it changes around them.
+    fn studio_msg(&mut self, msg: crate::og::app::Msg) -> Task<Msg> {
+        use crate::og::app::{Msg as Og, Screen as Page};
+        if let Og::GalleryDelete(id) = &msg {
+            self.shelf.forget(id);
+        }
+        // the queue and download panels open over a studio page
+        let summoned = matches!(msg, Og::ToggleQueuePanel(_) | Og::ToggleDlPanel);
+        let (page, busy, made) = (self.studio.screen, self.studio.busy(), self.studio.gallery_len());
+        let mut tasks = vec![self.studio.update(msg).map(Msg::Og)];
+        if summoned && !matches!(self.screen, Screen::Studio | Screen::Gallery) {
+            self.go(Screen::Studio);
+        }
+        // the studio moved by itself: to Models to add one, or from the gallery into a studio
+        if self.studio.screen != page && matches!(self.screen, Screen::Studio | Screen::Gallery) {
+            let to = if self.studio.screen == Page::Gallery { Screen::Gallery } else { Screen::Studio };
+            if to != self.screen {
+                self.go(to);
+            }
+        }
+        // a model for pictures and a chat model rarely fit on the card together
+        if !busy && self.studio.busy() && self.live.is_none() {
+            if let Some(h) = self.make_room() {
+                tasks.push(Task::perform(async move { crate::engine::unload(&h).await }, |_| Msg::Noop));
+            }
+        }
+        if self.studio.gallery_len() != made {
+            self.shelf.reload();
+        }
+        Task::batch(tasks)
+    }
+
+    fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             msg @ (Msg::Win { .. }
             | Msg::CloseWindow { .. }
@@ -202,6 +246,16 @@ impl App {
             }
             Msg::Go(s) => {
                 self.go(s);
+                if matches!(s, Screen::Studio | Screen::Gallery) {
+                    use crate::og::app::{Msg as Og, Screen as Page};
+                    let page = match (s, self.studio.screen) {
+                        (Screen::Gallery, _) => Page::Gallery,
+                        (_, Page::Gallery) => Page::Images,
+                        (_, page) => page,
+                    };
+                    let open = self.studio.update(Og::Open).map(Msg::Og);
+                    return Task::batch([open, self.studio.update(Og::Go(page)).map(Msg::Og)]);
+                }
                 if s == Screen::Settings || s == Screen::Models {
                     self.cfg_for = None;
                     self.cfg_edit.clear();
@@ -764,7 +818,13 @@ impl App {
                     self.end_action();
                 }
             },
+            Msg::Shelf(act) => return self.shelf_act(act),
+            Msg::Og(m) => return self.studio_msg(m),
             Msg::ToolDone(name, r) => {
+                if crate::studio::is_tool(&name) {
+                    self.shelf.making = None;
+                    self.shelf.reload();
+                }
                 if self.busy_tool.take().is_none() {
                     return Task::none();
                 }

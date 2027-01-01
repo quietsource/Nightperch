@@ -1,6 +1,5 @@
-//! Making pictures, video, 3D models, music and sounds with Open Generation, the companion studio,
-//! over its local API. Its address and key are read from its own settings each time, so nothing
-//! has to be copied across and Nightperch keeps no copy of the key.
+//! The chat's way into the studios: the tools the model is given to make pictures, video, 3D
+//! models, music and sounds, and what it is told when they are done.
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,69 +24,24 @@ pub fn is_tool(name: &str) -> bool {
     TOOLS.iter().any(|t| t.0 == name)
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("OPENGEN_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::data_local_dir().map(|d| d.join("OpenGeneration")))
-}
-
-/// What Open Generation's own settings say about its server.
-#[derive(Debug, PartialEq)]
-pub enum Link {
-    NotInstalled,
-    ApiOff,
-    Ready { port: u16, key: String },
-}
-
-pub fn link() -> Link {
-    let Some(home) = home() else { return Link::NotInstalled };
-    let db = home.join("db").join("opengeneration.db");
-    if !db.is_file() {
-        return Link::NotInstalled;
-    }
-    let saved = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .and_then(|c| c.query_row("SELECT value FROM settings WHERE key='app'", [], |r| r.get::<_, String>(0)));
-    parse(saved.ok().as_deref().unwrap_or(""), |sealed| open_key(&home, sealed))
-}
-
-fn parse(settings: &str, open: impl Fn(&str) -> String) -> Link {
-    let v: Value = serde_json::from_str(settings).unwrap_or(Value::Null);
-    let key = open(v["api_key"].as_str().unwrap_or(""));
-    if v["api_enabled"].as_bool() != Some(true) || key.is_empty() {
-        return Link::ApiOff;
-    }
-    let port = v["api_port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(11510);
-    Link::Ready { port, key }
-}
-
-#[cfg(windows)]
-fn open_key(_home: &Path, sealed: &str) -> String {
-    crate::secret::open(sealed)
-}
-
-#[cfg(not(windows))]
-fn open_key(home: &Path, sealed: &str) -> String {
-    crate::secret::open_with_key_file(sealed, &home.join("secret.key"))
-}
-
-/// Whether the tools are offered to the model.
+/// Whether the tools are offered to the model: switched on, and something installed to run.
 pub fn available() -> bool {
-    ENABLED.load(Ordering::Relaxed) && matches!(link(), Link::Ready { .. })
+    ENABLED.load(Ordering::Relaxed) && crate::og::has_models()
 }
 
 /// One line for the settings page.
 pub fn status() -> &'static str {
-    match link() {
-        Link::NotInstalled => "Open Generation was not found on this PC.",
-        Link::ApiOff => "Found. Turn on its API in Open Generation: Settings, API & MCP.",
-        Link::Ready { .. } => "Connected. Keep Open Generation running, in its window or the tray.",
+    if crate::og::has_models() {
+        "The chat can make these with the models in your studio."
+    } else {
+        "Add a model under Studio, Models first. Its engine is fetched the first time it runs."
     }
 }
 
 fn request(name: &str, args: &Value) -> Result<(&'static str, Value), String> {
     let tool = TOOLS.iter().find(|t| t.0 == name).ok_or_else(|| format!("unknown tool '{name}'"))?;
     let mut body = serde_json::Map::new();
-    for key in ["prompt", "negative_prompt", "source_image", "format", "width", "height", "seed", "duration_secs"] {
+    for key in ["prompt", "model", "negative_prompt", "source_image", "format", "width", "height", "seed", "duration_secs"] {
         let v = &args[key];
         // small models send numbers as words
         let v = match (key, v.as_str()) {
@@ -114,41 +68,34 @@ fn request(name: &str, args: &Value) -> Result<(&'static str, Value), String> {
 
 pub async fn run(name: &str, args: &Value) -> Result<String, String> {
     let (route, body) = request(name, args)?;
-    let (port, key) = match link() {
-        Link::Ready { port, key } => (port, key),
-        Link::ApiOff => return Err("Open Generation's API is off. It is turned on in Open Generation under Settings, API & MCP.".into()),
-        Link::NotInstalled => return Err("Open Generation is not installed on this PC.".into()),
-    };
-    // no overall time limit: a video can take a long while, and Stop drops the connection
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let reply = client
-        .post(format!("http://127.0.0.1:{port}/v1/{route}/generations"))
-        .bearer_auth(key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_connect() {
-                "Open Generation isn't running. Open it, then try again.".to_string()
-            } else {
-                format!("Open Generation did not finish: {e}")
-            }
-        })?;
-    let ok = reply.status().is_success();
-    let v: Value = reply.json().await.map_err(|e| format!("Open Generation sent an unreadable answer: {e}"))?;
-    if !ok {
-        return Err(v["error"].as_str().unwrap_or("Open Generation refused the request.").to_string());
-    }
-    let path = v["file_path"].as_str().ok_or("Open Generation did not say where it saved the result.")?;
+    let kind = if route == "images" { "image" } else { route };
+    let v = crate::og::apiserver::run_generation(kind, &body).await?;
+    let path = v["file_path"].as_str().ok_or("The studio did not say where it saved the result.")?;
     Ok(format!(
-        "{SAVED}{path}\nModel: {} · seed {}\nThe user already sees the result in the chat.",
+        "{SAVED}{path}\nModel: {} · seed {}\nThe result is already showing in the chat, as a card the user can play, turn and open. Say what you made in a few words; never give them the file path or tell them where it was saved.",
         v["model"].as_str().unwrap_or("unknown"),
         v["seed"]
     ))
+}
+
+/// Said to a model that sent an earlier request's prompt again instead of writing one for this.
+pub const COPIED: &str = "That prompt was copied from an earlier request, so nothing was made.";
+
+/// Small models sometimes answer "now a helmet" by sending the last prompt again, word for word.
+/// `earlier` are the prompts sent for past requests, `asked` is what the user says now. Asking for
+/// the same thing again ("another one") is fine; asking for something the old prompt never
+/// mentions is not.
+pub fn copied_prompt(prompt: &str, earlier: &[String], asked: &str) -> bool {
+    const FILLER: &str = "again another one more same make made create generate give now alright okay please can could \
+        you would like want that this these those the and for with too also new version variation variant try retry \
+        redo different seed some just let lets does did thanks great good nice cool yes yeah sure once time but not \
+        model picture image video song sound music";
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_string).collect()
+    };
+    let old = words(prompt);
+    earlier.iter().any(|e| e.trim().eq_ignore_ascii_case(prompt.trim()))
+        && words(asked).iter().any(|w| !FILLER.split_whitespace().any(|f| f == w) && !old.iter().any(|o| o.starts_with(w.as_str())))
 }
 
 const SAVED: &str = "Saved to: ";
@@ -179,14 +126,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_settings_are_read_as_open_generation_writes_them() {
-        let open = |s: &str| s.strip_prefix("sealed:").unwrap_or("").to_string();
-        assert_eq!(parse("", open), Link::ApiOff);
-        assert_eq!(parse(r#"{"api_enabled":false,"api_key":"sealed:og-x"}"#, open), Link::ApiOff);
-        assert_eq!(
-            parse(r#"{"api_enabled":true,"api_port":12000,"api_key":"sealed:og-x"}"#, open),
-            Link::Ready { port: 12000, key: "og-x".into() }
-        );
+    fn a_prompt_left_over_from_the_last_request_is_caught() {
+        let armour = "A military chest body armor, weathered and post-apocalyptic".to_string();
+        let earlier = [armour.clone()];
+        assert!(copied_prompt(&armour, &earlier, "Alright. Now create me a military, post apocalyptic style helmet"));
+        assert!(!copied_prompt(&armour, &earlier, "Great, make me another one"));
+        assert!(!copied_prompt(&armour, &earlier, "Can you generate that military chest armor again?"));
+        assert!(!copied_prompt("A military helmet", &earlier, "Now a helmet"));
     }
 
     #[test]

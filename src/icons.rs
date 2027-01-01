@@ -6,7 +6,6 @@ use std::sync::{Mutex, OnceLock};
 fn body(name: &str) -> &'static str {
     match name {
         "grip" => r#"<path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" stroke-width="3.4"/>"#,
-        "elbow" => r#"<path d="M9 0v8a6 6 0 0 0 6 6h9" stroke-width="2"/>"#,
         "upload" => r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>"#,
         "gear" => {
             r#"<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>"#
@@ -38,6 +37,14 @@ fn body(name: &str) -> &'static str {
             r#"<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>"#
         }
         "chat" => r#"<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>"#,
+        // the studios' mark: a picture resolving out of noise
+        "studio" => {
+            r##"<g fill="#fff" stroke="none"><rect x="1.0" y="1.0" width="4.75" height="4.75" rx="1.1" fill-opacity=".16"/><rect x="6.75" y="1.0" width="4.75" height="4.75" rx="1.1" fill-opacity=".16"/><rect x="12.5" y="1.0" width="4.75" height="4.75" rx="1.1" fill-opacity=".3"/><rect x="18.25" y="1.0" width="4.75" height="4.75" rx="1.1" fill-opacity=".55"/><rect x="1.0" y="6.75" width="4.75" height="4.75" rx="1.1" fill-opacity=".16"/><rect x="6.75" y="6.75" width="4.75" height="4.75" rx="1.1" fill-opacity=".3"/><rect x="12.5" y="6.75" width="4.75" height="4.75" rx="1.1" fill-opacity=".55"/><rect x="18.25" y="6.75" width="4.75" height="4.75" rx="1.1" fill-opacity="1"/><rect x="1.0" y="12.5" width="4.75" height="4.75" rx="1.1" fill-opacity=".3"/><rect x="6.75" y="12.5" width="4.75" height="4.75" rx="1.1" fill-opacity=".55"/><rect x="12.5" y="12.5" width="4.75" height="4.75" rx="1.1" fill-opacity="1"/><rect x="18.25" y="12.5" width="4.75" height="4.75" rx="1.1" fill-opacity="1"/><rect x="1.0" y="18.25" width="4.75" height="4.75" rx="1.1" fill-opacity=".55"/><rect x="6.75" y="18.25" width="4.75" height="4.75" rx="1.1" fill-opacity="1"/><rect x="12.5" y="18.25" width="4.75" height="4.75" rx="1.1" fill-opacity="1"/><rect x="18.25" y="18.25" width="4.75" height="4.75" rx="1.1" fill-opacity="1"/></g>"##
+        }
+        "image" => r#"<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>"#,
+        "music" => r#"<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>"#,
+        "video" => r#"<rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3z"/>"#,
+        "box" => r#"<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5M12 22V12"/>"#,
         "cpu" => {
             r#"<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>"#
         }

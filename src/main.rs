@@ -40,8 +40,10 @@ mod mermaid;
 mod monitor;
 mod neural;
 mod newws;
+mod og;
 mod overlay;
 mod pc;
+mod pixels;
 mod receipts;
 mod rewind;
 mod rich;
@@ -49,6 +51,7 @@ mod runtime;
 mod schedule;
 mod search;
 mod secret;
+mod shelf;
 mod side;
 mod skills;
 mod slash;
@@ -81,6 +84,7 @@ fn update(app: &mut App, m: Msg) -> Task<Msg> {
             | Msg::ScrubHover(_)
             | Msg::ScrubLeave(_)
             | Msg::SampleUsage
+            | Msg::Og(og::app::Msg::AnimTick | og::app::Msg::RefreshVram | og::app::Msg::VramTick(_))
             | Msg::Usage(_)
             | Msg::Voice(crate::voice::Event::Level(_) | crate::voice::Event::Out(_))
     );
@@ -106,6 +110,7 @@ fn main() -> iced::Result {
     }
     // before anything can be started
     contain::contain();
+    og::sweep_strays();
     // a second launch just brings the running window forward
     if !tray::claim(autostart::in_tray()) {
         return Ok(());
