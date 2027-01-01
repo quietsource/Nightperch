@@ -19,6 +19,25 @@ final class Voice {
         void words(String text, boolean last);
 
         void failed(String why);
+
+        /** The microphone is open: speaking now will be heard. */
+        default void ready() {
+        }
+
+        /** How loud it is, 0 to 1. */
+        default void level(float loud) {
+        }
+
+        /** They stopped speaking; the words are being worked out. */
+        default void ended() {
+        }
+    }
+
+    /** What the screen can follow while a reply is read out. */
+    interface Speaking {
+        void started();
+
+        void word();
     }
 
     private static TextToSpeech tts;
@@ -26,6 +45,10 @@ final class Voice {
     private static SpeechRecognizer ear;
 
     static void speak(Context c, String text, Runnable after) {
+        speak(c, text, after, null);
+    }
+
+    static void speak(Context c, String text, Runnable after, Speaking show) {
         Bridge.main.post(() -> {
             String plain = text.replaceAll("```[\\s\\S]*?```", " code. ").replaceAll("[*_#`>|]", "");
             if (plain.length() > 3500) plain = plain.substring(0, 3500);
@@ -33,6 +56,12 @@ final class Voice {
             Runnable go = () -> {
                 tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                     public void onStart(String id) {
+                        if (show != null) Bridge.main.post(show::started);
+                    }
+
+                    @Override
+                    public void onRangeStart(String id, int from, int to, int frame) {
+                        if (show != null) Bridge.main.post(show::word);
                     }
 
                     public void onDone(String id) {
@@ -88,18 +117,22 @@ final class Voice {
             }
             ear.setRecognitionListener(new RecognitionListener() {
                 public void onReadyForSpeech(Bundle b) {
+                    heard.ready();
                 }
 
                 public void onBeginningOfSpeech() {
                 }
 
                 public void onRmsChanged(float v) {
+                    // recognisers report roughly -2 (quiet) to 10 (loud)
+                    heard.level(Math.max(0f, Math.min(1f, (v + 2f) / 12f)));
                 }
 
                 public void onBufferReceived(byte[] b) {
                 }
 
                 public void onEndOfSpeech() {
+                    heard.ended();
                 }
 
                 public void onEvent(int type, Bundle b) {

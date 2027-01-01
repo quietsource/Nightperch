@@ -314,6 +314,7 @@ final class Actions {
             case "pick_picture":
             case "pick_document":
             case "listen":
+            case "stop_listening":
             case "request_permissions": {
                 MainActivity m = Bridge.activity instanceof MainActivity ? (MainActivity) Bridge.activity : null;
                 if (m == null) throw new Exception("open Nightperch first");

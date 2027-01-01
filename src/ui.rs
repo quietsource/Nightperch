@@ -994,7 +994,7 @@ impl App {
     fn slash_layer(&self, size: iced::Size) -> El<'_> {
         let w = size.width;
         let cardw = (w - 48.0).clamp(300.0, COMPOSER_W);
-        let bottom = (size.height - self.composer_top(size.height) + 8.0).max(4.0);
+        let bottom = (size.height - self.composer_top(size) + 8.0).max(4.0);
         container(container(self.slash_panel(self.slash_items())).width(Length::Fixed(cardw)))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1005,7 +1005,8 @@ impl App {
     }
 
     /// Where the composer (with whatever is docked on it) begins, measured from the top of the chat pane.
-    fn composer_top(&self, h: f32) -> f32 {
+    fn composer_top(&self, size: iced::Size) -> f32 {
+        let h = size.height;
         let empty = self.messages.is_empty() && self.live.is_none();
         let lines = self.composer.line_count().max(1) as f32;
         let card_h = 14.0
@@ -1014,14 +1015,19 @@ impl App {
             + 38.0
             + 12.0
             + (self.attachments.len() as f32 / 9.0).ceil() * 84.0;
-        let todo = if self.todos.is_empty() || self.todos_hidden {
+        // beside the composer it takes no height of its own
+        let todo = if !self.todos_showing() || self.side_layout(size.width).is_some() {
             0.0
         } else if self.todos_folded {
             58.0
         } else {
             (58.0 + 22.0 * self.todos.len() as f32).min(238.0)
         };
-        let dock = todo + if self.pending.is_some() { 66.0 } else { 0.0 };
+        let changes = match self.docked_rewind() {
+            Some(_) if self.side_layout(size.width).is_none() => 62.0,
+            _ => 0.0,
+        };
+        let dock = todo + changes + if self.pending.is_some() { 66.0 } else { 0.0 };
         if empty {
             let extra = if self.assistant_knows() { CONTEXT_H } else { 0.0 };
             let free = (h - TITLE_H - extra - TITLE_GAP - card_h - dock - 20.0).max(0.0);
@@ -1039,7 +1045,7 @@ impl App {
         let (w, h) = (size.width, size.height);
         let cardw = (w - 48.0).clamp(300.0, COMPOSER_W);
         let left = ((w - cardw) / 2.0).max(0.0);
-        let card_top = self.composer_top(h);
+        let card_top = self.composer_top(size);
         let bottom = (h - card_top + 8.0 - (1.0 - a) * 8.0).max(4.0);
         let maxh = if p == Pop::Model { (h - 24.0).clamp(160.0, 560.0) } else { (card_top - 28.0).clamp(160.0, 560.0) };
         let (body, width, from_left, x): (El<'_>, f32, bool, f32) = match p {
@@ -1289,7 +1295,8 @@ impl App {
             // the undo bar closes off the request whose files it restores
             let next = rest.peek().copied().or_else(|| self.messages.get(to));
             if next.is_none_or(|n| n.role == "user") {
-                if let Some(bar) = turn.and_then(|t| self.rewind_bar(t)) {
+                let docked = self.docked_rewind();
+                if let Some(bar) = turn.filter(|t| Some(*t) != docked).and_then(|t| self.rewind_bar(t, false)) {
                     col = col.push(bar);
                 }
             }
@@ -1468,13 +1475,22 @@ impl App {
                 let name =
                     m.content.split("name=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("tool").to_string();
                 // only the start is ever shown: do not copy a whole file every frame
-                let body: String = crate::attach::typed(&m.content)
+                let mut body: String = crate::attach::typed(&m.content)
                     .lines()
                     .skip(1)
                     .flat_map(|l| l.chars().chain([' ']))
                     .take(2000)
                     .collect::<String>()
                     .replace("</tool_result>", "");
+                // the line counts are shown in colour beside the name; the model's copy of them stays unshown
+                let counts = tools::parse_diff(&m.content);
+                if counts.is_some() {
+                    if let Some(at) = body.rfind("[+") {
+                        if let Some(len) = body[at..].find(']') {
+                            body.replace_range(at..=at + len, "");
+                        }
+                    }
+                }
                 let open = self.expanded.contains(&m.id);
                 let shown = if open { body.chars().take(1800).collect::<String>() } else { short(body.trim(), 100) };
                 let mut head = row![
@@ -1483,7 +1499,7 @@ impl App {
                 ]
                 .spacing(9)
                 .align_y(Alignment::Center);
-                if let Some((a, r)) = tools::parse_diff(&m.content) {
+                if let Some((a, r)) = counts {
                     head = head.push(self.diff_chip(a, r, 12.0));
                 }
                 let head = head.push(txt(shown, 12.0, FAINT).width(Length::Fill));
@@ -1622,11 +1638,11 @@ impl App {
         .into()
     }
 
-    /// The model's task list, above the composer while there is work on it.
+    /// The model's task list, beside the composer while there is work on it.
     fn todo_card(&self) -> Option<El<'_>> {
         let total = self.todos.len();
         let done = self.todos.iter().filter(|t| t.status == "done").count();
-        if total == 0 || self.todos_hidden || (done == total && !self.working()) {
+        if !self.todos_showing() {
             return None;
         }
         let now = self
@@ -1637,7 +1653,7 @@ impl App {
         let title =
             if done == total { "All tasks done".to_string() } else { now.map(|t| t.task.clone()).unwrap_or_default() };
         let head = row![
-            self.tap(
+            container(self.tap(
                 "todo-fold",
                 row![
                     icon(if self.todos_folded { "right" } else { "down" }, 11.0, FAINT),
@@ -1647,7 +1663,8 @@ impl App {
                 .align_y(Alignment::Center),
                 Some(Msg::FoldTodos),
                 Look { pad: pad(4.0, 6.0), radius: 8.0, ..Look::ghost() }
-            ),
+            ))
+            .width(Length::Fill),
             txt(format!("{done} of {total}"), 12.0, MUTED),
             self.icon_btn("todo-x", "x", Some(Msg::HideTodos), FAINT)
         ]
@@ -1733,7 +1750,34 @@ impl App {
         Some(r.into())
     }
 
+    fn todos_showing(&self) -> bool {
+        let done = self.todos.iter().all(|t| t.status == "done");
+        !self.todos.is_empty() && !self.todos_hidden && (!done || self.working())
+    }
+
+    /// The widths of the panels beside the composer and of the composer itself, in a chat pane
+    /// `width` wide; `None` when there is nothing to put there or no room, so they go above it.
+    fn side_layout(&self, width: f32) -> Option<(f32, f32)> {
+        let shown = usize::from(self.todos_showing()) + usize::from(self.docked_rewind().is_some());
+        if shown == 0 {
+            return None;
+        }
+        let side = ((width - 48.0 - COMPOSER_W) / 2.0 - 10.0).clamp(230.0, 300.0);
+        let beside = |sides: f32| (width - 48.0 - sides * (side + 10.0)).min(COMPOSER_W);
+        // room on both sides keeps the composer centred; otherwise only what is there takes room
+        if beside(2.0) >= 520.0 {
+            Some((side, beside(2.0)))
+        } else {
+            (beside(shown as f32) >= 480.0).then(|| (side, beside(shown as f32)))
+        }
+    }
+
     fn composer_block(&self) -> El<'_> {
+        responsive(move |size| self.composer_area(size.width)).height(Length::Shrink).into()
+    }
+
+    /// The composer, with the list of changes to its left and the task list to its right.
+    fn composer_area<'a>(&'a self, width: f32) -> El<'a> {
         let listing = !self.slash_items().is_empty();
         let editor = text_editor(&self.composer)
             .id(COMPOSER)
@@ -1859,14 +1903,43 @@ impl App {
         let lift = self.anims.get("lift").clamp(0.0, 1.0);
         let fill_col = theme::lerp(theme::pick(hex(0x252529), theme::PANEL_CARD), theme::pick(hex(0x2B2B30), hex(0x222222)), lift);
         let card = card.style(theme::tinted(fill_col, alpha(Color::WHITE, 0.07 + 0.07 * lift), 20.0));
-        let mut stacked: Column<'_, Msg> = column![].spacing(8).max_width(COMPOSER_W);
-        if let Some(t) = self.todo_card() {
-            stacked = stacked.push(t);
+        let beside = self.side_layout(width);
+        let docked = self.docked_rewind();
+        // one wrapper for whatever sits above the card, so the card keeps its place and its focus
+        let mut above: Column<'_, Msg> = column![];
+        let under = Padding { bottom: 8.0, ..Padding::ZERO };
+        if beside.is_none() {
+            if let Some(bar) = docked.and_then(|t| self.rewind_bar(t, false)) {
+                above = above.push(container(bar).padding(under));
+            }
+            if let Some(t) = self.todo_card() {
+                above = above.push(container(t).padding(under));
+            }
         }
         if let Some(c) = &self.pending {
-            stacked = stacked.push(self.approval_dock(c));
+            above = above.push(container(self.approval_dock(c)).padding(under));
         }
-        container(stacked.push(card))
+        let middle = column![above, card].max_width(COMPOSER_W);
+        // always the same three places, so the composer keeps its focus when a panel comes or goes
+        let (side, composer) = beside.unwrap_or((0.0, (width - 48.0).min(COMPOSER_W)));
+        let left: Option<El<'a>> = beside.and(docked).and_then(|t| self.rewind_bar(t, true));
+        let right = beside.and_then(|_| self.todo_card());
+        // an empty place is still held when there's room for both, which keeps the composer centred
+        let both = beside.is_some() && width - 48.0 - composer >= 2.0 * (side + 10.0);
+        let slot = |panel: Option<El<'a>>, pad: Padding| -> El<'a> {
+            match panel {
+                Some(p) => container(p).width(Length::Fixed(side + 10.0)).padding(pad).into(),
+                None if both => gap(side + 10.0, 0.0),
+                None => gap(0.0, 0.0),
+            }
+        };
+        let all = row![
+            slot(left, Padding { right: 10.0, ..Padding::ZERO }),
+            container(middle).width(Length::Fixed(composer)),
+            slot(right, Padding { left: 10.0, ..Padding::ZERO })
+        ]
+        .align_y(Alignment::End);
+        container(all)
             .padding(Padding { top: 10.0 - 5.0 * lift, bottom: 10.0 + 5.0 * lift, left: 24.0, right: 24.0 })
             .center_x(Length::Fill)
             .into()

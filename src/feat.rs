@@ -170,8 +170,13 @@ impl App {
         Some(col.into())
     }
 
-    /// The bar under a request that changed files.
-    pub(crate) fn rewind_bar<'a>(&'a self, turn: i64) -> Option<El<'a>> {
+    /// The latest request that changed files: its bar sits beside the composer.
+    pub(crate) fn docked_rewind(&self) -> Option<i64> {
+        self.feat.rewinds.iter().rev().find(|(_, t)| !t.net().is_empty()).map(|(turn, _)| *turn)
+    }
+
+    /// What a request changed, with the button to undo it. `narrow` puts the button underneath.
+    pub(crate) fn rewind_bar<'a>(&'a self, turn: i64, narrow: bool) -> Option<El<'a>> {
         let t = self.feat.rewinds.get(&turn)?;
         let files = t.net();
         if files.is_empty() {
@@ -201,11 +206,17 @@ impl App {
             Look::tonal().p(pad(6.0, 13.0)),
             TEXT,
         );
+        let head = row![icon("file", 15.0, MUTED), info].spacing(11).align_y(Alignment::Center);
+        let body: El<'a> = if narrow {
+            column![head, button].spacing(9).into()
+        } else {
+            row![head, button].spacing(11).align_y(Alignment::Center).into()
+        };
         Some(
-            container(row![icon("file", 15.0, TEAL), info, button].spacing(11).align_y(Alignment::Center))
-                .padding(pad(9.0, 14.0))
+            container(body)
+                .padding(pad(10.0, 14.0))
                 .max_width(720)
-                .style(theme::tinted(alpha(TEAL, 0.05), alpha(TEAL, 0.18), 14.0))
+                .style(theme::card_plain(theme::pick(hex(0x202024), theme::PANEL_CARD), 18.0))
                 .into(),
         )
     }

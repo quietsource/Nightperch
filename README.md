@@ -17,6 +17,16 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Windows** – the installer. The builds are not code-signed, so Windows SmartScreen may warn you the first time.
 - **Android** – the APK (Android 11 or later, 64-bit ARM). See [mobile/](mobile/README.md).
 
+## New in 0.6.3
+- **Out of the way** – the undo bar for changed files sits to the left of the message box and the task list to its
+  right. Narrow windows stack them above it.
+- **Prompt cache readout** – no more "0% reused" between tool calls when the cache was in fact used.
+- Tool rows show their line counts once.
+- **Android voice** – it is clear when the microphone is listening, the overlay's colors move with your voice and
+  with the reply, and speaking in the app chat sends when you stop.
+- **Android overlay** – answers without thinking first, keeps replies short, has the model loading as it opens,
+  and starts the model again if it stops responding.
+
 ## New in 0.6.2
 - **Compare** – put any two Hugging Face models side by side without downloading them: benchmarks, real coding
   results, and what llama.cpp and Nightperch Engine would each do with them on this PC at a context you choose.

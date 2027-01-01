@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 const ROUNDS: usize = 10;
+/// How long the phone's model may say nothing at all, reading included, before it is taken to be stuck.
+const STALLED: std::time::Duration = std::time::Duration::from_secs(150);
 
 pub async fn engine(s: &Settings) -> Result<llm::Engine, String> {
     if s.provider.is_empty() {
@@ -128,10 +130,15 @@ impl Drop for Busy {
 /// first question does not wait for either.
 pub async fn warm(core: Arc<Core>) {
     let s = core.store.settings();
-    if !s.provider.is_empty() || s.local_model.is_empty() || crate::local::loaded().is_some() {
+    if !s.provider.is_empty() || s.local_model.is_empty() {
         return;
     }
+    let loaded = crate::local::loaded().is_some();
     let Ok(engine) = engine(&s).await else { return };
+    // already loaded and read: nothing to do beyond having checked it answers
+    if loaded {
+        return;
+    }
     let msgs = vec![
         ChatMsg { role: "system".into(), content: system(&core.store, &s, true, &[]) },
         ChatMsg { role: "user".into(), content: "Hello".into() },
@@ -149,22 +156,30 @@ pub async fn warm(core: Arc<Core>) {
     }
 }
 
-pub async fn turn(core: Arc<Core>, conv: String) {
-    match run(&core, &conv, false).await {
+/// `quick`: asked over another app, where a short answer soon is worth more than a long one later.
+pub async fn turn(core: Arc<Core>, conv: String, quick: bool) {
+    match run(&core, &conv, false, quick).await {
         Ok(text) => emit(Event::Done { conv, text }),
         Err(error) => emit(Event::Failed { conv, error }),
     }
 }
 
 /// `unattended`: nobody is there to say yes, so anything that needs it is not done.
-async fn run(core: &Arc<Core>, conv: &str, unattended: bool) -> Result<String, String> {
+async fn run(core: &Arc<Core>, conv: &str, unattended: bool, quick: bool) -> Result<String, String> {
     let store = &core.store;
     let s = store.settings();
     if s.provider.is_empty() && crate::local::loaded().as_deref() != Some(&s.local_model) {
         emit(Event::Status { conv: conv.into(), text: "Loading the model…".into() });
     }
     let _busy = Busy::new();
-    let engine = engine(&s).await?;
+    let mut engine = engine(&s).await?;
+    if quick {
+        if let llm::Engine::Remote(r) = &mut engine {
+            r.effort = "off".into();
+        }
+    }
+    // the phone's model is started again once if it stops answering before saying anything
+    let mut restarted = false;
     let servers = store.list("mcp", None);
     let mut extra = vec![];
     for server in &servers {
@@ -192,6 +207,9 @@ async fn run(core: &Arc<Core>, conv: &str, unattended: bool) -> Result<String, S
         msgs.extend(history(&messages, window.saturating_sub(1800) * 2));
         if let Some(m) = msgs.iter_mut().rev().find(|m| m.role == "user") {
             m.content.push_str(&now(store, &s, question.as_deref().unwrap_or_default()));
+            if quick {
+                m.content.push_str("\n(Answer in a sentence or two unless asked for more.)");
+            }
             if unattended {
                 m.content.push_str("\n(This is a scheduled check you set up earlier. Do it now, looking up what you need, and report briefly. Do not schedule anything.)");
             }
@@ -206,13 +224,16 @@ async fn run(core: &Arc<Core>, conv: &str, unattended: bool) -> Result<String, S
                 }
             }
         }
-        let mut sampling = json!({"temperature": 0.6, "max_tokens": 2048});
+        let mut sampling = json!({"temperature": 0.6, "max_tokens": if quick { 640 } else { 2048 }});
         // other services reject fields they do not know; the server on this phone takes this one
         // it thinks about the question once; with the results in, it goes straight on, and may
         // still call more tools
         if s.provider.is_empty() {
-            let think = s.reasoning && (round == 0 || rethink);
+            let think = s.reasoning && !quick && (round == 0 || rethink);
             sampling["chat_template_kwargs"] = json!({"enable_thinking": think});
+            if quick {
+                llm::apply_reasoning(&mut sampling, "off");
+            }
         }
         if native && !wrap_up {
             sampling["tools"] = tools::schemas(&s, &extra);
@@ -221,7 +242,20 @@ async fn run(core: &Arc<Core>, conv: &str, unattended: bool) -> Result<String, S
         let (mut text, mut think) = (String::new(), String::new());
         let mut refused = false;
         let mut speed = None;
-        while let Some(ev) = stream.next().await {
+        let mut stuck = None;
+        loop {
+            let ev = if s.provider.is_empty() {
+                match tokio::time::timeout(STALLED, stream.next()).await {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        stuck = Some("the model stopped responding".to_string());
+                        break;
+                    }
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(ev) = ev else { break };
             match ev {
                 LlmEvent::Token(t) => {
                     text.push_str(&t);
@@ -236,6 +270,10 @@ async fn run(core: &Arc<Core>, conv: &str, unattended: bool) -> Result<String, S
                     refused = true;
                     break;
                 }
+                LlmEvent::Error(e) if s.provider.is_empty() && text.is_empty() && think.is_empty() => {
+                    stuck = Some(e);
+                    break;
+                }
                 LlmEvent::Error(e) => return Err(e),
                 LlmEvent::Speed(s) => speed = Some(f64::from(s)),
                 LlmEvent::Done => break,
@@ -245,6 +283,23 @@ async fn run(core: &Arc<Core>, conv: &str, unattended: bool) -> Result<String, S
         if refused {
             native = false;
             continue;
+        }
+        if text.trim().is_empty() && think.is_empty() && s.provider.is_empty() {
+            let why = stuck.take().unwrap_or_else(|| "the model returned nothing".into());
+            log::warn!("reply failed: {why}");
+            if restarted || round + 1 == ROUNDS {
+                return Err(why);
+            }
+            restarted = true;
+            drop(stream);
+            crate::local::stop();
+            emit(Event::Status { conv: conv.into(), text: "The model stalled. Loading it again…".into() });
+            engine = self::engine(&s).await?;
+            emit(Event::Status { conv: conv.into(), text: String::new() });
+            continue;
+        }
+        if let Some(why) = stuck {
+            return Err(why);
         }
         if text.trim().is_empty() && think.is_empty() {
             return Err("the model returned nothing".into());
@@ -400,7 +455,7 @@ pub async fn run_due(core: Arc<Core>) {
         let settings = core.store.settings();
         let conv = core.store.new_conv(job.ws_id.as_deref().unwrap_or(&settings.workspace));
         core.store.add(&conv, "user", &job.prompt);
-        let (title, text) = match run(&core, &conv, true).await {
+        let (title, text) = match run(&core, &conv, true, false).await {
             Ok(t) => (job.prompt.clone(), t),
             Err(e) => (format!("{} did not run", job.prompt), e),
         };

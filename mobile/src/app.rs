@@ -159,6 +159,13 @@ pub enum Msg {
     SaveToken,
 }
 
+/// What is shown while they speak.
+struct Hearing {
+    ready: bool,
+    level: f32,
+    words: String,
+}
+
 pub struct App {
     screen: Screen,
     drawer: bool,
@@ -180,6 +187,8 @@ pub struct App {
     repo: (String, Vec<(String, Vec<(String, u64, String)>)>),
     insets: iced_android::Insets,
     busy: bool,
+    /// the microphone is open in the chat
+    hearing: Option<Hearing>,
     picking: bool,
     unfolded: HashSet<usize>,
     /// whether they opened or closed the reasoning of the reply being written; until they do, it
@@ -333,6 +342,7 @@ impl App {
             thinking_md: markdown::Content::new(),
             status: String::new(),
             note: String::new(),
+            hearing: None,
             approval: None,
             attached: vec![],
             files: vec![],
@@ -942,10 +952,25 @@ impl App {
                         }
                         let _ = std::fs::remove_file(s("path"));
                     }
+                    "listening" => {
+                        self.hearing = data["on"].as_bool().unwrap_or(false).then(|| Hearing {
+                            ready: data["ready"].as_bool().unwrap_or(false),
+                            level: data["level"].as_f64().unwrap_or(0.0) as f32,
+                            words: s("text"),
+                        });
+                    }
                     "heard" => {
                         let words = s("text");
                         if data["send"].as_bool().unwrap_or(false) {
-                            return self.send(words);
+                            // sent as if typed, with whatever was already in the box; while a reply
+                            // is still being written it waits there instead
+                            let all = format!("{} {words}", self.composer.text().trim()).trim().to_string();
+                            if self.busy {
+                                self.compose(&all);
+                                return Task::none();
+                            }
+                            self.compose("");
+                            return self.send(all);
                         }
                         let now = format!("{} {words}", self.composer.text().trim()).trim().to_string();
                         self.compose(&now);
@@ -1288,6 +1313,25 @@ impl App {
                     selection: hex(0x505050),
                 }
             });
+        if let Some(h) = &self.hearing {
+            let size = 12.0 + 14.0 * h.level;
+            let dot = container(space()).width(size).height(size).style(|_| container::Style {
+                background: Some(Background::Color(PRIMARY)),
+                border: Border { radius: 99.0.into(), ..Default::default() },
+                ..Default::default()
+            });
+            let what = if h.ready { "Listening, speak now" } else { "Starting the microphone…" };
+            let mut said = column![label(what, 15.0, TEXT)].spacing(3).width(Length::Fill);
+            if !h.words.is_empty() {
+                said = said.push(label(h.words.clone(), 13.0, FAINT));
+            }
+            bottom = bottom.push(card(
+                row![container(dot).center_x(28).center_y(28), said, chip("Cancel", Msg::Java("stop_listening"))]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            ));
+        }
+        let mic = if self.hearing.is_some() { Msg::Java("stop_listening") } else { Msg::Java("listen") };
         let go = if self.busy { tool("stop", Msg::Stop) } else { tool("send", Msg::Send) };
         bottom = bottom.push(row![input, go].spacing(4).align_y(Alignment::End));
         bottom = bottom.push(
@@ -1296,7 +1340,7 @@ impl App {
                 chip("Image", Msg::Java("pick_picture")),
                 chip("File", Msg::Java("pick_document")),
                 space().width(Length::Fill),
-                tool("mic", Msg::Java("listen")),
+                tool("mic", mic),
                 tool("globe", Msg::Java("voice_mode")),
             ]
             .spacing(6)

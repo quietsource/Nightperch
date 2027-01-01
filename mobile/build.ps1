@@ -71,7 +71,7 @@ if (-not (Test-Path $key)) {
   Invoke-Step 'keytool' "$java\keytool.exe" @('-genkeypair', '-keystore', $key, '-alias', 'nightperch', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '10000', '-dname', 'CN=quietsource', '-storepass:file', $pass, '-keypass:file', $pass)
 }
 $suffix = if ($abi -eq 'arm64-v8a') { '' } else { "-$abi" }
-$out = "$root\dist\Nightperch-Mobile-0.6.2$suffix.apk"
+$out = "$root\dist\Nightperch-Mobile-0.6.3$suffix.apk"
 Invoke-Step 'sign' "$java\java.exe" @('-jar', "$bt\lib\apksigner.jar", 'sign', '--ks', $key, '--ks-key-alias', 'nightperch', '--ks-pass', "file:$pass", '--out', $out, "$work\aligned.apk")
 Invoke-Step 'verify' "$java\java.exe" @('-jar', "$bt\lib\apksigner.jar", 'verify', $out)
 "Built $out ($([Math]::Round((Get-Item $out).Length / 1MB, 1)) MB)"

@@ -48,6 +48,9 @@ public class MainActivity extends IcedActivity {
     @Override
     protected void onStop() {
         Bridge.visible = false;
+        // nothing should be heard, and sent, once the app is put away
+        Voice.stopListening();
+        Bridge.send("type", "listening", "on", false);
         super.onStop();
     }
 
@@ -114,18 +117,52 @@ public class MainActivity extends IcedActivity {
                         requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 3);
                         break;
                     }
-                    Bridge.send("type", "note", "text", "Listening…");
+                    Bridge.send("type", "note", "text", "");
+                    Bridge.send("type", "listening", "on", true, "ready", false);
                     Voice.listen(this, new Voice.Heard() {
+                        private String so = "";
+                        private long told;
+                        private boolean open;
+
+                        private void tell(float loud) {
+                            Bridge.send("type", "listening", "on", true, "ready", open, "level", loud, "text", so);
+                        }
+
+                        @Override
+                        public void ready() {
+                            open = true;
+                            getWindow().getDecorView().performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM);
+                            tell(0f);
+                        }
+
+                        @Override
+                        public void level(float loud) {
+                            // enough to look alive without redrawing for every sample
+                            long now = android.os.SystemClock.uptimeMillis();
+                            if (now - told < 80) return;
+                            told = now;
+                            tell(loud);
+                        }
+
                         public void words(String text, boolean last) {
-                            if (!last) return;
-                            Bridge.send("type", "note", "text", "");
-                            Bridge.send("type", "heard", "text", text, "send", false);
+                            so = text;
+                            if (!last) {
+                                tell(.4f);
+                                return;
+                            }
+                            Bridge.send("type", "listening", "on", false);
+                            if (!text.isEmpty()) Bridge.send("type", "heard", "text", text, "send", true);
                         }
 
                         public void failed(String why) {
+                            Bridge.send("type", "listening", "on", false);
                             Bridge.send("type", "note", "text", why);
                         }
                     });
+                    break;
+                case "stop_listening":
+                    Voice.stopListening();
+                    Bridge.send("type", "listening", "on", false);
                     break;
                 case "request_permissions":
                     requestPermissions(new String[]{

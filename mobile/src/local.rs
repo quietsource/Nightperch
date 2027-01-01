@@ -76,13 +76,26 @@ pub async fn ensure(model: &str, context: u32, threads: u32, share: Option<&str>
         return Err(format!("{model} is not on this phone any more"));
     }
     let want = format!("{model}|{context}|{threads}|{}", share.unwrap_or(""));
-    let running = {
+    let mut running = {
         let mut s = SERVER.lock().unwrap_or_else(|p| p.into_inner());
         match s.as_mut() {
             Some(r) => (r.started_as == want && r.child.try_wait().ok().flatten().is_none()).then_some(r.port),
             _ => None,
         }
     };
+    // Android freezes and reaps processes in the background: one that is still listed but no
+    // longer answers would leave the question waiting for ever
+    if let Some(port) = running {
+        let answers = crate::llm::http()
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success() || r.status().as_u16() == 503);
+        if !answers {
+            running = None;
+        }
+    }
     if let Some(port) = running {
         return Ok(port);
     }

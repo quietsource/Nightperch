@@ -785,7 +785,9 @@ impl App {
                 }
                 LlmEvent::Prefill(d, t, c) => {
                     self.prefill = Some((d, t, c));
-                    if self.cache_last.is_none() && t > 0 {
+                    // an early report can say 0 before the cached prefix has been picked up, so
+                    // only a count above that is shown; the final usage settles it either way
+                    if t > 0 && c > 0 {
                         self.cache_last = Some((t, c));
                     }
                 }

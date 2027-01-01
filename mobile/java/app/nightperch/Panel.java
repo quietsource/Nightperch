@@ -51,7 +51,7 @@ final class Panel extends FrameLayout implements Bridge.Listener {
     private android.animation.ObjectAnimator beat;
     private String conv = "", waitingFor = null, screen = "", shot = "", picture = "", answer = "";
     private ImageView action;
-    private boolean screenOff, replying, listening;
+    private boolean screenOff, replying, listening, speaking;
     private long approval;
     private boolean talking;
     boolean useScreen = true;
@@ -252,7 +252,7 @@ final class Panel extends FrameLayout implements Bridge.Listener {
         pill.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
         // one button: stop, send, or the microphone
         action = icon(c, R.drawable.ic_mic, "Speak", 0, () -> {
-            if (replying || talking) stop();
+            if (replying || talking || listening || speaking) stop();
             else if (input.getText().toString().trim().isEmpty()) hear();
             else sendTyped();
         });
@@ -283,11 +283,21 @@ final class Panel extends FrameLayout implements Bridge.Listener {
     }
 
     private void button() {
-        boolean stop = replying || talking;
+        boolean stop = replying || talking || speaking;
         boolean empty = input.getText().toString().trim().isEmpty();
-        action.setImageResource(stop ? R.drawable.ic_stop : empty ? R.drawable.ic_mic : R.drawable.ic_send);
-        action.setContentDescription(stop ? "Stop" : empty ? "Speak" : "Send");
-        glow.state(listening ? Glow.LISTENING : replying ? Glow.THINKING : Glow.IDLE);
+        // while the microphone is open the button is a white disc that swells with the voice
+        action.setImageResource(listening ? R.drawable.ic_mic : stop ? R.drawable.ic_stop : empty ? R.drawable.ic_mic : R.drawable.ic_send);
+        action.setContentDescription(listening ? "Listening, press to cancel" : stop ? "Stop" : empty ? "Speak" : "Send");
+        action.setBackground(listening ? round(Color.WHITE, dp(99)) : null);
+        action.setImageTintList(listening ? android.content.res.ColorStateList.valueOf(Color.BLACK) : null);
+        if (!listening) {
+            action.setScaleX(1f);
+            action.setScaleY(1f);
+        }
+        input.setHint(listening ? "Listening…" : "Ask anything");
+        status.setTextSize(listening ? 15 : 12);
+        status.setTextColor(listening ? Color.WHITE : MUTED);
+        glow.state(listening ? Glow.LISTENING : speaking ? Glow.SPEAKING : replying ? Glow.THINKING : Glow.IDLE);
     }
 
     private void note(String s) {
@@ -297,7 +307,7 @@ final class Panel extends FrameLayout implements Bridge.Listener {
 
     private void stop() {
         if (replying && !conv.isEmpty()) Bridge.send("type", "stop", "conv", conv);
-        replying = listening = talking = false;
+        replying = listening = talking = speaking = false;
         thoughtDone();
         Voice.stopListening();
         Voice.hush();
@@ -399,7 +409,9 @@ final class Panel extends FrameLayout implements Bridge.Listener {
         answer = "";
         picture = "";
         screenOff = false;
-        replying = listening = talking = false;
+        replying = listening = talking = speaking = false;
+        // have the model loading while the question is still being asked
+        Bridge.send("type", "warm");
         live.setLength(0);
         thoughtDone();
         talk.removeAllViews();
@@ -458,13 +470,35 @@ final class Panel extends FrameLayout implements Bridge.Listener {
 
     private void hear() {
         listening = true;
-        note("Listening…");
+        speaking = false;
+        note("Starting the microphone…");
         button();
         Voice.listen(getContext(), new Voice.Heard() {
+            @Override
+            public void ready() {
+                if (!listening) return;
+                note("Listening, speak now");
+                performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM);
+            }
+
+            @Override
+            public void level(float loud) {
+                if (!listening) return;
+                glow.level(loud);
+                action.setScaleX(1f + .18f * loud);
+                action.setScaleY(1f + .18f * loud);
+            }
+
+            @Override
+            public void ended() {
+                if (listening) note("Got it…");
+            }
+
             public void words(String text, boolean last) {
                 input.setText(text);
                 if (last) {
                     listening = false;
+                    note("");
                     button();
                     if (!text.isEmpty()) sendTyped();
                 }
@@ -480,6 +514,11 @@ final class Panel extends FrameLayout implements Bridge.Listener {
 
     private void sendTyped() {
         String s = input.getText().toString().trim();
+        if (listening) {
+            listening = false;
+            Voice.stopListening();
+            note("");
+        }
         if (!s.isEmpty() && !replying) ask(s, useScreen && !screenOff);
     }
 
@@ -509,8 +548,10 @@ final class Panel extends FrameLayout implements Bridge.Listener {
         replying = true;
         waitingFor = "";
         boolean see = withScreen && useScreen && picture.isEmpty();
+        // reading a picture is slow on a phone: the screenshot goes only when the screen has little text
+        boolean look = see && screen.length() < 200;
         Bridge.send("type", "ask", "conv", conv, "text", words,
-                "context", see ? screen : "", "image", !picture.isEmpty() ? picture : see ? shot : "");
+                "context", see ? screen : "", "image", !picture.isEmpty() ? picture : look ? shot : "");
         picture = "";
         screenOff = true; // the screen goes with one question, unless it is shared again
         showAttached();
@@ -622,7 +663,7 @@ final class Panel extends FrameLayout implements Bridge.Listener {
                 reply.setText(bold(answer));
                 offer();
                 down();
-                if (talking) Voice.speak(getContext(), answer, () -> {
+                if (talking) readOut(() -> {
                     if (talking) hear();
                 });
                 break;
@@ -635,6 +676,26 @@ final class Panel extends FrameLayout implements Bridge.Listener {
                 break;
             default:
         }
+    }
+
+    /** Read the reply aloud, with the colors moving to it. */
+    private void readOut(Runnable after) {
+        Voice.speak(getContext(), answer, () -> {
+            speaking = false;
+            button();
+            if (after != null) after.run();
+        }, new Voice.Speaking() {
+            @Override
+            public void started() {
+                speaking = true;
+                button();
+            }
+
+            @Override
+            public void word() {
+                glow.pulse();
+            }
+        });
     }
 
     /** Markdown's bold as bold, without its stars. */
@@ -668,7 +729,7 @@ final class Panel extends FrameLayout implements Bridge.Listener {
         }));
         Runnable replace = host.replace(answer);
         if (replace != null) actions.addView(chip(getContext(), "Replace", replace));
-        actions.addView(chip(getContext(), "Read aloud", () -> Voice.speak(getContext(), answer, null)));
+        actions.addView(chip(getContext(), "Read aloud", () -> readOut(null)));
         actions.addView(chip(getContext(), "Open app", () -> host.openApp(conv)));
         actions.setVisibility(VISIBLE);
     }
