@@ -142,6 +142,7 @@ impl App {
             }
             Msg::EngAll(b) => self.eng_all = b,
             Msg::EngTab(b) => {
+                self.cmp.open = false;
                 self.eng_tab = b;
                 if b {
                     self.screen = Screen::Models;

@@ -36,6 +36,18 @@ pub(super) fn arrange(app: &mut App) -> Vec<Task<Msg>> {
                 tasks.push(Task::done(Msg::Og(Og::Page(p, 0))));
             }
         }
+        // "compare", or "compare:first,second" to fetch a comparison straight away
+        if screen.eq_ignore_ascii_case("compare") {
+            use crate::ui_compare::CompareMsg;
+            app.screen = Screen::Models;
+            app.cmp.open = true;
+            app.anims.snap("enter", 1.0, 1.0);
+            if let Some((a, b)) = page.split_once(',') {
+                let (b, ctx) = b.split_once(',').unwrap_or((b, "3"));
+                (app.cmp.a, app.cmp.b, app.cmp.ctx) = (a.into(), b.into(), ctx.parse().unwrap_or(3));
+                tasks.push(Task::done(Msg::Compare(CompareMsg::Run)));
+            }
+        }
         if s == "installed" {
             app.screen = Screen::Models;
             app.installed_tab = true;

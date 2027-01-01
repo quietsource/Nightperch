@@ -218,6 +218,7 @@ pub enum Msg {
     DlCancel(String),
     DeleteModel(PathBuf),
     ModelsTab(bool),
+    Compare(crate::ui_compare::CompareMsg),
     HfClose,
     // memory
     /// the Memory screen: what it knows, or searching past chats
@@ -606,6 +607,7 @@ pub struct App {
     /// engine downloads the app has already tried to take over
     pub eng_taken: HashSet<String>,
     pub eng_tab: bool,
+    pub cmp: crate::ui_compare::State,
     pub eng_installed: bool,
     pub eng_idle_since: Instant,
     pub eng_polling: bool,

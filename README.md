@@ -17,6 +17,10 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Windows** – the installer. The builds are not code-signed, so Windows SmartScreen may warn you the first time.
 - **Android** – the APK (Android 11 or later, 64-bit ARM). See [mobile/](mobile/README.md).
 
+## New in 0.6.2
+- **Compare** – put any two Hugging Face models side by side without downloading them: benchmarks, real coding
+  results, and what llama.cpp and Nightperch Engine would each do with them on this PC at a context you choose.
+
 ## New in 0.6.0
 - **Studio** – make images, audio, video and 3D on this PC, with their own model library and one gallery. Engines
   and missing model files are fetched the first time they are needed, shown in Downloads, and repaired if they

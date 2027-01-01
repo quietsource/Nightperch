@@ -536,6 +536,7 @@ impl App {
                 self.want_scan = true;
                 self.installed_tab = true;
                 self.eng_tab = false;
+                self.cmp.open = false;
                 self.go(Screen::Models);
                 self.anims.snap("sheet", 0.0, 1.0);
             }
@@ -909,7 +910,9 @@ impl App {
                 self.session_allow.clear();
                 self.set_perms(p);
             }
+            Msg::Compare(m) => return self.compare_msg(m),
             Msg::ModelsTab(b) => {
+                self.cmp.open = false;
                 self.eng_tab = false;
                 self.installed_tab = b;
                 if b {

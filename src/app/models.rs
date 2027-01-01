@@ -63,6 +63,8 @@ impl App {
             // thinking out loud takes too long to hold a conversation
             _ if self.talk.on && off => return "off".into(),
             "off" if off => return "off".into(),
+            l if levels.iter().any(|x| x == l) => return l.into(),
+            "xhigh" => levels.last(),
             "low" => levels.first(),
             "medium" => levels.get(levels.len() / 2),
             "high" => levels.last(),
@@ -75,11 +77,19 @@ impl App {
     pub fn reasoning_choices(&self) -> Vec<(&'static str, &'static str)> {
         const ALL: [(&str, &str); 5] =
             [("auto", "Auto"), ("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")];
+        const UP_TO_XHIGH: [(&str, &str); 5] =
+            [("auto", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high")];
         match &self.settings.active_remote {
             Some((e, id)) if e == crate::engine::ENGINE_ID => {
+                if self.local_file(id).is_some_and(|f| llm::has_xhigh(&f)) {
+                    return UP_TO_XHIGH.to_vec();
+                }
                 let (levels, off) = self.engine_levels(id);
                 if levels.is_empty() {
                     return vec![];
+                }
+                if levels.iter().any(|l| l == "xhigh") {
+                    return UP_TO_XHIGH.to_vec();
                 }
                 let mut v = vec![("auto", "Auto")];
                 if off {
@@ -94,7 +104,9 @@ impl App {
             }
             Some(_) => ALL.to_vec(),
             None => {
-                if self
+                if self.settings.active_model.as_deref().is_some_and(llm::has_xhigh) {
+                    UP_TO_XHIGH.to_vec()
+                } else if self
                     .settings
                     .active_model
                     .as_deref()
@@ -114,7 +126,7 @@ impl App {
         if let Some((k, _)) = choices.iter().find(|(k, _)| *k == want) {
             return k;
         }
-        if matches!(want, "low" | "medium" | "high") && choices.iter().any(|(k, _)| *k == "high") {
+        if matches!(want, "low" | "medium" | "high" | "xhigh") && choices.iter().any(|(k, _)| *k == "high") {
             return "high";
         }
         "auto"

@@ -318,12 +318,14 @@ impl App {
             }
             Screen::Models => {
                 let mut pages = vec![
-                    ("cpu", "Library", !self.eng_tab && self.installed_tab, Msg::ModelsTab(true)),
-                    ("search", "Discover", !self.eng_tab && !self.installed_tab, Msg::ModelsTab(false)),
+                    ("cpu", "Library", !self.cmp.open && !self.eng_tab && self.installed_tab, Msg::ModelsTab(true)),
+                    ("search", "Discover", !self.cmp.open && !self.eng_tab && !self.installed_tab, Msg::ModelsTab(false)),
                 ];
                 if self.eng_installed {
-                    pages.push(("bolt", "For this PC", self.eng_tab, Msg::EngTab(true)));
+                    pages.push(("bolt", "For this PC", !self.cmp.open && self.eng_tab, Msg::EngTab(true)));
                 }
+                let compare = Msg::Compare(crate::ui_compare::CompareMsg::Open);
+                pages.push(("layers", "Compare", self.cmp.open, compare));
                 one("Models", pages)
             }
             Screen::Connect => one(

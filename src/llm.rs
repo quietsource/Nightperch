@@ -260,8 +260,25 @@ static TEMPLATES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap
 
 /// Read a model file's chat template for `supports_reasoning`. Touches the disk: call it off the UI thread.
 pub fn learn_template(model_path: &str) {
-    let thinks = crate::gguf::chat_template(std::path::Path::new(model_path)).map(|t| template_thinks(&t));
+    let template = crate::gguf::chat_template(std::path::Path::new(model_path));
+    if template.as_deref().is_some_and(template_has_xhigh) {
+        XHIGH.lock().unwrap().insert(model_path.to_string());
+    }
+    let thinks = template.map(|t| template_thinks(&t));
     TEMPLATES.lock().unwrap().insert(model_path.to_string(), thinks);
+}
+
+/// Local models whose own levels run up to extra high.
+static XHIGH: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn template_has_xhigh(t: &str) -> bool {
+    t.contains("reasoning_effort") && t.contains("xhigh")
+}
+
+/// Does this model's template take low, medium, high and xhigh? Muse Glimmer's does, and it has no "off".
+pub fn has_xhigh(model_path: &str) -> bool {
+    XHIGH.lock().unwrap().contains(model_path)
 }
 
 /// Can this local model think? Read from its chat template; the name is the fallback.
@@ -315,7 +332,7 @@ pub fn apply_reasoning(body: &mut Value, level: &str) {
             body["chat_template_kwargs"] = json!({"enable_thinking": false, "thinking": false});
             body["thinking_budget_tokens"] = json!(0);
         }
-        "low" | "medium" | "high" => {
+        "low" | "medium" | "high" | "xhigh" => {
             body["chat_template_kwargs"] =
                 json!({"enable_thinking": true, "thinking": true, "reasoning_effort": level});
             body["reasoning_effort"] = json!(level);
@@ -735,5 +752,14 @@ pub async fn complete_engine(e: Engine, mut msgs: Vec<ChatMsg>, max_tokens: u32)
                 Ok(text)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    #[test]
+    fn a_template_with_extra_high_is_recognised() {
+        assert!(super::template_has_xhigh("reasoning_effort ... {'low': 8, 'xhigh': 512}"));
+        assert!(!super::template_has_xhigh("reasoning_effort: low, high"));
     }
 }

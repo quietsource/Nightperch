@@ -185,7 +185,7 @@ impl App {
     fn main_action<'a>(&self, key: &str, ic: &'static str, label: &str, msg: Option<Msg>) -> El<'a> {
         self.btn(key, Some(ic), label, msg, Look::primary().p(pad(9.0, 18.0)), ON_PRIMARY)
     }
-    fn search_bar<'a>(
+    pub(crate) fn search_bar<'a>(
         &self,
         ph: &str,
         v: &str,
@@ -278,6 +278,10 @@ impl App {
 
     // ------------------------------------------------------------------ models
     pub fn models(&self) -> El<'_> {
+        if self.cmp.open {
+            let about = "Two models side by side, and what this PC would do with each.";
+            return page("Compare", about, space().into(), self.compare_view());
+        }
         let library = !self.eng_tab && self.installed_tab;
         let (title, about) = if self.eng_tab {
             ("For this PC", "Nightperch Engine's models, sized for your hardware.")

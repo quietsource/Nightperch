@@ -95,6 +95,7 @@ impl App {
             eng_loaded: None,
             eng_taken: HashSet::new(),
             eng_tab: false,
+            cmp: Default::default(),
             eng_installed: false,
             eng_idle_since: Instant::now(),
             eng_polling: false,
