@@ -172,7 +172,7 @@ pub async fn install_latest(
 ) -> Result<RuntimeInfo, String> {
     on_status("Checking stable-diffusion.cpp releases…".into(), 0.02);
     let client = reqwest::Client::builder()
-        .user_agent("OpenGeneration/0.1")
+        .user_agent("Nightperch")
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;

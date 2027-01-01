@@ -12,7 +12,7 @@ cryoglyph = "0.1"
 iced = { version = "0.14", features = ["tokio", "markdown", "highlighter", "image", "svg", "canvas", "advanced"] }
 iced_selection = { version = "0.5", features = ["markdown"] }
 tokio = { version = "1", features = ["full"] }
-# sounds and music made by Open Generation
+# playing the sounds and music the studios make
 rodio = { version = "0.20", default-features = false, features = ["wav"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures = "0.3"

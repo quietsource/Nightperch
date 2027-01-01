@@ -1,5 +1,4 @@
-//! Open Generation, built in: the studios, their engines and the models they run. It keeps its
-//! data where the standalone app did, so models, results and settings carry straight over.
+//! The studios, their engines and the models they run.
 pub mod apiserver;
 pub mod app;
 mod catalog;
@@ -20,13 +19,13 @@ mod theme;
 mod update;
 pub mod viewers;
 
-/// Engines left running by a run that died. A standalone Open Generation that is still open owns
-/// its engines, so then they are left alone.
+/// Engines left running by a run that died. While the earlier build of the studios is still open it
+/// owns its engines, so then they are left alone.
 pub fn sweep_strays() {
     let mut sys = sysinfo::System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let standalone = sys.processes().values().any(|p| {
-        p.name().to_string_lossy().trim_end_matches(".exe").eq_ignore_ascii_case("opengeneration")
+        p.name().to_string_lossy().trim_end_matches(".exe").eq_ignore_ascii_case(data::OLD_PROCESS)
     });
     if standalone {
         return;
@@ -47,6 +46,6 @@ pub fn sweep_strays() {
 
 /// Whether any model is installed, without creating anything for someone who never used a studio.
 pub fn has_models() -> bool {
-    data::home().join("db").join("opengeneration.db").is_file()
+    data::db_path().is_file()
         && store::Store::open().is_ok_and(|s| !s.list_models(None).is_empty())
 }

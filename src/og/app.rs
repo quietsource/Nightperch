@@ -1,4 +1,4 @@
-//! The studios: Open Generation, living inside Nightperch. Engines are fetched the first time
+//! The studios. Engines are fetched the first time
 //! something needs them and repaired when they break; nothing is downloaded before that.
 use crate::og::apiserver;
 use crate::og::data;
@@ -1566,7 +1566,7 @@ impl App {
             Msg::GalleryExport(item) => {
                 let src = PathBuf::from(&item.file_path);
                 let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("bin").to_string();
-                let suggested = format!("opengeneration-{}.{ext}", item.id);
+                let suggested = format!("nightperch-{}.{ext}", item.id);
                 let kind = item.kind.clone();
                 Task::perform(
                     async move {

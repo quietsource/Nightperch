@@ -1,4 +1,4 @@
-//! Open Generation design language (matching Nightperch): tonal dark surfaces, generous radii, hairline borders.
+//! The studios' design language: tonal dark surfaces, generous radii, hairline borders.
 use iced::{border, Background, Border, Color, Shadow, Theme};
 
 pub const fn hex(v: u32) -> Color {

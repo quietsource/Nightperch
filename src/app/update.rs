@@ -518,8 +518,8 @@ impl App {
                 self.save_settings();
             }
             Msg::ToggleStudio => {
-                self.settings.open_generation = !self.settings.open_generation;
-                crate::studio::set_enabled(self.settings.open_generation);
+                self.settings.studio_tools = !self.settings.studio_tools;
+                crate::studio::set_enabled(self.settings.studio_tools);
                 self.save_settings();
             }
             Msg::ToggleMonitor => {

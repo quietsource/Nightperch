@@ -204,12 +204,12 @@ fn mcp_tools_list() -> Value {
         "tools": [
             {
                 "name": "list_models",
-                "description": "List locally installed models in Open Generation across image, audio, video, and 3D.",
+                "description": "List locally installed models across image, audio, video, and 3D.",
                 "inputSchema": { "type": "object", "properties": { "kind": { "type": "string", "description": "Optional filter: image, speech, music, sfx, video, 3d" } } }
             },
             {
                 "name": "generate_image",
-                "description": "Generate an image locally using Open Generation.",
+                "description": "Generate an image locally.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["prompt"],
@@ -227,7 +227,7 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "generate_audio",
-                "description": "Generate speech, music, or sound effects locally using Open Generation.",
+                "description": "Generate speech, music, or sound effects locally.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["prompt"],
@@ -242,7 +242,7 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "generate_video",
-                "description": "Generate a video locally from a prompt and/or source image using Open Generation.",
+                "description": "Generate a video locally from a prompt and/or source image.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -259,7 +259,7 @@ fn mcp_tools_list() -> Value {
             },
             {
                 "name": "generate_3d",
-                "description": "Generate a 3D mesh (.obj, .glb, .stl) locally from a prompt or source image using Open Generation.",
+                "description": "Generate a 3D mesh (.obj, .glb, .stl) locally from a prompt or source image.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -284,7 +284,7 @@ async fn handle_mcp(body: Value) -> Response<Body> {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "open-generation", "version": env!("CARGO_PKG_VERSION") }
+            "serverInfo": { "name": "nightperch-studio", "version": env!("CARGO_PKG_VERSION") }
         })),
         "notifications/initialized" => Ok(json!({})),
         "tools/list" => Ok(mcp_tools_list()),

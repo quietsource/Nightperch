@@ -1,5 +1,4 @@
-//! The placeholder Open Generation shows while it works, drawn the same here: noise that
-//! sharpens into a picture.
+//! The placeholder shown while something is being made: noise that sharpens into a picture.
 use crate::theme;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry};

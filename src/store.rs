@@ -67,8 +67,9 @@ pub struct Settings {
     /// Nightperch Engine: always leave 3 GB of system RAM free.
     pub ram_buffer: bool,
     pub full_code: bool,
-    /// offer to make pictures, video, 3D models and sound with Open Generation
-    pub open_generation: bool,
+    /// offer the chat the tools that make pictures, video, 3D models and sound
+    #[serde(alias = "open_generation")]
+    pub studio_tools: bool,
     pub monitor: bool,
     /// closing the window leaves the app running in the tray
     pub tray_close: bool,
@@ -118,7 +119,7 @@ impl Default for Settings {
         Settings {
             cfg: Default::default(), model_cfgs: Default::default(),
             system_prompt: "You are Nightperch, a precise, warm and capable local AI assistant. Be direct, think carefully, and prefer concrete answers over filler.".into(),
-            tray_close: true, autostart: 0, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, open_generation: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0, mic: String::new(), speaker: String::new(), voice_setup: false, live_control: true, live_ask: false, voice_off: false, assistant_name: String::new(), name_asked: false, wake_word: true, check_updates: true, api: Default::default(), user_name: String::new(), desk: Default::default(),
+            tray_close: true, autostart: 0, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, studio_tools: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0, mic: String::new(), speaker: String::new(), voice_setup: false, live_control: true, live_ask: false, voice_off: false, assistant_name: String::new(), name_asked: false, wake_word: true, check_updates: true, api: Default::default(), user_name: String::new(), desk: Default::default(),
         }
     }
 }

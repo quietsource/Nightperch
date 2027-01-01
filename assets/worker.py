@@ -1,4 +1,4 @@
-"""Unified Open Generation Python worker (managed inside runtimes/py-env via uv).
+"""Unified studio Python worker (managed inside runtimes/py-env via uv).
 Communicates via JSON lines over stdout. Never modifies global Python.
 
 The model's own metadata decides how it is loaded, and each pipeline is only given the

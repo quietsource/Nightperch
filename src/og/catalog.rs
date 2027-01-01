@@ -17,11 +17,11 @@ fn weights(path: &str) -> bool {
 fn needs_other_code(repo_id: &str) -> Option<&'static str> {
     let r = repo_id.to_lowercase();
     if r.contains("fast-3d") || r.contains("sf3d") || r.contains("spar3d") || r.contains("stable-point-aware") {
-        Some("Stable Fast 3D models need C++ extensions compiled on your PC, which Open Generation can't do")
+        Some("Stable Fast 3D models need C++ extensions compiled on your PC, which Nightperch can't do")
     } else if r.contains("trellis") {
-        Some("TRELLIS models need Microsoft's CUDA extensions, which Open Generation can't build")
+        Some("TRELLIS models need Microsoft's CUDA extensions, which Nightperch can't build")
     } else if r.contains("triposr") || r.contains("instantmesh") {
-        Some("This 3D model needs its own research code, which Open Generation doesn't include")
+        Some("This 3D model needs its own research code, which Nightperch doesn't include")
     } else {
         None
     }
@@ -122,7 +122,7 @@ pub fn plan(repo_id: &str, kind: Kind, siblings: &[HfFile], chosen: Option<&str>
         let root: Vec<HfFile> = siblings.iter().filter(|f| !f.path.contains('/') && useful(&f.path)).cloned().collect();
         if root.iter().any(|f| weights(&f.path)) {
             if siblings.iter().any(|f| !f.path.contains('/') && f.path.ends_with(".py")) {
-                return Err("This model runs its own Python code from the repository, which Open Generation won't execute.".into());
+                return Err("This model runs its own Python code from the repository, which Nightperch won't execute.".into());
             }
             return Ok(Plan { engine: "transformers", files: one_of_each(root) });
         }

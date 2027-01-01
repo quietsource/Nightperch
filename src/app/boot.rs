@@ -9,7 +9,7 @@ impl App {
         store.seal_secrets();
         crate::neural::attach(&store);
         let settings = store.settings();
-        crate::studio::set_enabled(settings.open_generation);
+        crate::studio::set_enabled(settings.studio_tools);
         let mut app = App {
             settings,
             rich: Default::default(),

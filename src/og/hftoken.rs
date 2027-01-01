@@ -42,7 +42,7 @@ pub fn authorize(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
 pub async fn account(token: String) -> Result<String, bool> {
     let r = reqwest::Client::new()
         .get("https://huggingface.co/api/whoami-v2")
-        .header("User-Agent", "OpenGeneration")
+        .header("User-Agent", "Nightperch")
         .bearer_auth(token.trim())
         .timeout(std::time::Duration::from_secs(20))
         .send()

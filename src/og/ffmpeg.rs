@@ -35,7 +35,7 @@ pub async fn ensure(cancel: Arc<AtomicBool>, on: impl FnMut(u64, u64)) -> Result
     let fail = |e: String| format!("Couldn't get the video tool (ffmpeg): {e}");
     let info: serde_json::Value = reqwest::Client::new()
         .get("https://pypi.org/pypi/imageio-ffmpeg/json")
-        .header("User-Agent", "OpenGeneration")
+        .header("User-Agent", "Nightperch")
         .send()
         .await
         .map_err(|e| fail(e.to_string()))?

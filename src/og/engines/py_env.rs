@@ -214,7 +214,7 @@ async fn fetch_hunyuan_code(cancel: Arc<AtomicBool>) -> Result<(), String> {
     let archive = data::py_runtime_dir().join("hunyuan.zip");
     let url = format!("https://codeload.github.com/Tencent-Hunyuan/Hunyuan3D-2.1/zip/{HUNYUAN_REV}");
     // GitHub builds these on demand without a length, which the ranged downloader needs
-    let client = reqwest::Client::builder().user_agent("OpenGeneration/0.1").build().map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder().user_agent("Nightperch").build().map_err(|e| e.to_string())?;
     let mut resp = client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
     let mut file = std::fs::File::create(&archive).map_err(|e| e.to_string())?;
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {

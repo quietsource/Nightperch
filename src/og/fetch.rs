@@ -190,7 +190,7 @@ where
     }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("OpenGeneration/0.1")
+        .user_agent("Nightperch")
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
         .build()

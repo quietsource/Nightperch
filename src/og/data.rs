@@ -1,17 +1,24 @@
-//! Managed data space: everything Open Generation installs or stores lives under one root.
+//! Managed data space: everything the studios install or store lives under one root.
 use std::path::{Path, PathBuf};
+
+/// Names an earlier private build of the studios used. A PC that has them keeps using them, so no
+/// model or result has to move.
+pub const OLD_NAME: &str = "OpenGeneration";
+const OLD_DB: &str = "opengeneration.db";
+pub const OLD_PROCESS: &str = "opengeneration";
+pub const OLD_MANIFEST: &str = "opengen.json";
 
 /// A home set for testing, so a scratch run never touches real models or results.
 fn scratch() -> Option<PathBuf> {
-    std::env::var_os("OPENGEN_HOME")
+    std::env::var_os("NIGHTPERCH_STUDIO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("NIGHTPERCH_HOME").map(|h| PathBuf::from(h).join("studio")))
 }
 
 pub fn home() -> PathBuf {
     static DEFAULT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("OpenGeneration")
+        let old = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join(OLD_NAME);
+        if old.join("db").join(OLD_DB).is_file() { old } else { crate::data::home().join("studio") }
     });
     let p = scratch().unwrap_or_else(|| DEFAULT.clone());
     let _ = std::fs::create_dir_all(&p);
@@ -56,7 +63,7 @@ pub fn set_models_dir(p: Option<&Path>) -> std::io::Result<()> {
 }
 
 pub fn runtime_dir() -> PathBuf {
-    let p = std::env::var_os("OPENGEN_TOOLS_HOME").map(PathBuf::from).unwrap_or_else(home).join("runtimes");
+    let p = std::env::var_os("NIGHTPERCH_TOOLS_HOME").map(PathBuf::from).unwrap_or_else(home).join("runtimes");
     let _ = std::fs::create_dir_all(&p);
     p
 }
@@ -79,14 +86,15 @@ pub fn sd_runtime_dir() -> PathBuf {
     p
 }
 
-/// `Documents/OpenGeneration/<name>`. A scratch home (`OPENGEN_HOME`) keeps results inside it.
+/// `Documents/Nightperch/<name>`. A scratch home keeps results inside it.
 pub fn default_output_dir(name: &str) -> PathBuf {
     let base = if scratch().is_some() {
         home().join("Documents")
     } else {
         dirs::document_dir().unwrap_or_else(home)
     };
-    base.join("OpenGeneration").join(name)
+    let old = base.join(OLD_NAME);
+    if old.is_dir() { old.join(name) } else { base.join("Nightperch").join(name) }
 }
 
 pub fn gallery_dir(kind: &str) -> PathBuf {
@@ -96,7 +104,8 @@ pub fn gallery_dir(kind: &str) -> PathBuf {
 }
 
 pub fn db_path() -> PathBuf {
-    sub("db").join("opengeneration.db")
+    let old = home().join("db").join(OLD_DB);
+    if old.is_file() { old } else { sub("db").join("studio.db") }
 }
 
 pub fn now() -> i64 {

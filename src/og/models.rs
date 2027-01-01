@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-const MANIFEST: &str = "opengen.json";
+const MANIFEST: &str = "studio.json";
 
 #[derive(Serialize, Deserialize, Default)]
 struct Manifest {
@@ -34,7 +34,8 @@ pub fn kind_of(key: &str) -> Kind {
 }
 
 fn read_manifest(dir: &Path) -> Option<Manifest> {
-    serde_json::from_slice(&std::fs::read(dir.join(MANIFEST)).ok()?).ok()
+    let bytes = std::fs::read(dir.join(MANIFEST)).or_else(|_| std::fs::read(dir.join(data::OLD_MANIFEST))).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// A path from a repository listing that stays inside the model's folder.
