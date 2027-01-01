@@ -287,6 +287,11 @@ fn context_step(want: u32, native: u32) -> u32 {
     best.min(native)
 }
 
+/// The step below `want`.
+fn smaller_context(want: u32, native: u32) -> u32 {
+    context_step(want - 1, if native == 0 { want } else { native }).max(8192)
+}
+
 /// The running engine, if there is one.
 pub fn current() -> Option<Handle> {
     let running = CHILD.lock().unwrap().is_some();
@@ -952,9 +957,19 @@ pub async fn served_context(h: &Handle, model: &str) -> u32 {
 pub async fn load(h: &Handle, model: &str, ctx: Option<u32>) -> Result<String, String> {
     LOADING.store(true, std::sync::atomic::Ordering::SeqCst);
     let _loading = Loading;
-    let ctx = ctx.filter(|t| *t >= 2048);
+    // No length chosen means the model's own, the whole of it.
+    let native = trained_context(h, model).await;
+    let mut ctx = ctx.filter(|t| *t >= 2048).or(Some(native).filter(|t| *t >= 2048));
     let mut result = load_at(h, model, ctx).await;
-    // Left to itself the engine won't go below a large context. A smaller fixed one often fits, as it does in llama.cpp.
+    // If that is more than this PC can hold, take the next step down until it fits.
+    while let Some(want) = ctx.filter(|t| *t > 8192) {
+        if !matches!(&result, Err(e) if too_big(e)) {
+            break;
+        }
+        ctx = Some(smaller_context(want, native));
+        result = load_at(h, model, ctx).await;
+    }
+    // A model whose length the engine doesn't report: it picks, and won't go low by itself.
     if ctx.is_none() {
         for smaller in [32_768, 16_384, 8_192] {
             if !matches!(&result, Err(e) if too_big(e)) {
@@ -1007,5 +1022,19 @@ pub fn chat_endpoint(h: &Handle, ctx: u32) -> crate::llm::Endpoint {
         key: h.token.clone(),
         models: vec![],
         ctx,
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    #[test]
+    fn a_context_that_does_not_fit_steps_down() {
+        let mut c = 1_048_576;
+        let mut seen = vec![];
+        while c > 131_072 {
+            c = super::smaller_context(c, 1_048_576);
+            seen.push(c);
+        }
+        assert_eq!(seen, [786_432, 524_288, 393_216, 262_144, 196_608, 131_072]);
     }
 }

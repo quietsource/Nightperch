@@ -244,16 +244,10 @@ impl App {
         );
         if let Some((_, native)) = engine {
             let top = if native > 0 { native.saturating_mul(4).min(4_194_304) } else { 1_048_576 };
-            // a length already set for this file under llama.cpp is what the engine uses
-            let own = if on_perch && target.as_ref().is_some_and(|t| self.settings.model_cfgs.contains_key(t)) {
-                c.ctx_size
-            } else {
-                0
-            };
-            let eng_ctx = if c.eng_ctx > 0 { c.eng_ctx } else { own };
+            let eng_ctx = c.eng_ctx;
             let shown = if eng_ctx == 0 { String::new() } else { eng_ctx.to_string() };
             let typed = self.cfg_edit.get("eng_ctx").cloned().unwrap_or(shown);
-            let field: El<'_> = text_input("Auto", &typed)
+            let field: El<'_> = text_input("Default", &typed)
                 .on_input(|v| Msg::Cfg("eng_ctx", v))
                 .padding(pad(7.0, 10.0))
                 .size(13)
@@ -267,7 +261,7 @@ impl App {
                     column![
                         self.crow(
                             "Context Length",
-                            "Empty = Nightperch Engine picks what fits. Applies the next time the model loads.",
+                            "Empty = the model's full length, or the most that fits on this PC. Applies the next time the model loads.",
                             field
                         ),
                         slider(

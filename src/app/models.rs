@@ -131,7 +131,14 @@ impl App {
 
     /// Context window of the loaded model (what the server really allocated), else the configured size.
     pub fn ctx_window(&self) -> usize {
-        (if self.loaded_ctx > 0 { self.loaded_ctx } else { self.active_cfg().ctx_size }) as usize
+        if self.loaded_ctx > 0 {
+            return self.loaded_ctx as usize;
+        }
+        // the llama.cpp length means nothing to an engine model
+        match self.selected_eng() {
+            Some(id) => self.eng_want(id).unwrap_or(32_768) as usize,
+            None => self.active_cfg().ctx_size as usize,
+        }
     }
 
     /// Real-time context occupancy: the last assembled prompt + everything added since + tokens streaming now.
@@ -147,10 +154,10 @@ impl App {
 
     /// The GGUF file on this PC behind an engine model id, if that model is one of the user's own files.
     pub fn local_file(&self, id: &str) -> Option<String> {
-        self.installed
-            .iter()
-            .map(|(_, p, _)| p.to_string_lossy().to_string())
+        let files = || self.installed.iter().map(|(_, p, _)| p.to_string_lossy().to_string());
+        files()
             .find(|p| self.eng_local.get(&path_key(p)).is_some_and(|x| x == id))
+            .or_else(|| files().find(|p| in_hf_cache(p, id)))
     }
 
     /// Settings key of an engine model. A local file keeps the key it has under llama.cpp, so switching engines keeps its settings.
@@ -160,7 +167,8 @@ impl App {
 
     /// Settings saved under a local model's engine id (from when it showed as a second model) move onto its file.
     pub(super) fn merge_model_cfgs(&mut self) {
-        let ids: Vec<String> = self.eng_local.values().cloned().collect();
+        let saved = self.settings.model_cfgs.keys().filter_map(|k| k.strip_prefix(crate::app::ENG_KEY));
+        let ids: Vec<String> = self.eng_local.values().cloned().chain(saved.map(str::to_string)).collect();
         let mut changed = false;
         for id in ids {
             let Some(path) = self.local_file(&id) else { continue };
@@ -212,19 +220,16 @@ impl App {
     }
 
     pub(super) fn eng_ctx(&self, id: &str) -> Option<u32> {
-        // the user's own setting, else the recommendation
+        // the user's own setting; without one the model loads at its full length
         let key = self.eng_cfg_key(id);
         let mine = self.settings.cfg_for(Some(&key)).eng_ctx;
-        if mine >= 2048 {
-            return Some(mine);
-        }
-        // a context length set for this file under llama.cpp carries over
-        if self.local_file(id).is_some() {
-            if let Some(c) = self.settings.model_cfgs.get(&key) {
-                return Some(c.ctx_size).filter(|c| *c >= 2048);
-            }
-        }
-        self.eng_recs.iter().find(|r| r.id == id).map(|r| r.rec_ctx).filter(|c| *c >= 2048)
+        Some(mine).filter(|c| *c >= 2048)
+    }
+
+    /// The length an engine model is to be loaded with: the chosen one, else all it was trained for.
+    pub(super) fn eng_want(&self, id: &str) -> Option<u32> {
+        let native = self.eng_models.iter().find(|m| m.id == id).map(|m| m.native);
+        self.eng_ctx(id).or(native.filter(|c| *c >= 2048))
     }
 
     /// The engine model the composer has selected, if the engine is the runtime in use.
@@ -360,5 +365,24 @@ impl App {
             self.gguf.insert(path.to_string(), None);
             self.gguf_want.push(path.to_string());
         }
+    }
+}
+
+/// Whether `path` is the Hugging Face cache's copy of the engine model `hf:owner/repo/file`.
+fn in_hf_cache(path: &str, id: &str) -> bool {
+    let mut parts = id.strip_prefix("hf:").unwrap_or("").splitn(3, '/');
+    let (Some(owner), Some(repo), Some(file)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let path = path.replace('\\', "/");
+    path.contains(&format!("/models--{owner}--{repo}/snapshots/")) && path.ends_with(&format!("/{file}"))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    #[test]
+    fn a_cached_file_is_the_same_model_as_its_repository_id() {
+        let path = r"C:\cache\hub\models--org--Big-GGUF\snapshots\abc\Q4\big.gguf";
+        assert!(super::in_hf_cache(path, "hf:org/Big-GGUF/Q4/big.gguf"));
+        assert!(!super::in_hf_cache(path, "hf:org/Big-GGUF/Q8/big.gguf"));
+        assert!(!super::in_hf_cache(path, "local:big:123"));
     }
 }

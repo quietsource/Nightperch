@@ -508,7 +508,14 @@ impl App {
                             rec.map(|r| r.rec_ctx).filter(|c| *c >= 2048).unwrap_or(32_768)
                         };
                         self.server = Server::On { port: 0, model: name.clone() };
-                        self.toast(format!("{name} is ready."), false);
+                        let short = self.eng_want(self.eng_loaded.as_deref().unwrap_or("")).filter(|w| *w > self.loaded_ctx);
+                        match short {
+                            Some(_) => self.toast(
+                                format!("{name} is ready with {}K context, the most that fits on this PC.", self.loaded_ctx / 1024),
+                                false,
+                            ),
+                            None => self.toast(format!("{name} is ready."), false),
+                        }
                         if std::mem::take(&mut self.resume_after_start) {
                             return self.generate();
                         }
