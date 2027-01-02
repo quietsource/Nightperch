@@ -1,6 +1,6 @@
 [package]
 name = "nightperch"
-version = "0.6.3"
+version = "0.6.4"
 license = "GPL-3.0-only"
 authors = ["quietsource"]
 edition = "2021"

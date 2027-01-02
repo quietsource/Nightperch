@@ -64,6 +64,11 @@ pub fn load(conv: &str) -> Journal {
     load_from(&root(), conv)
 }
 
+/// A kept copy, by its hash.
+pub fn content(hash: &str) -> Option<Vec<u8>> {
+    std::fs::read(root().join("blobs").join(hash)).ok()
+}
+
 /// The content of a file as it is now, or `None` if there is none. `Err` if it cannot be kept.
 pub fn snapshot(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     match std::fs::metadata(path) {
@@ -162,6 +167,21 @@ const SKIPPED: &[&str] = &[
     ".cache",
 ];
 
+/// Build output that shares its name with folders people write by hand, so it is told apart by
+/// what lies next to or inside it.
+fn built(dir: &Path) -> bool {
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    // .NET: bin and obj beside a project file
+    let dotnet = matches!(name.as_str(), "bin" | "obj")
+        && dir.parent().and_then(|p| std::fs::read_dir(p).ok()).is_some_and(|entries| {
+            entries.flatten().any(|e| {
+                let ext = e.path().extension().map(|x| x.to_ascii_lowercase());
+                ext.is_some_and(|x| x == "csproj" || x == "fsproj" || x == "vbproj")
+            })
+        });
+    dotnet || dir.join("CMakeCache.txt").is_file()
+}
+
 #[derive(Clone, Copy)]
 pub struct Bounds {
     pub files: usize,
@@ -196,7 +216,9 @@ pub fn scan_in(dir: &Path, root: &Path, limit: Bounds) -> Result<Tree, String> {
     // sizes are added up before anything is read, so a folder too large costs only a listing
     let (mut found, mut bytes) = (vec![], 0u64);
     let walk = walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
-        e.depth() == 0 || !(e.file_type().is_dir() && SKIPPED.iter().any(|s| e.file_name().eq_ignore_ascii_case(s)))
+        e.depth() == 0
+            || !(e.file_type().is_dir()
+                && (SKIPPED.iter().any(|s| e.file_name().eq_ignore_ascii_case(s)) || built(e.path())))
     });
     for entry in walk {
         let entry = entry.map_err(|e| format!("part of the folder could not be read ({e})"))?;
@@ -328,6 +350,20 @@ pub fn forget(conv: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn build_output_is_told_from_source() {
+        let root = std::env::temp_dir().join(format!("np-built-{}", std::process::id()));
+        for d in ["app/bin", "app/obj", "tool/bin", "out"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("app/App.csproj"), "").unwrap();
+        std::fs::write(root.join("out/CMakeCache.txt"), "").unwrap();
+        assert!(super::built(&root.join("app/bin")) && super::built(&root.join("app/obj")));
+        assert!(super::built(&root.join("out")));
+        assert!(!super::built(&root.join("tool/bin")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     use super::*;
 
     #[test]

@@ -1639,7 +1639,7 @@ impl App {
     }
 
     /// The model's task list, beside the composer while there is work on it.
-    fn todo_card(&self) -> Option<El<'_>> {
+    fn todo_card(&self, max_height: f32) -> Option<El<'_>> {
         let total = self.todos.len();
         let done = self.todos.iter().filter(|t| t.status == "done").count();
         if !self.todos_showing() {
@@ -1650,14 +1650,18 @@ impl App {
             .iter()
             .find(|t| t.status == "in_progress")
             .or_else(|| self.todos.iter().find(|t| t.status != "done"));
-        let title =
-            if done == total { "All tasks done".to_string() } else { now.map(|t| t.task.clone()).unwrap_or_default() };
+        // open, the list below already says what is being done; folded, one line of it does
+        let title = match now {
+            _ if done == total => "All tasks done".to_string(),
+            Some(t) if self.todos_folded => short(&t.task, 28),
+            _ => "Tasks".to_string(),
+        };
         let head = row![
             container(self.tap(
                 "todo-fold",
                 row![
                     icon(if self.todos_folded { "right" } else { "down" }, 11.0, FAINT),
-                    bold(short(&title, 90), 13.0, TEXT)
+                    bold(title, 13.0, TEXT)
                 ]
                 .spacing(9)
                 .align_y(Alignment::Center),
@@ -1698,18 +1702,25 @@ impl App {
                     _ => MUTED,
                 };
                 items = items.push(
-                    row![container(mark).center_x(Length::Fixed(16.0)), txt(short(&t.task, 140), 13.0, col)]
-                        .spacing(9)
-                        .align_y(Alignment::Center),
+                    row![
+                        container(mark).center_x(Length::Fixed(16.0)).padding(pad(2.0, 0.0)),
+                        txt(short(&t.task, 200), 13.0, col)
+                            .width(Length::Fill)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    ]
+                    .spacing(9),
                 );
             }
             body = body.push(
-                scrollable(container(items).padding(pad(2.0, 6.0))).style(theme::scroll_style).height(Length::Shrink),
+                // room on the right for the scrollbar
+                scrollable(container(items).padding(Padding { top: 2.0, bottom: 2.0, left: 6.0, right: 14.0 }))
+                    .style(theme::scroll_style)
+                    .height(Length::Shrink),
             );
         }
         Some(
             container(body)
-                .max_height(230)
+                .max_height(max_height)
                 .padding(pad(10.0, 14.0))
                 .width(Length::Fill)
                 .style(theme::card_plain(theme::pick(hex(0x202024), theme::PANEL_CARD), 18.0))
@@ -1762,13 +1773,16 @@ impl App {
         if shown == 0 {
             return None;
         }
-        let side = ((width - 48.0 - COMPOSER_W) / 2.0 - 10.0).clamp(230.0, 300.0);
+        let side = ((width - 48.0 - COMPOSER_W) / 2.0 - 10.0).max(230.0);
         let beside = |sides: f32| (width - 48.0 - sides * (side + 10.0)).min(COMPOSER_W);
         // room on both sides keeps the composer centred; otherwise only what is there takes room
         if beside(2.0) >= 520.0 {
             Some((side, beside(2.0)))
         } else {
-            (beside(shown as f32) >= 480.0).then(|| (side, beside(shown as f32)))
+            // what the composer leaves over goes to the panels
+            let composer = beside(shown as f32);
+            let side = (width - 48.0 - composer) / shown as f32 - 10.0;
+            (composer >= 480.0).then_some((side, composer))
         }
     }
 
@@ -1912,7 +1926,7 @@ impl App {
             if let Some(bar) = docked.and_then(|t| self.rewind_bar(t, false)) {
                 above = above.push(container(bar).padding(under));
             }
-            if let Some(t) = self.todo_card() {
+            if let Some(t) = self.todo_card(230.0) {
                 above = above.push(container(t).padding(under));
             }
         }
@@ -1923,14 +1937,15 @@ impl App {
         // always the same three places, so the composer keeps its focus when a panel comes or goes
         let (side, composer) = beside.unwrap_or((0.0, (width - 48.0).min(COMPOSER_W)));
         let left: Option<El<'a>> = beside.and(docked).and_then(|t| self.rewind_bar(t, true));
-        let right = beside.and_then(|_| self.todo_card());
+        let right = beside.and_then(|_| self.todo_card(340.0));
         // an empty place is still held when there's room for both, which keeps the composer centred
         let both = beside.is_some() && width - 48.0 - composer >= 2.0 * (side + 10.0);
         let slot = |panel: Option<El<'a>>, pad: Padding| -> El<'a> {
             match panel {
                 Some(p) => container(p).width(Length::Fixed(side + 10.0)).padding(pad).into(),
-                None if both => gap(side + 10.0, 0.0),
-                None => gap(0.0, 0.0),
+                // a row drops a child of no height, which would shift the composer and lose its focus
+                None if both => gap(side + 10.0, 1.0),
+                None => space().into(),
             }
         };
         let all = row![

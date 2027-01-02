@@ -1365,6 +1365,75 @@ pub fn diff_counts(old: &str, new: &str) -> (usize, usize) {
     (b.len() - l, a.len() - l)
 }
 
+/// The changed lines between two texts, with a little of what is around them. Lines start with
+/// `+`, `-` or a space; `@@` marks a jump over unchanged lines.
+pub fn diff_lines(old: &str, new: &str) -> String {
+    const AROUND: usize = 2;
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let mut s = 0;
+    while s < a.len() && s < b.len() && a[s] == b[s] {
+        s += 1;
+    }
+    let (mut ea, mut eb) = (a.len(), b.len());
+    while ea > s && eb > s && a[ea - 1] == b[eb - 1] {
+        ea -= 1;
+        eb -= 1;
+    }
+    let (x, y) = (&a[s..ea], &b[s..eb]);
+    let mut ops: Vec<(char, &str)> = a[..s].iter().map(|l| (' ', *l)).collect();
+    if x.len() * y.len() > 6_000_000 {
+        ops.extend(x.iter().map(|l| ('-', *l)).chain(y.iter().map(|l| ('+', *l))));
+    } else {
+        // longest common subsequence, counted from the end so it can be walked from the start
+        let w = y.len() + 1;
+        let mut t = vec![0u32; (x.len() + 1) * w];
+        for i in (0..x.len()).rev() {
+            for j in (0..y.len()).rev() {
+                t[i * w + j] =
+                    if x[i] == y[j] { t[(i + 1) * w + j + 1] + 1 } else { t[(i + 1) * w + j].max(t[i * w + j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < x.len() || j < y.len() {
+            if i < x.len() && j < y.len() && x[i] == y[j] {
+                ops.push((' ', x[i]));
+                i += 1;
+                j += 1;
+            } else if i < x.len() && (j == y.len() || t[(i + 1) * w + j] >= t[i * w + j + 1]) {
+                ops.push(('-', x[i]));
+                i += 1;
+            } else {
+                ops.push(('+', y[j]));
+                j += 1;
+            }
+        }
+    }
+    ops.extend(a[ea..].iter().map(|l| (' ', *l)));
+    let mut near = vec![false; ops.len()];
+    for (i, op) in ops.iter().enumerate() {
+        if op.0 != ' ' {
+            near[i.saturating_sub(AROUND)..(i + AROUND + 1).min(ops.len())].fill(true);
+        }
+    }
+    let mut out = String::new();
+    let mut skipped = false;
+    for (i, (mark, line)) in ops.iter().enumerate() {
+        if !near[i] {
+            skipped = true;
+            continue;
+        }
+        if skipped && !out.is_empty() {
+            out.push_str("@@\n");
+        }
+        skipped = false;
+        out.push(*mark);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Reads the trailing `[+a -b]` marker a tool result carries.
 pub fn parse_diff(body: &str) -> Option<(u32, u32)> {
     let i = body.rfind("[+")?;
@@ -1376,6 +1445,14 @@ pub fn parse_diff(body: &str) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod call_tests {
+    #[test]
+    fn a_diff_keeps_only_what_is_near_a_change() {
+        let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj";
+        let new = "a\nB\nc\nd\ne\nf\ng\nh\ni\nJ";
+        assert_eq!(super::diff_lines(old, new), " a\n-b\n+B\n c\n d\n@@\n h\n i\n-j\n+J\n");
+        assert_eq!(super::diff_lines("", "x"), "+x\n");
+    }
+
     #[test]
     fn flat_arguments_are_kept() {
         for (raw, name, key, want) in [

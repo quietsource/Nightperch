@@ -12,6 +12,10 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone)]
 pub enum Act {
     Rewind(i64),
+    /// open or close the list of files a request changed
+    Changes(i64),
+    /// show or hide one file's diff in that list
+    ChangedFile(usize),
     Details(i64),
     Verify(i64),
     Flight,
@@ -36,6 +40,7 @@ pub enum Act {
 #[derive(Default)]
 pub struct Features {
     pub rewinds: rewind::Journal,
+    changes: Option<Changes>,
     pub receipts: HashMap<i64, receipts::Report>,
     open: HashSet<i64>,
     pub flight: Option<crate::flightview::Panel>,
@@ -48,6 +53,39 @@ pub struct Features {
     job_text: String,
     /// the reply in progress was started by a schedule: nobody is there to approve anything
     pub unattended: bool,
+}
+
+/// The list of changed files as it was last opened, worked out once rather than every frame.
+struct Changes {
+    turn: i64,
+    open: bool,
+    files: Vec<FileDiff>,
+    shown: Option<usize>,
+}
+
+struct FileDiff {
+    name: String,
+    added: u32,
+    removed: u32,
+    /// `None` if either side is not text
+    diff: Option<String>,
+}
+
+fn file_diffs(turn: &rewind::Turn) -> Vec<FileDiff> {
+    let text = |side: &Option<String>| match side {
+        None => Some(String::new()),
+        Some(h) => rewind::content(h).and_then(|b| String::from_utf8(b).ok()),
+    };
+    turn.net()
+        .into_iter()
+        .map(|c| {
+            let name = c.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let sides = text(&c.before).zip(text(&c.after));
+            let (added, removed) = sides.as_ref().map(|(a, b)| crate::tools::diff_counts(a, b)).unwrap_or_default();
+            let diff = sides.map(|(a, b)| crate::tools::diff_lines(&a, &b));
+            FileDiff { name, added: added as u32, removed: removed as u32, diff }
+        })
+        .collect()
 }
 
 const JOBS_KEY: &str = "schedules";
@@ -67,6 +105,13 @@ impl App {
 
     pub(crate) fn load_rewinds(&mut self) {
         self.feat.rewinds = self.cur.as_deref().map(rewind::load).unwrap_or_default();
+        // an open list follows what is now in the journal
+        if let Some(c) = &mut self.feat.changes {
+            match self.feat.rewinds.get(&c.turn) {
+                Some(t) => c.files = file_diffs(t),
+                None => self.feat.changes = None,
+            }
+        }
     }
 
     /// Check the details of a finished reply against what was read for its request.
@@ -182,22 +227,14 @@ impl App {
         if files.is_empty() {
             return None;
         }
-        let names: Vec<String> = files
-            .iter()
-            .take(4)
-            .map(|c| c.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
-            .collect();
-        let more =
-            if files.len() > names.len() { format!(" and {} more", files.len() - names.len()) } else { String::new() };
         let count = format!(
             "{} {} {}",
             files.len(),
             if files.len() == 1 { "file" } else { "files" },
             if t.undone { "put back as before" } else { "changed" }
         );
-        let info = column![txt(count, 13.0, TEXT), txt(format!("{}{more}", names.join(", ")), 11.5, FAINT)]
-            .spacing(2)
-            .width(Length::Fill);
+        let list = self.feat.changes.as_ref().filter(|c| c.turn == turn);
+        let open = list.is_some_and(|c| c.open);
         let button = self.btn(
             &format!("rwd{turn}"),
             Some(if t.undone { "refresh" } else { "undo" }),
@@ -206,19 +243,95 @@ impl App {
             Look::tonal().p(pad(6.0, 13.0)),
             TEXT,
         );
-        let head = row![icon("file", 15.0, MUTED), info].spacing(11).align_y(Alignment::Center);
-        let body: El<'a> = if narrow {
-            column![head, button].spacing(9).into()
+        let head = self.tap(
+            &format!("chg{turn}"),
+            row![
+                icon("file", 15.0, MUTED),
+                txt(count, 13.0, TEXT).width(Length::Fill),
+                icon(if open { "down" } else { "up" }, 11.0, FAINT)
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center),
+            Some(Msg::Feat(Act::Changes(turn))),
+            Look { pad: pad(6.0, 6.0), radius: 8.0, ..Look::ghost() }.w(Length::Fill),
+        );
+        let bar: El<'a> = if narrow {
+            column![head, button].spacing(7).into()
         } else {
             row![head, button].spacing(11).align_y(Alignment::Center).into()
         };
+        // the list sits above the count and grows upward, so the count and button stay put
+        let mut body: iced::widget::Column<'a, Msg> = column![].spacing(7);
+        let height = self.anims.get("changes").clamp(0.0, 1.0);
+        if let Some(c) = list.filter(|c| c.open || height > 0.01) {
+            body = body.push(container(self.change_list(c)).max_height(320.0 * height).clip(true));
+        }
+        let body = body.push(bar);
         Some(
             container(body)
                 .padding(pad(10.0, 14.0))
-                .max_width(720)
+                .max_width(if narrow { f32::INFINITY } else { 720.0 })
+                .width(if narrow { Length::Fill } else { Length::Shrink })
                 .style(theme::card_plain(theme::pick(hex(0x202024), theme::PANEL_CARD), 18.0))
                 .into(),
         )
+    }
+
+    fn change_list<'a>(&'a self, c: &'a Changes) -> El<'a> {
+        let wrap = iced::widget::text::Wrapping::WordOrGlyph;
+        let mut rows: iced::widget::Column<'a, Msg> = column![].spacing(2);
+        for (i, f) in c.files.iter().enumerate() {
+            let shown = c.shown == Some(i);
+            rows = rows.push(self.tap(
+                &format!("chf{}-{i}", c.turn),
+                row![
+                    txt(f.name.clone(), 12.0, if shown { TEXT } else { MUTED }).width(Length::Fill).wrapping(wrap),
+                    self.diff_chip(f.added, f.removed, 11.0)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                Some(Msg::Feat(Act::ChangedFile(i))),
+                Look { pad: pad(5.0, 6.0), radius: 8.0, ..Look::ghost() }.w(Length::Fill),
+            ));
+            if !shown {
+                continue;
+            }
+            let Some(diff) = &f.diff else {
+                rows = rows.push(txt("Not a text file.", 11.5, FAINT));
+                continue;
+            };
+            const LINES: usize = 300;
+            let mut code: iced::widget::Column<'a, Msg> = column![].spacing(1);
+            for line in diff.lines().take(LINES) {
+                let color = match line.chars().next() {
+                    Some('+') => TEAL,
+                    Some('-') => RED,
+                    Some('@') => PRIMARY,
+                    _ => FAINT,
+                };
+                code = code.push(
+                    iced::widget::text(line.chars().take(400).collect::<String>())
+                        .size(11.0)
+                        .font(iced::Font::MONOSPACE)
+                        .color(theme::fade(color))
+                        .wrapping(wrap),
+                );
+            }
+            if diff.lines().count() > LINES {
+                code = code.push(txt("Only the first 300 lines are shown.", 11.0, AMBER));
+            }
+            rows = rows.push(
+                container(code)
+                    .padding(pad(8.0, 8.0))
+                    .width(Length::Fill)
+                    .style(theme::card_plain(theme::pick(hex(0x141417), hex(0x101010)), 10.0)),
+            );
+        }
+        // room on the right for the scrollbar
+        iced::widget::scrollable(container(rows).padding(iced::Padding { right: 12.0, ..iced::Padding::ZERO }))
+            .style(theme::scroll_style)
+            .height(Length::Shrink)
+            .into()
     }
 
     /// Commands handled here instead of going to the model. True if `text` was one.
@@ -459,6 +572,23 @@ impl App {
                     let names: Vec<String> =
                         left.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
                     self.toast(format!("Left alone, changed since: {}", names.join(", ")), true);
+                }
+            }
+            Act::Changes(turn) => {
+                let open = self.feat.changes.as_ref().is_some_and(|c| c.turn == turn && c.open);
+                if open {
+                    if let Some(c) = &mut self.feat.changes {
+                        c.open = false;
+                    }
+                    self.anims.set("changes", 0.0);
+                } else if let Some(t) = self.feat.rewinds.get(&turn) {
+                    self.feat.changes = Some(Changes { turn, open: true, files: file_diffs(t), shown: None });
+                    self.anims.snap("changes", 0.0, 1.0);
+                }
+            }
+            Act::ChangedFile(i) => {
+                if let Some(c) = &mut self.feat.changes {
+                    c.shown = (c.shown != Some(i)).then_some(i);
                 }
             }
             Act::Details(id) => {

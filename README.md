@@ -17,6 +17,13 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Windows** – the installer. The builds are not code-signed, so Windows SmartScreen may warn you the first time.
 - **Android** – the APK (Android 11 or later, 64-bit ARM). See [mobile/](mobile/README.md).
 
+## New in 0.6.4
+- **Changed files** – the bar shows just how many files changed. Click it to slide up the list with each file's
+  added and removed lines, and click a file to see its diff.
+- **Wider side panels** – the undo bar and task list use all the room beside the message box, and long names and
+  tasks wrap inside them.
+- **Build output** – .NET `bin` and `obj` folders and CMake build folders are no longer counted as changes.
+
 ## New in 0.6.3
 - **Out of the way** – the undo bar for changed files sits to the left of the message box and the task list to its
   right. Narrow windows stack them above it.
