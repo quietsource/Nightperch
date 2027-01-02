@@ -1,4 +1,5 @@
 //! Core view primitives, the floating island, Spaces board and Chat.
+use crate::app::enhance::Enh;
 use crate::app::*;
 use crate::icons::icon;
 use crate::menu::{ctx, Editor, Target};
@@ -1395,8 +1396,20 @@ impl App {
             "user" => {
                 // a press on a surface reads as what was pressed, not as the message the model gets
                 let pressed = crate::a2ui::action_label(&m.content);
-                let said = pressed.unwrap_or_else(|| crate::slash::visible(&m.content).to_string());
-                let bubble = container(words(said.clone(), 16.0, TEXT).width(Length::Shrink))
+                let sent_words = pressed.unwrap_or_else(|| crate::slash::visible(&m.content).to_string());
+                let typed = self.enh.typed.get(&m.id);
+                let flipped = self.enh.flipped.contains(&m.id);
+                // an enhanced message shows what was sent until asked for the user's own words
+                let said = match typed {
+                    Some(t) if flipped => t.clone(),
+                    _ => sent_words,
+                };
+                let mut inner: Column<'a, Msg> = column![words(said.clone(), 16.0, TEXT).width(Length::Shrink)].spacing(6);
+                if typed.is_some() {
+                    let label = if flipped { "Original · show enhanced" } else { "Enhanced · show original" };
+                    inner = inner.push(self.act(format!("en{}", m.id), "sparkles", label, Msg::Enh(Enh::Flip(m.id))));
+                }
+                let bubble = container(inner)
                     .padding(pad(13.0, 20.0))
                     .max_width(1000)
                     .style({
@@ -1719,11 +1732,12 @@ impl App {
         let p = self.perms();
         let busy = self.working();
         let has_text = !self.composer.text().trim().is_empty() || !self.attachments.is_empty();
-        let send = if busy && (!has_text || self.talk.on) {
+        let waiting = self.enh.waiting.is_some();
+        let send = if waiting || busy && (!has_text || self.talk.on) {
             self.tap(
                 "stop",
                 icon("stop", 16.0, TEXT),
-                Some(Msg::Stop),
+                Some(if waiting { Msg::Enh(Enh::Cancel) } else { Msg::Stop }),
                 Look {
                     base: hex(0x7A2F3C),
                     hover: hex(0x94384A),
@@ -1769,6 +1783,7 @@ impl App {
             circle("at", "at", TEXT, Some(Msg::Suggest("/".into()))),
             tools,
             self.web_toggle(p.web),
+            self.enhance_button().unwrap_or_else(|| space().into()),
             self.changes_button().unwrap_or_else(|| space().into()),
             fill(),
             self.composer_extras(),
@@ -1819,6 +1834,42 @@ impl App {
             .padding(Padding { top: 10.0 - 5.0 * lift, bottom: 10.0 + 5.0 * lift, left: 24.0, right: 24.0 })
             .center_x(Length::Fill)
             .into()
+    }
+
+    /// Manual mode: rewrite what is typed, or take the rewrite back. In both modes, says when the
+    /// prompt model is at work.
+    fn enhance_button(&self) -> Option<El<'_>> {
+        let waiting = self.enh.waiting.is_some();
+        if !self.settings.enhance || (self.settings.enhance_auto && !waiting) {
+            return None;
+        }
+        let typed = self.composer.text();
+        let typed = typed.trim();
+        let (label, msg) = if self.enh.drafting || waiting {
+            let doing = crate::enhance::status();
+            let doing = if doing.is_empty() { "Enhancing".to_string() } else { doing };
+            (format!("{doing}{}", self.dots()), None)
+        } else if self.enh.draft.as_ref().is_some_and(|(_, better)| better.trim() == typed) {
+            ("Undo enhance".to_string(), Some(Msg::Enh(Enh::Undo)))
+        } else if crate::enhance::worth_it(typed) {
+            ("Enhance".to_string(), Some(Msg::Enh(Enh::Draft)))
+        } else {
+            return None;
+        };
+        Some(self.tap(
+            "enhance",
+            row![icon("sparkles", 14.0, MUTED), txt(label, 13.0, TEXT)].spacing(6).align_y(Alignment::Center),
+            msg,
+            Look {
+                base: alpha(SURFACE3, 0.0),
+                hover: SURFACE3,
+                line: Color::TRANSPARENT,
+                line_hover: Color::TRANSPARENT,
+                radius: 999.0,
+                pad: pad(7.0, 10.0),
+                width: Length::Shrink,
+            },
+        ))
     }
 
     /// The globe beside the shield: web search on or off for this chat.
@@ -1966,10 +2017,10 @@ impl App {
         stats = stats.push(self.bar(pct.min(1.0), col, 5.0));
         stats = stats
             .push(self.kv("System + tools", fmt_n(sys)))
-            .push(self.kv("Durable facts", format!("{nfacts} · {}", fmt_n(facts))))
+            .push(self.kv("Durable facts", format!("{nfacts} saved · {}", fmt_n(facts))))
             .push(self.kv("Rolling summary", fmt_n(sum)))
             .push(self.kv("Recent turns", format!("{nrecent} msgs · {}", fmt_n(recent))))
-            .push(self.kv("Recalled memory", format!("{nsnips} · {}", fmt_n(recalled))))
+            .push(self.kv("Recalled memory", format!("{nsnips} msgs · {}", fmt_n(recalled))))
             .push(self.kv("Added since / streaming", fmt_n(fresh)));
         if let Some((p, c)) = self.cache_last.filter(|(p, _)| *p > 0) {
             let pct = c as f32 / p as f32 * 100.0;

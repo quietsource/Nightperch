@@ -1460,6 +1460,30 @@ impl App {
                             self.switch("fullcode", s.full_code, Some(Msg::ToggleFullCode))
                         ),
                         self.setting(
+                            "Enhance prompts",
+                            &{
+                                let doing = crate::enhance::status();
+                                let how = format!("A small model on your CPU ({}, a 1.3 GB download) rewrites your message to be clearer before your model reads it. The chat shows the rewrite, with your own words a click away.", crate::enhance::NAME);
+                                if doing.is_empty() { how } else { format!("{how} {doing}.") }
+                            },
+                            self.switch("enhance", s.enhance, Some(Msg::Enh(crate::app::enhance::Enh::Toggle)))
+                        ),
+                        self.setting(
+                            "When to enhance",
+                            "Manual: press Enhance beside your message and check the rewrite before sending. Auto: every longer message is rewritten as you send it.",
+                            {
+                                let pick = |key: &str, label: &str, auto: bool| -> El<'_> {
+                                    self.tap(
+                                        key,
+                                        txt(label.to_string(), 12.0, if s.enhance_auto == auto { TEXT } else { FAINT }),
+                                        Some(Msg::Enh(crate::app::enhance::Enh::Auto(auto))),
+                                        Look::chip(s.enhance_auto == auto).p(pad(4.0, 12.0)),
+                                    )
+                                };
+                                row![pick("enh-manual", "Manual", false), pick("enh-auto", "Auto", true)].spacing(2).into()
+                            }
+                        ),
+                        self.setting(
                             "Plan before large jobs",
                             "A large coding job shows you its plan and changes nothing until you press Proceed.",
                             self.switch("planfirst", s.plan_first, Some(Msg::TogglePlanFirst))

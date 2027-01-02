@@ -177,6 +177,7 @@ impl App {
             plans: Default::default(),
             diffs: Default::default(),
             queued: Default::default(),
+            enh: Default::default(),
             plan_view: None,
             menu: None,
             dialog: None,
@@ -479,6 +480,11 @@ impl App {
             || (self.settings.desk.complete.on && self.settings.desk.complete.tier == 0);
         let idle = self.hidden && !self.working() && !self.talk.on && !lent;
         crate::neural::rest(idle);
+        if idle {
+            crate::enhance::stop();
+        } else {
+            crate::enhance::stop_if_idle();
+        }
         if !idle || self.eng_loading.is_some() || matches!(self.server, Server::Starting(_)) {
             return Task::none();
         }

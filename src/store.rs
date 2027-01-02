@@ -69,6 +69,10 @@ pub struct Settings {
     pub full_code: bool,
     /// a large coding job waits for its plan to be approved
     pub plan_first: bool,
+    /// rewrite prompts with the small prompt model
+    pub enhance: bool,
+    /// ...on sending, rather than when the button is pressed
+    pub enhance_auto: bool,
     /// offer the skills other coding agents keep on this PC
     pub outside_skills: bool,
     /// offer the chat the tools that make pictures, video, 3D models and sound
@@ -123,7 +127,7 @@ impl Default for Settings {
         Settings {
             cfg: Default::default(), model_cfgs: Default::default(),
             system_prompt: "You are Nightperch, a precise, warm and capable local AI assistant. Be direct, think carefully, and prefer concrete answers over filler.".into(),
-            tray_close: true, autostart: 0, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, plan_first: true, outside_skills: false, studio_tools: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0, mic: String::new(), speaker: String::new(), voice_setup: false, live_control: true, live_ask: false, voice_off: false, assistant_name: String::new(), name_asked: false, wake_word: true, check_updates: true, api: Default::default(), user_name: String::new(), desk: Default::default(),
+            tray_close: true, autostart: 0, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, plan_first: true, enhance: false, enhance_auto: false, outside_skills: false, studio_tools: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0, mic: String::new(), speaker: String::new(), voice_setup: false, live_control: true, live_ask: false, voice_off: false, assistant_name: String::new(), name_asked: false, wake_word: true, check_updates: true, api: Default::default(), user_name: String::new(), desk: Default::default(),
         }
     }
 }
@@ -467,7 +471,7 @@ impl Store {
         self.rename_conversation(&new.id, &format!("{} (branch)", from.title));
         for m in self.messages(conv).into_iter().filter(|m| m.id <= upto) {
             let copy = self.add_message(&new.id, &m.role, &m.content);
-            for kind in ["diff", "stat", "rc", "doc", "src"] {
+            for kind in ["diff", "stat", "rc", "doc", "src", "typed"] {
                 if let Some(v) = self.kv_get(&format!("{kind}:{}", m.id)) {
                     self.kv_set(&format!("{kind}:{}", copy.id), &v);
                 }
@@ -514,6 +518,7 @@ impl Store {
             let _ = c.execute("DELETE FROM msg_fts WHERE rowid=?1", params![i]);
             let _ = c.execute("DELETE FROM nemb WHERE id=?1", params![i]);
             let _ = c.execute("DELETE FROM kv WHERE k=?1", params![format!("stat:{i}")]);
+            let _ = c.execute("DELETE FROM kv WHERE k=?1", params![format!("typed:{i}")]);
         }
         let _ = c.execute("DELETE FROM messages WHERE conv_id=?1 AND id>=?2", params![conv, id]);
         // flight records of the removed messages go too, with any text only they used

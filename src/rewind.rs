@@ -305,12 +305,14 @@ pub fn scan_in(dir: &Path, root: &Path, limit: Bounds) -> Result<Tree, String> {
 
 /// Journal what differs between two looks at a folder. Returns the files that changed but could
 /// not be kept.
-pub fn record_tree_in(dir: &Path, conv: &str, turn: i64, before: &Tree, after: &Tree) -> Vec<PathBuf> {
+pub fn record_tree_in(dir: &Path, conv: &str, turn: i64, said: &str, before: &Tree, after: &Tree) -> Vec<PathBuf> {
+    let said = said.to_lowercase();
     let mut lost = vec![];
     let mut changes = vec![];
     for path in before.keys().chain(after.keys().filter(|p| !before.contains_key(*p))) {
         let (b, a) = (before.get(path), after.get(path));
-        if b == a {
+        // a build writes many files: only those the command names are the model's own doing
+        if b == a || !names(&said, path) {
             continue;
         }
         // a side that exists must have been kept, or there is nothing to put back
@@ -319,7 +321,7 @@ pub fn record_tree_in(dir: &Path, conv: &str, turn: i64, before: &Tree, after: &
             continue;
         }
         let (b, a) = (b.and_then(|s| s.hash.clone()), a.and_then(|s| s.hash.clone()));
-        if b != a {
+        if b != a && !binary(dir, &b) && !binary(dir, &a) {
             changes.push(Change { path: path.clone(), before: b, after: a, pending: true });
         }
     }
@@ -335,8 +337,25 @@ pub fn record_tree_in(dir: &Path, conv: &str, turn: i64, before: &Tree, after: &
 pub fn scan(root_folder: &Path) -> Result<Tree, String> {
     scan_in(&root(), root_folder, BOUNDS)
 }
-pub fn record_tree(conv: &str, turn: i64, before: &Tree, after: &Tree) -> Vec<PathBuf> {
-    record_tree_in(&root(), conv, turn, before, after)
+pub fn record_tree(conv: &str, turn: i64, said: &str, before: &Tree, after: &Tree) -> Vec<PathBuf> {
+    record_tree_in(&root(), conv, turn, said, before, after)
+}
+
+/// Whether `said` (a command, lowercased) names this file as a whole word.
+fn names(said: &str, path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    said.match_indices(&name).any(|(at, _)| {
+        let (head, tail) = (&said[..at], &said[at + name.len()..]);
+        !head.chars().next_back().is_some_and(part) && !tail.chars().next().is_some_and(part)
+    })
+}
+
+/// A compiled or packed file, not something written as text.
+fn binary(dir: &Path, hash: &Option<String>) -> bool {
+    hash.as_ref()
+        .and_then(|h| std::fs::read(dir.join("blobs").join(h)).ok())
+        .is_some_and(|b| b.iter().take(8000).any(|&x| x == 0))
 }
 
 /// Delete kept copies that no journal or folder index refers to any more, and indexes of folders
@@ -460,13 +479,18 @@ mod tests {
         std::fs::remove_dir_all(work.join("sub")).unwrap();
         std::fs::write(&made, "made").unwrap();
         std::fs::write(&skipped, "built").unwrap();
+        // what a build leaves behind: not named by the command, or not text
+        let (artifact, program) = (work.join("app.map"), work.join("tool.exe"));
+        std::fs::write(&artifact, "generated").unwrap();
+        std::fs::write(&program, [0u8, 1, 2]).unwrap();
+        let said = "edit a.txt; remove sub/b.txt; write new.txt and x.js; build -o tool.exe";
         let after = scan_in(&journal, &work, all).unwrap();
-        assert!(record_tree_in(&journal, "c", 1, &before, &after).is_empty());
+        assert!(record_tree_in(&journal, "c", 1, said, &before, &after).is_empty());
         sweep_in(&journal, std::time::Duration::ZERO);
         assert_eq!(reject_in(&journal, "c", None), (3, vec![]));
         assert_eq!(std::fs::read_to_string(&edited).unwrap(), "one");
         assert_eq!(std::fs::read_to_string(&removed).unwrap(), "keep me");
-        assert!(!made.exists() && skipped.exists());
+        assert!(!made.exists() && skipped.exists() && artifact.exists() && program.exists());
         assert!(scan_in(&journal, &work, Bounds { files: 1, bytes: 1 << 20 }).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }

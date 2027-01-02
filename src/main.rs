@@ -20,6 +20,7 @@ mod desk;
 mod docs;
 mod dump;
 mod engine;
+mod enhance;
 mod extract;
 mod feat;
 mod fetch;

@@ -115,6 +115,8 @@ impl App {
         } else if !self.talk.on {
             sys.push_str("\n## Task list\nFor any job with three or more steps, call todo_write with the steps before starting, then todo_update the moment each one starts and finishes. Keeping this list true to what you are doing comes first: the user follows your work through it.\n");
         }
+        // offered the tools alone, a model rarely thinks to use them
+        sys.push_str("\n## Memory\nWhen the user tells you something that will still matter later (who they are, a preference, a decision, how this project is built or run), call remember with it as one short fact, without being asked. Do not save passing details or anything secret. When they refer to something you cannot see here, call recall before answering.\n");
         if perms.web {
             sys.push('\n');
             sys.push_str(crate::guard::RESEARCH);

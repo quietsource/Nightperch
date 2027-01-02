@@ -165,7 +165,7 @@ pub fn build(
         facts_txt.insert_str(0, &line);
         rep.facts.insert(0, f.text.clone());
     }
-    rep.facts_tok = tok(&facts_txt);
+    rep.facts_tok = if facts_txt.is_empty() { 0 } else { tok(&facts_txt) };
 
     // tier 3: rolling summary
     let summary_txt = conv.summary.trim().to_string();
@@ -175,7 +175,8 @@ pub fn build(
     // ---- stable epochs: squeeze levels and the window start only change when the prompt would overflow, so
     // consecutive prompts share a long identical prefix and the model server's KV (prompt) cache keeps hitting.
     let n = msgs.len();
-    let base = n.saturating_sub(600); // anything older can never fit the window anyway
+    // older than this cannot fit the window anyway; a bigger window reaches further back
+    let base = n.saturating_sub((rep.budget / 100).max(600));
     let raw: Vec<(String, String)> = msgs[base..].iter().map(|m| (m.role.clone(), m.content.clone())).collect();
     rep.orig_tok = msgs.iter().map(|m| tok(&m.content)).sum();
     // recalled memory rides only on the newest real user message; older ones drop it (the divergence stays at the tail, so the cached prefix survives)
@@ -209,6 +210,12 @@ pub fn build(
             Some((p.first()?.parse().ok()?, p.get(1)?.parse().ok()?, p.get(2)?.parse().ok()?))
         })
         .filter(|(k, a, _)| *k < crate::squeeze::SCHEDULES.len() && *a <= n);
+    // trimming chosen for a smaller window (another model, say) is dropped once everything fits with
+    // room to spare: otherwise old results stay cut down in a window that is nearly empty
+    let stored = stored.filter(|(k, _, sid)| {
+        let trimmed = *k > 0 || msgs.first().is_some_and(|m| m.id < *sid);
+        !(trimmed && base == 0 && rep.orig_tok <= avail / 2)
+    });
     let recent_cap = (avail as f32 * 0.84) as usize;
     let mut chosen: Option<(usize, Vec<String>, Vec<usize>, usize)> = None;
     if let Some((k, a, sid)) = stored {
@@ -614,4 +621,29 @@ pub fn hybrid(store: &Store, query: &str, scope: &[String], limit: usize) -> Vec
     let mut r: Vec<(i64, f32)> = score.into_iter().collect();
     r.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     r.into_iter().take(limit).map(|x| x.0).collect()
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn trimming_for_a_small_window_is_dropped_in_a_large_one() {
+        let db = std::env::temp_dir().join(format!("np-window-{}.db", crate::data::new_id()));
+        let store = Store::open_at(&db).unwrap();
+        let conv = store.new_conversation(None);
+        for i in 0..40 {
+            store.add_message(&conv.id, "user", &format!("step {i}"));
+            let output: String = (0..200).map(|j| format!("file{i}_{j}.rs: value {} of run {i}\n", i * 977 + j * 31)).collect();
+            store.add_message(&conv.id, "tool", &output);
+        }
+        let (_, small) = build(&store, &conv, None, "system", 12_000, 1_000, &[]);
+        assert!(small.squeeze > 0 || small.recent_count < 80);
+        let (_, large) = build(&store, &conv, None, "system", 1_000_000, 8_000, &[]);
+        assert_eq!((large.squeeze, large.recent_count, large.facts_tok), (0, 80, 0));
+        drop(store);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", db.display()));
+        }
+    }
 }

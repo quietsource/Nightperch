@@ -79,6 +79,7 @@ impl App {
         self.marks.clear();
         self.todos = self.read_todos(id);
         self.messages = self.store.messages(id);
+        self.load_typed();
         self.rendered.clear();
         self.rich.ui.clear();
         self.rich.live.clear();
@@ -223,10 +224,27 @@ impl App {
         {
             return Task::none();
         }
+        if self.enh.waiting.is_some() {
+            return Task::none();
+        }
         if self.local_command(&text) {
             self.composer = text_editor::Content::new();
             return Task::batch([self.take_diagrams()]);
         }
+        if let Some(wait) = self.enhance_first(&text) {
+            return wait;
+        }
+        // sent as the button left it: the words behind it go with it
+        match self.enh.draft.take() {
+            Some((typed, better)) if better == text => self.deliver(text, Some(typed)),
+            _ => self.deliver(text, None),
+        }
+    }
+
+    /// Put `text` in the chat and have it answered. `typed` is what the user wrote, when `text` is
+    /// the prompt model's wording of it.
+    pub(super) fn deliver(&mut self, text: String, typed: Option<String>) -> Task<Msg> {
+        let asked = typed.clone().unwrap_or_else(|| text.clone());
         self.feat.unattended = false;
         let note = match self.slash_note(&text) {
             Ok(n) => n,
@@ -259,19 +277,23 @@ impl App {
             }
         }
         self.push_msg("user", &format!("{text}{}{}", crate::attach::encode(&files), note.unwrap_or_default()));
-        self.settle_plan(&text);
+        if let (Some(typed), Some(id)) = (typed, self.messages.last().map(|m| m.id)) {
+            self.store.kv_set(&format!("typed:{id}"), &typed);
+            self.enh.typed.insert(id, typed);
+        }
+        self.settle_plan(&asked);
         if self.cur_conv().map(|c| c.title == "New Thread" || c.title == "New conversation").unwrap_or(false) {
             let t: String =
-                if text.is_empty() { files.first().map(|f| f.name.clone()).unwrap_or_default() } else { text.clone() }
+                if asked.is_empty() { files.first().map(|f| f.name.clone()).unwrap_or_default() } else { asked.clone() }
                     .chars()
                     .take(44)
                     .collect();
             self.store.rename_conversation(&cid, t.trim());
         }
-        for f in memory::extract_facts(&text) {
+        for f in memory::extract_facts(&asked) {
             self.store.add_fact("global", "", &f);
         }
-        self.skill_mode = skills::wants_skill(&text);
+        self.skill_mode = skills::wants_skill(&asked);
         self.skill_saved = false;
         self.rounds = 0;
         self.queue.clear();

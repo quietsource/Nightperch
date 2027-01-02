@@ -604,7 +604,11 @@ impl App {
                     self.queue.clear();
                     self.refresh();
                     self.load_conv(&cid);
-                    self.composer = text_editor::Content::with_text(crate::slash::visible(&m.content));
+                    // back in the composer as it was typed, not as the prompt model put it
+                    let typed = self.enh.typed.get(&id).cloned();
+                    self.composer = text_editor::Content::with_text(
+                        typed.as_deref().unwrap_or_else(|| crate::slash::visible(&m.content)),
+                    );
                     self.attachments = crate::attach::parse(&m.content);
                 }
             }
@@ -765,6 +769,7 @@ impl App {
             }
             Msg::SlashClose => self.slash_closed = true,
             Msg::Send => return self.send(),
+            Msg::Enh(m) => return self.on_enhance(m),
             Msg::Stop => {
                 if self.talk.on {
                     crate::voice::send(serde_json::json!({"cmd": "hush"}));

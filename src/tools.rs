@@ -1183,7 +1183,7 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
                 let result = crate::git::run(&name, &args, &r, &perms);
                 if let Some(before) = before {
                     if let Ok(after) = crate::rewind::scan(&r) {
-                        let _ = crate::rewind::record_tree(&conv, turn, &before, &after);
+                        let _ = crate::rewind::record_tree(&conv, turn, &args.to_string(), &before, &after);
                     }
                 }
                 result
@@ -1206,7 +1206,8 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
             let secs = num(a, &["timeout_seconds", "timeout"]).unwrap_or(120).clamp(1, 600);
             // a test file run without a runner prints nothing, which is easily taken for a pass
             let testing = command.to_lowercase().contains("test");
-            let ran = watched(cx, r, async move { crate::codetools::run(&command, Some(&dir), secs, 0).await }).await;
+            let said = command.clone();
+            let ran = watched(cx, r, &said, async move { crate::codetools::run(&command, Some(&dir), secs, 0).await }).await;
             ran.map(|s| {
                 if testing && (s.trim().is_empty() || s.trim() == "(no output)") {
                     format!("{s}\nNothing was printed, so no test is known to have run. Run the tests with their runner, such as `python -m unittest`, `cargo test` or `npm test`.")
@@ -1224,7 +1225,8 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
         "check_code" => {
             let r = root()?;
             let dir = resolve(&r, &dir_arg())?;
-            watched(cx, r, async move { crate::codetools::check(&dir).await }).await
+            // a check builds the project; what that writes is not the model's work
+            crate::codetools::check(&dir).await
         }
         "process_output" => {
             let id = num(a, &["id", "process"]).ok_or("'id' is required")? as u32;
@@ -1295,11 +1297,12 @@ fn edited(text: &str, a: &Value) -> Result<(String, usize), String> {
     Ok((out, places))
 }
 
-/// Run something that may change any file, looking the project over before and after so that Rewind
-/// covers what it did.
+/// Run a command, looking the project over before and after so that Rewind covers the files it
+/// names. The rest of what changes is the work of the programs it ran.
 async fn watched(
     cx: &Ctx,
     root: PathBuf,
+    said: &str,
     work: impl std::future::Future<Output = Result<String, String>>,
 ) -> Result<String, String> {
     let look = |r: PathBuf| async move {
@@ -1313,7 +1316,7 @@ async fn watched(
     let note = match before {
         Ok(before) => match look(root).await {
             Ok(after) => {
-                let lost = crate::rewind::record_tree(&cx.conv_id, cx.turn, &before, &after);
+                let lost = crate::rewind::record_tree(&cx.conv_id, cx.turn, &said, &before, &after);
                 (!lost.is_empty()).then(|| {
                     format!("{} changed file(s) are too large or locked to undo, such as {}", lost.len(), lost[0].display())
                 })

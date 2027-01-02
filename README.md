@@ -34,6 +34,9 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Project instructions** – `AGENTS.md` or `CLAUDE.md` is followed.
 
 **Chat**
+- **Enhance prompts** – a small model on your CPU (Qwen 3.5 2B, a 1.3 GB download) rewrites what you typed to be
+  clearer, when you press Enhance or on every send. The chat shows the rewrite, with your words a click away. Off until
+  you turn it on.
 - Send a message while it works and it goes in at the next step.
 - Open an edit to see its diff, branch a chat from any reply, and type `@` to point at a file.
 - Optionally use the skills Claude Code, Codex and OpenCode keep on this PC.
@@ -103,7 +106,7 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Flight path** – a full record of every request: what the model was sent, what it thought and said, each tool with its arguments, result, time and who approved it, what was read, changed and run. Open any step, or copy the whole record.
 - **Fast downloads** – up to 16 connections per file from Hugging Face, resumable, for Discover and For this PC alike. Add an access token in Settings for gated
   models; it is stored encrypted.
-- **Accept or reject** – every file the agent changes, shell commands included, waits in the message box until you
+- **Accept or reject** – every file the agent writes, or changes by naming it in a command, waits in the message box until you
   keep it or have it put back, without git. Files you have edited since are left alone. Dependency, build and `.git`
   folders are not covered, nor is anything outside the workspace.
 - **Night Shift** – `/schedule weekdays 9am …` runs a request on time, from the tray if need be, loads the model for it,

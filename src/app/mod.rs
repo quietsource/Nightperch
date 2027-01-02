@@ -1,6 +1,7 @@
 //! The application: its state, and (in the child modules) how it changes.
 mod boot;
 mod chat;
+pub mod enhance;
 mod models;
 mod on_api;
 mod on_connect;
@@ -390,6 +391,7 @@ pub enum Msg {
     Unqueue(usize),
     ToggleOutsideSkills,
     TogglePlanFirst,
+    Enh(enhance::Enh),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -717,6 +719,7 @@ pub struct App {
     pub diffs: HashMap<i64, String>,
     /// said while the model was working; goes in at its next step
     pub queued: Vec<String>,
+    pub enh: enhance::State,
     /// the plan open for reading
     pub plan_view: Option<(i64, Vec<iced::widget::markdown::Item>)>,
     pub menu: Option<(crate::menu::Target, iced::Point)>,
