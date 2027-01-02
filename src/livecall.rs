@@ -30,7 +30,7 @@ pub use crate::calls::partial_json;
 
 const TAG: &str = "<tool_call>";
 static BARE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[\s`>*-]*((?:todo_write|write_file|edit_file|read_file|list_dir|search_files|run_command|web_search|web_fetch|skill_create|remember|recall|browser_\w+|click|type_text|press_keys|do_steps|open_app|focus_window|mcp__\w+))\s*[:(]?\s*\{").unwrap()
+    Regex::new(r"(?m)^[\s`>*-]*((?:todo_write|todo_update|propose_plan|write_file|edit_file|move_file|delete_file|read_file|list_dir|find_files|search_files|run_command|check_code|process_output|process_stop|explore|web_search|web_fetch|skill_create|remember|recall|browser_\w+|click|type_text|press_keys|do_steps|open_app|focus_window|mcp__\w+))\s*[:(]?\s*\{").unwrap()
 });
 static FENCED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"```(?:json|tool_call)?\s*(\{\s*"name")"#).unwrap());
 
@@ -113,7 +113,13 @@ pub fn diff_of(c: &LiveCall, old: &str) -> Option<(u32, u32)> {
     let count = |(x, y): (usize, usize)| (x as u32, y as u32);
     match c.name.as_str() {
         "edit_file" => {
-            Some(count(crate::tools::diff_counts(first(a, &["old", "old_string"]), first(a, &["new", "new_string"]))))
+            let one = |e: &serde_json::Value| {
+                crate::tools::diff_counts(first(e, &["old", "old_string"]), first(e, &["new", "new_string"]))
+            };
+            Some(count(match a["edits"].as_array() {
+                Some(list) => list.iter().map(one).fold((0, 0), |s, d| (s.0 + d.0, s.1 + d.1)),
+                None => one(a),
+            }))
         }
         "write_file" => {
             let new = first(a, &["content", "contents"]);
@@ -176,6 +182,15 @@ fn headline(c: &LiveCall) -> (&'static str, String) {
         "edit_file" => ("pencil", with("Editing", path)),
         "read_file" => ("file", with("Reading", path)),
         "list_dir" => ("folder", with("Listing", path)),
+        "find_files" => ("search", with("Finding", first(a, &["pattern", "glob"]))),
+        "move_file" => ("file", with("Moving", first(a, &["from"]))),
+        "delete_file" => ("trash", with("Deleting", path)),
+        "check_code" => ("terminal", "Checking the code".into()),
+        "process_output" => ("terminal", "Reading a running program".into()),
+        "process_stop" => ("terminal", "Stopping a program".into()),
+        "explore" => ("search", with("Looking into", first(a, &["task"]))),
+        "propose_plan" => ("check", with("Writing the plan", first(a, &["title"]))),
+        "todo_update" => ("check", "Updating the task list".into()),
         "search_files" => ("search", with("Searching for", first(a, &["pattern", "query"]))),
         "run_command" => ("terminal", "Running a command".into()),
         "generate_image" => ("sparkles", with("Making a picture of", first(a, &["prompt"]))),
@@ -236,8 +251,8 @@ pub fn card<'a>(c: &LiveCall, changes: Option<El<'a>>, spinner: Option<El<'a>>) 
                 col = col.push(code(tail(cmd, 8), MUTED));
             }
         }
-        "write_file" | "edit_file" | "skill_create" | "todo_write" | "read_file" | "list_dir" | "search_files"
-        | "web_search" | "web_fetch" | "" => {}
+        "write_file" | "edit_file" | "skill_create" | "todo_write" | "todo_update" | "read_file" | "list_dir"
+        | "search_files" | "find_files" | "delete_file" | "explore" | "propose_plan" | "web_search" | "web_fetch" | "" => {}
         _ => {
             if a.as_object().is_some_and(|o| !o.is_empty()) {
                 col = col.push(txt(short(&a.to_string(), 140), 12.0, FAINT).font(Font::MONOSPACE));

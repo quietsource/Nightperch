@@ -21,7 +21,8 @@ pub fn write(path: &str) {
     let sk = tools::visible_skills(&store, Some(&ws.id));
     let base = format!("{}\n\nToday is <current date>.\nYou are working inside the workspace “{}” at {}. File and shell tools are confined to it.\n\n{}", settings.system_prompt, ws.name, ws.root, tools::prompt(&defs, &sk));
     // the same additions the app makes for a project chat
-    let base = format!("{base}\n## Task list\nFor any job with three or more steps, call todo_write with the plan before starting, and call it again whenever a step starts or finishes.\n\n{}\n{}\n\n{}", crate::guard::project_prompt(true, true, true, true, true), crate::guard::RESEARCH, crate::guard::DIRECTIVE);
+    let perms = crate::store::Perms { read: true, write: true, shell: true, web: true, ..crate::store::Perms::free_default() };
+    let base = format!("{base}\n{}\n{}\n\n{}", crate::coder::prompt(&perms, true, true), crate::guard::RESEARCH, crate::guard::DIRECTIVE);
     let base = format!("{base}\n\n{}", crate::guard::COMPUTER);
     let mut with_skill = base.clone();
     for k in skills::relevant(&sk, "please do a release build") {
@@ -55,10 +56,10 @@ Tools are called with plain text (`<tool_call>{{…}}</tool_call>`), not a nativ
 
 | Class | Tools | Needs |
 |---|---|---|
-| memory | remember, recall, skill_list, skill_use, skill_create | always on |
-| read | list_dir, read_file, search_files | workspace + Read |
-| write | write_file, edit_file | workspace + Write (asks first) |
-| shell | run_command | workspace + Shell (asks first) |
+| memory | remember, recall, skill_list, skill_use, skill_create, todo_write, todo_update | always on |
+| read | list_dir, find_files, search_files, read_file, explore | workspace + Read |
+| write | write_file, edit_file, move_file, delete_file, propose_plan | workspace + Write (asks first) |
+| shell | run_command, check_code, process_output, process_stop | workspace + Shell (asks first) |
 | web | web_search (bundled SearXNG), web_fetch | Globe button in the composer |
 | browser | web_fetch, browser_* (a separate browser, over CDP) | Browser toggle |
 | computer | look, click, type_text, press_keys, scroll, drag, do_steps, point, … | PC control toggle (asks first; sending, paying and deleting always ask) |

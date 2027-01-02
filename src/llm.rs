@@ -30,6 +30,8 @@ pub enum LlmEvent {
     /// tokens a second the server measured while writing
     #[allow(dead_code)] // shown by the phone app; the desktop times replies itself
     Speed(f32),
+    /// the reply stopped because it ran out of room, not because it was finished
+    Cut,
     Done,
     Error(String),
 }
@@ -57,32 +59,40 @@ impl Lines {
     }
 }
 
-/// Calls a server has already pulled out of the reply, gathered as their pieces arrive.
+/// Calls a server has already pulled out of the reply, written back into it in the form the app
+/// reads, as their pieces arrive, so a long file can be watched being written.
 #[derive(Default)]
-pub struct Sorted(Vec<(u64, String, String)>);
+pub struct Sorted {
+    /// the call being written, and whether any of its arguments have come
+    open: Option<(u64, bool)>,
+}
 impl Sorted {
-    pub fn take(&mut self, delta: &Value) {
+    pub fn take(&mut self, delta: &Value) -> Option<String> {
+        let mut out = String::new();
         for c in delta["tool_calls"].as_array().into_iter().flatten() {
             let i = c["index"].as_u64().unwrap_or(0);
-            if !self.0.iter().any(|x| x.0 == i) {
-                self.0.push((i, String::new(), String::new()));
+            let name = c["function"]["name"].as_str().unwrap_or("");
+            if self.open.is_none_or(|o| o.0 != i) {
+                if name.is_empty() {
+                    continue;
+                }
+                out.extend(self.written());
+                out.push_str(&format!("\n<tool_call>{{\"name\":{},\"arguments\":", json!(name)));
+                self.open = Some((i, false));
             }
-            let Some(x) = self.0.iter_mut().find(|x| x.0 == i) else { continue };
-            x.1.push_str(c["function"]["name"].as_str().unwrap_or(""));
-            x.2.push_str(c["function"]["arguments"].as_str().unwrap_or(""));
+            let args = &c["function"]["arguments"];
+            let piece = args.as_str().map(str::to_string).or_else(|| args.is_object().then(|| args.to_string()));
+            if let Some(p) = piece.filter(|p| !p.is_empty()) {
+                out.push_str(&p);
+                self.open = Some((i, true));
+            }
         }
-    }
-    /// The same calls in the form the app reads, once the reply is complete.
-    pub fn written(&mut self) -> Option<String> {
-        let out: String = std::mem::take(&mut self.0)
-            .into_iter()
-            .filter(|c| !c.1.is_empty())
-            .map(|(_, name, args)| {
-                let args: Value = serde_json::from_str(&args).unwrap_or_else(|_| json!(args));
-                format!("\n<tool_call>{}</tool_call>", json!({"name": name, "arguments": args}))
-            })
-            .collect();
         (!out.is_empty()).then_some(out)
+    }
+    /// What closes the call still open, once there is no more of it to come.
+    pub fn written(&mut self) -> Option<String> {
+        let (_, any) = self.open.take()?;
+        Some(if any { "}</tool_call>".into() } else { "{}}</tool_call>".into() })
     }
 }
 
@@ -184,8 +194,13 @@ pub fn stream(port: u16, msgs: Vec<ChatMsg>, sampling: Value) -> impl futures::S
                         let g = |k: &str| v["prompt_progress"][k].as_u64().unwrap_or(0) as u32;
                         let _ = out.send(LlmEvent::Prefill(g("processed"), g("total"), g("cache"))).await;
                     }
+                    if v["choices"][0]["finish_reason"] == "length" {
+                        let _ = out.send(LlmEvent::Cut).await;
+                    }
                     let delta = &v["choices"][0]["delta"];
-                    sorted.take(delta);
+                    if let Some(c) = sorted.take(delta) {
+                        let _ = out.send(LlmEvent::Token(c)).await;
+                    }
                     if let Some(r) = delta["reasoning_content"].as_str() {
                         if !r.is_empty() {
                             let _ = out.send(LlmEvent::Reasoning(r.into())).await;
@@ -508,7 +523,7 @@ fn remote_body(r: &Remote, msgs: &[ChatMsg], samp: &Value, drop: &[&str]) -> Val
         b["max_tokens"] = json!(max);
     } else {
         b["messages"] = json!(msgs);
-        for k in ["temperature", "top_p", "presence_penalty", "frequency_penalty", "seed", "stop", "tools"] {
+        for k in ["temperature", "top_p", "presence_penalty", "frequency_penalty", "seed", "stop", "tools", "tool_choice"] {
             if let Some(v) = get(k) {
                 b[k] = v;
             }
@@ -637,6 +652,9 @@ pub fn stream_remote(r: Remote, msgs: Vec<ChatMsg>, samp: Value) -> impl futures
                     let _ =
                         out.send(LlmEvent::Prefill(g("completed_tokens"), g("total_tokens"), g("cached_tokens"))).await;
                 }
+                if v["choices"][0]["finish_reason"] == "length" || v["delta"]["stop_reason"] == "max_tokens" {
+                    let _ = out.send(LlmEvent::Cut).await;
+                }
                 if anth {
                     match v["type"].as_str() {
                         Some("content_block_delta") => {
@@ -665,7 +683,9 @@ pub fn stream_remote(r: Remote, msgs: Vec<ChatMsg>, samp: Value) -> impl futures
                     }
                 } else {
                     let delta = &v["choices"][0]["delta"];
-                    sorted.take(delta);
+                    if let Some(c) = sorted.take(delta) {
+                        let _ = out.send(LlmEvent::Token(c)).await;
+                    }
                     for k in ["reasoning_content", "reasoning"] {
                         if let Some(t) = delta[k].as_str() {
                             if !t.is_empty() {

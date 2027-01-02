@@ -28,6 +28,67 @@ pub fn relevant(skills: &[Skill], query: &str) -> Vec<Skill> {
     scored.into_iter().take(2).map(|(_, s)| s.clone()).collect()
 }
 
+static OUTSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether skills kept by other coding agents are offered too.
+pub fn set_outside(on: bool) {
+    OUTSIDE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The SKILL.md folders other coding agents keep in the user's home, read in place and never changed.
+pub fn outside() -> Vec<Skill> {
+    if !OUTSIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        return vec![];
+    }
+    let Some(home) = dirs::home_dir() else { return vec![] };
+    let mut found: Vec<Skill> = [".claude", ".codex", ".agents", ".config/opencode"]
+        .iter()
+        .filter_map(|app| std::fs::read_dir(home.join(app).join("skills")).ok().map(|d| (app, d)))
+        .flat_map(|(app, dir)| {
+            dir.flatten().filter_map(move |e| {
+                let text = std::fs::read_to_string(e.path().join("SKILL.md")).ok()?;
+                let mut k = parse_skill_file(&text, &e.file_name().to_string_lossy())?;
+                k.source = app.trim_start_matches('.').to_string();
+                Some(k)
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    found
+}
+
+fn parse_skill_file(text: &str, folder: &str) -> Option<Skill> {
+    let text = text.replace("\r\n", "\n");
+    let (head, body) = match text.strip_prefix("---\n").and_then(|r| r.split_once("\n---")) {
+        Some((h, b)) => (h, b),
+        None => ("", text.as_str()),
+    };
+    let field = |name: &str| {
+        head.lines()
+            .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(':')))
+            .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+            .filter(|v| !v.is_empty() && v != ">" && v != "|")
+    };
+    let name = field("name").unwrap_or_else(|| folder.to_string());
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let description = field("description")
+        .unwrap_or_else(|| body.lines().find(|l| !l.starts_with('#') && !l.trim().is_empty()).unwrap_or("").into());
+    Some(Skill {
+        id: format!("outside:{name}"),
+        name,
+        description: description.chars().take(300).collect(),
+        instructions: body.chars().take(12_000).collect(),
+        scope: "global".into(),
+        source: String::new(),
+        uses: 0,
+        enabled: true,
+    })
+}
+
 pub fn wants_skill(msg: &str) -> bool {
     let m = msg.to_lowercase();
     Regex::new(r"(turn|make|save|convert|create|capture|store|remember).{0,40}\bskill\b|\bskill\b.{0,20}(from|of) (this|that|it|what)").unwrap().is_match(&m)

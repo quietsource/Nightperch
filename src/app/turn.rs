@@ -67,6 +67,21 @@ impl App {
         let sk = tools::visible_skills(&self.store, ws.as_ref().map(|w| w.id.as_str()));
         let mut sys =
             format!("{}\n\nToday is {}.", self.settings.system_prompt, chrono::Local::now().format("%A, %d %B %Y"));
+        // the project's own instructions, and its shape as the chat began
+        let mut project = String::new();
+        if let Some(w) = ws.as_ref().filter(|w| w.has_folder() && (perms.read || perms.write)) {
+            let root = std::path::Path::new(&w.root);
+            let roomy = self.ctx_window() >= ROOMY_CTX;
+            let rules = crate::coder::rules(root, if roomy { 12_000 } else { 3_000 });
+            if !rules.is_empty() {
+                project.push_str(&format!("\n\n## The project's own instructions\nFollow these.\n{rules}"));
+            }
+            if perms.read {
+                let brief =
+                    self.briefs.entry(conv.id.clone()).or_insert_with(|| crate::coder::brief(root, roomy)).clone();
+                project.push_str(&format!("\n\n{brief}"));
+            }
+        }
         if let Some(w) = &ws {
             if w.has_folder() {
                 sys.push_str(&format!(
@@ -88,18 +103,17 @@ impl App {
         }
         sys.push_str("\n\n");
         sys.push_str(&tools::prompt(&defs, &sk));
-        if !self.talk.on {
-            sys.push_str("\n## Task list\nFor any job with three or more steps, call todo_write with the plan before starting, and call it again whenever a step starts or finishes.\n");
-        }
-        if folder && (perms.read || perms.write || perms.shell) {
+        let coding = folder && (perms.read || perms.write || perms.shell);
+        if coding {
             sys.push('\n');
-            sys.push_str(&crate::guard::project_prompt(
-                perms.read,
-                perms.write,
-                perms.shell,
-                perms.web,
+            sys.push_str(&crate::coder::prompt(
+                &perms,
                 self.ctx_window() >= ROOMY_CTX,
+                self.settings.plan_first && !self.talk.on,
             ));
+            sys.push_str(&project);
+        } else if !self.talk.on {
+            sys.push_str("\n## Task list\nFor any job with three or more steps, call todo_write with the steps before starting, then todo_update the moment each one starts and finishes. Keeping this list true to what you are doing comes first: the user follows your work through it.\n");
         }
         if perms.web {
             sys.push('\n');
@@ -129,6 +143,9 @@ impl App {
                 sys.push_str(crate::a2ui::SHORT_PROMPT);
             }
             sys.push_str("\n\n## Diagrams\nTo draw a diagram (flowchart, sequence, class, state, ER, gantt, pie, mindmap, timeline and every other Mermaid kind), write a ```mermaid fenced block; it is shown as a picture. Put labels containing brackets or punctuation in double quotes.");
+            if folder {
+                sys.push_str(" In project work draw one only when the user asks for a diagram: plans, task lists and reports are written as text.");
+            }
         }
         if self.talk.on {
             sys.push_str("\n\n");
@@ -169,6 +186,7 @@ impl App {
             (cfg.max_tokens as usize).min(self.ctx_window() / 2),
         );
         let cid = conv.id.clone();
+        let plan_note = self.plan_note();
         let remind = (!self.talk.on && crate::a2ui::wants_ui(crate::slash::visible(&last_user)))
             .then(|| crate::slash::visible(&last_user).to_string());
         self.ctx_mark = self.messages.last().map(|m| m.id).unwrap_or(0);
@@ -205,6 +223,11 @@ impl App {
                             msgs.iter_mut().rev().find(|m| m.role == "user" && m.content.contains(&question))
                         {
                             m.content.push_str(&block);
+                        }
+                    }
+                    if let Some((asked, note)) = plan_note {
+                        if let Some(m) = msgs.iter_mut().rev().find(|m| m.role == "user" && m.content.contains(&asked)) {
+                            m.content.push_str(note);
                         }
                     }
                     if let Some(asked) = remind {
@@ -261,6 +284,9 @@ impl App {
         let Some((cid, raw, text)) = self.take_live_raw() else { return Task::none() };
         if raw.trim().is_empty() {
             self.rec_reply(false, Some("The model returned an empty reply.".into()));
+            if let Some(again) = (self.cur.as_deref() == Some(&cid)).then(|| self.carry_on("")).flatten() {
+                return again;
+            }
             self.toast("The model returned an empty reply.", true);
             return self.finish_turn();
         }
@@ -289,27 +315,17 @@ impl App {
                 }
             }
             // local models often stop partway and announce the rest instead of doing it
-            if self.rounds > 0
-                && self.nudges < MAX_NUDGES
-                && self.has_folder()
-                && self.perms().write
-                && self.cur.as_deref() == Some(&cid)
-                && !vis.trim_end().ends_with('?')
-            {
-                let open: Vec<&str> =
-                    self.todos.iter().filter(|t| t.status != "done").map(|t| t.task.as_str()).collect();
-                if !open.is_empty() {
-                    let ask = crate::guard::unfinished(&open);
-                    self.nudges += 1;
-                    self.push_msg(
-                        "tool",
-                        &format!("<tool_result name=\"task_check\" status=\"error\">\n{ask}\n</tool_result>"),
-                    );
-                    return Task::batch([self.generate(), self.scroll_end()]);
+            if self.cur.as_deref() == Some(&cid) {
+                if self.adopt_written_plan(&vis) {
+                    return Task::batch([self.finish_turn(), self.scroll_end()]);
+                }
+                if let Some(again) = self.carry_on(&vis) {
+                    return again;
                 }
             }
             return self.finish_turn();
         }
+        self.cut = false;
         let extra = calls.len().saturating_sub(MAX_CALLS);
         self.queue = calls.into_iter().take(MAX_CALLS).collect();
         if extra > 0 {
@@ -317,6 +333,18 @@ impl App {
                 .push(Err(format!("only the first {MAX_CALLS} tool calls were run; send the other {extra} again")));
         }
         self.next_tool()
+    }
+
+    /// Put in what was typed while the model worked. True if there was anything.
+    fn take_queued(&mut self) -> bool {
+        if self.queued.is_empty() {
+            return false;
+        }
+        let said = std::mem::take(&mut self.queued).join("\n");
+        self.push_msg("user", &said);
+        self.settle_plan(&said);
+        self.nudges = 0;
+        true
     }
 
     pub(super) fn next_tool(&mut self) -> Task<Msg> {
@@ -348,6 +376,26 @@ impl App {
                             "tool",
                             &format!("<tool_result name=\"{}\" status=\"error\">\n{why}\n</tool_result>", call.name),
                         );
+                        continue;
+                    }
+                    if crate::coder::changes_things(&call.name) && self.plan_gate() {
+                        self.push_msg(
+                            "tool",
+                            &format!("<tool_result name=\"{}\" status=\"error\">\n{}\n</tool_result>", call.name, crate::coder::PLAN_FIRST),
+                        );
+                        continue;
+                    }
+                    if let Some(why) = self.going_round(&call) {
+                        let stuck = self.last_call.1 >= 6;
+                        self.push_msg(
+                            "tool",
+                            &format!("<tool_result name=\"{}\" status=\"error\">\n{why}\n</tool_result>", call.name),
+                        );
+                        if stuck {
+                            self.queue.clear();
+                            self.toast("Stopped: the model kept repeating the same step.", true);
+                            return self.finish_turn();
+                        }
                         continue;
                     }
                     let cls = class_key(def.class);
@@ -402,6 +450,7 @@ impl App {
                 }
             }
         }
+        self.take_queued();
         self.rounds += 1;
         if self.rounds > MAX_ROUNDS {
             self.toast(format!("Stopped after {MAX_ROUNDS} tool rounds. Say “continue” to carry on."), true);
@@ -485,11 +534,22 @@ impl App {
         }
         tools::set_read_budget(self.ctx_window());
         crate::pc::set_vision(self.sees_images());
+        let helper = (name == "explore").then(|| self.engine()).flatten();
         let work = async move {
             if let Some(h) = engine {
                 crate::engine::unload(&h).await;
             }
-            tools::execute(&call, &cx, &perms).await
+            match helper {
+                Some(model) => {
+                    let task = tools::arg(&call.args, &["task", "question", "query", "prompt"])
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or("'task' is required: the question to answer")?
+                        .to_string();
+                    crate::coder::explore(model, task, cx, perms).await
+                }
+                None => tools::execute(&call, &cx, &perms).await,
+            }
         };
         let (t, h) = Task::perform(work, move |r| Msg::ToolDone(name.clone(), r))
         .abortable();
@@ -523,6 +583,11 @@ impl App {
         self.in_flight.clear();
         self.job_done();
         self.live = None;
+        if !self.queued.is_empty() {
+            let said = std::mem::take(&mut self.queued).join("\n");
+            self.end_action();
+            return self.send_text(&said);
+        }
         // something said during the last action that has not been answered yet
         if !self.talk.steer.is_empty() {
             self.end_action();

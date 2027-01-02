@@ -1,6 +1,6 @@
 [package]
 name = "nightperch"
-version = "0.6.4"
+version = "0.7.0"
 license = "GPL-3.0-only"
 authors = ["quietsource"]
 edition = "2021"
@@ -9,7 +9,7 @@ description = "Nightperch - a local-first AI workbench"
 [dependencies]
 # the same crate iced draws text with (patched below), to tell it how the screen is striped
 cryoglyph = "0.1"
-iced = { version = "0.14", features = ["tokio", "markdown", "highlighter", "image", "svg", "canvas", "advanced"] }
+iced = { version = "0.14", features = ["tokio", "markdown", "highlighter", "image", "svg", "canvas", "advanced", "qr_code"] }
 iced_selection = { version = "0.5", features = ["markdown"] }
 tokio = { version = "1", features = ["full"] }
 # playing the sounds and music the studios make

@@ -2440,6 +2440,7 @@ dependencies = [
  "log",
  "num-traits",
  "pulldown-cmark 0.12.2",
+ "qrcode",
  "rustc-hash 2.1.5",
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -3836,7 +3837,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nightperch"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4847,6 +4848,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "166f136dfdb199f98186f3649cf7a0536534a61417a1a30221b492b4fb60ce3f"
 
 [[package]]
 name = "quick-error"

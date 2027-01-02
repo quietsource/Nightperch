@@ -3,23 +3,18 @@ package app.nightperch;
 import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.MediaStore;
-import android.provider.OpenableColumns;
 
 import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.util.ArrayList;
 
 import io.github.santuzius.icedandroid.IcedActivity;
 
 /** The full app. Its screens are drawn by Rust; this handles what only an activity can. */
 public class MainActivity extends IcedActivity {
-    private static final int PHOTO = 1, PICTURE = 2, DOCUMENT = 3;
+    private static final int PHOTO = 1, PICTURE = 2;
     private File photo;
 
     @Override
@@ -69,6 +64,10 @@ public class MainActivity extends IcedActivity {
     /** A notification, a link from the panel, or something shared to us. */
     private void take(Intent i) {
         if (i == null) return;
+        if (Intent.ACTION_VIEW.equals(i.getAction()) && i.getData() != null && "nightperch".equals(i.getData().getScheme())) {
+            Bridge.send("type", "pair", "link", i.getData().toString());
+            return;
+        }
         String conv = i.getStringExtra("conv");
         if (conv != null && !conv.isEmpty()) Bridge.send("type", "open", "conv", conv);
         boolean one = Intent.ACTION_SEND.equals(i.getAction());
@@ -89,7 +88,6 @@ public class MainActivity extends IcedActivity {
             if (!"content".equals(u.getScheme())) continue;
             String type = getContentResolver().getType(u);
             if (type != null && type.startsWith("image/")) picture(u);
-            else document(u);
         }
     }
 
@@ -108,9 +106,6 @@ public class MainActivity extends IcedActivity {
                 }
                 case "pick_picture":
                     startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), PICTURE);
-                    break;
-                case "pick_document":
-                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), DOCUMENT);
                     break;
                 case "listen":
                     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -187,7 +182,6 @@ public class MainActivity extends IcedActivity {
         if (result != RESULT_OK) return;
         if (request == PHOTO && photo != null && photo.length() > 0) picture(Uri.fromFile(photo));
         else if (request == PICTURE && data != null) picture(data.getData());
-        else if (request == DOCUMENT && data != null) document(data.getData());
     }
 
     /** Pictures are shrunk before a model sees them. */
@@ -198,33 +192,6 @@ public class MainActivity extends IcedActivity {
                 Bridge.send("type", "picture", "path", f.getAbsolutePath());
             } catch (Exception e) {
                 Bridge.send("type", "note", "text", "The picture could not be read.");
-            }
-        }).start();
-    }
-
-    private void document(Uri u) {
-        new Thread(() -> {
-            try {
-                String name = "document";
-                try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-                    if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
-                }
-                name = name.replaceAll("[^\\p{L}\\p{N} ._-]", "_");
-                File dir = new File(getCacheDir(), "incoming");
-                dir.mkdirs();
-                File f = new File(dir, name);
-                try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(f)) {
-                    byte[] buf = new byte[65536];
-                    long total = 0;
-                    for (int n; (n = in.read(buf)) > 0; ) {
-                        total += n;
-                        if (total > 80L * 1024 * 1024) throw new Exception("larger than 80 MB");
-                        out.write(buf, 0, n);
-                    }
-                }
-                Bridge.send("type", "document", "name", name, "path", f.getAbsolutePath());
-            } catch (Exception e) {
-                Bridge.send("type", "note", "text", "The file could not be read: " + e.getMessage());
             }
         }).start();
     }

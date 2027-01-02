@@ -67,6 +67,10 @@ pub struct Settings {
     /// Nightperch Engine: always leave 3 GB of system RAM free.
     pub ram_buffer: bool,
     pub full_code: bool,
+    /// a large coding job waits for its plan to be approved
+    pub plan_first: bool,
+    /// offer the skills other coding agents keep on this PC
+    pub outside_skills: bool,
     /// offer the chat the tools that make pictures, video, 3D models and sound
     #[serde(alias = "open_generation")]
     pub studio_tools: bool,
@@ -119,7 +123,7 @@ impl Default for Settings {
         Settings {
             cfg: Default::default(), model_cfgs: Default::default(),
             system_prompt: "You are Nightperch, a precise, warm and capable local AI assistant. Be direct, think carefully, and prefer concrete answers over filler.".into(),
-            tray_close: true, autostart: 0, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, studio_tools: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0, mic: String::new(), speaker: String::new(), voice_setup: false, live_control: true, live_ask: false, voice_off: false, assistant_name: String::new(), name_asked: false, wake_word: true, check_updates: true, api: Default::default(), user_name: String::new(), desk: Default::default(),
+            tray_close: true, autostart: 0, hotkey: "ctrl+alt+n".into(), active_model: None, backend: "auto".into(), free_perms: Perms::free_default(), auto_runtime: true, ram_buffer: false, full_code: true, plan_first: true, outside_skills: false, studio_tools: true, monitor: true, reasoning: "auto".into(), think_seen: vec![], endpoints: vec![], active_remote: None, engine_pref: Default::default(), voice: 3, voice_speed: 1.0, mic: String::new(), speaker: String::new(), voice_setup: false, live_control: true, live_ask: false, voice_off: false, assistant_name: String::new(), name_asked: false, wake_word: true, check_updates: true, api: Default::default(), user_name: String::new(), desk: Default::default(),
         }
     }
 }
@@ -431,7 +435,7 @@ impl Store {
         let c = self.conn.lock().unwrap();
         let _ = c.execute("DELETE FROM msg_fts WHERE rowid IN (SELECT id FROM messages WHERE conv_id=?1)", params![id]);
         let _ = c.execute("DELETE FROM nemb WHERE id IN (SELECT id FROM messages WHERE conv_id=?1)", params![id]);
-        let _ = c.execute("DELETE FROM kv WHERE k IN (SELECT 'stat:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'rc:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'doc:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'src:'||id FROM messages WHERE conv_id=?1) OR k IN ('ep:'||?1, 'todos:'||?1)", params![id]);
+        let _ = c.execute("DELETE FROM kv WHERE k IN (SELECT 'stat:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'rc:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'doc:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'src:'||id FROM messages WHERE conv_id=?1) OR k IN (SELECT 'diff:'||id FROM messages WHERE conv_id=?1) OR k IN ('ep:'||?1, 'todos:'||?1, 'plan:'||?1, 'lastdiff:'||?1)", params![id]);
         let _ = c.execute("DELETE FROM messages WHERE conv_id=?1", params![id]);
         let _ = c.execute("DELETE FROM trace WHERE conv_id=?1", params![id]);
         let _ = c.execute("DELETE FROM trace_text WHERE conv_id=?1", params![id]);
@@ -456,6 +460,32 @@ impl Store {
         .filter_map(|x| x.ok())
         .collect()
     }
+    /// A new chat holding this one's messages up to and including `upto`, to try another way from there.
+    pub fn branch_conversation(&self, conv: &str, upto: i64) -> Option<Conversation> {
+        let from = self.conversations().into_iter().find(|c| c.id == conv)?;
+        let new = self.new_conversation(from.ws_id.as_deref());
+        self.rename_conversation(&new.id, &format!("{} (branch)", from.title));
+        for m in self.messages(conv).into_iter().filter(|m| m.id <= upto) {
+            let copy = self.add_message(&new.id, &m.role, &m.content);
+            for kind in ["diff", "stat", "rc", "doc", "src"] {
+                if let Some(v) = self.kv_get(&format!("{kind}:{}", m.id)) {
+                    self.kv_set(&format!("{kind}:{}", copy.id), &v);
+                }
+            }
+        }
+        if let Some(list) = self.kv_get(&format!("todos:{conv}")) {
+            self.kv_set(&format!("todos:{}", new.id), &list);
+        }
+        Some(new)
+    }
+
+    pub fn set_message(&self, id: i64, content: &str) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("UPDATE messages SET content=?2 WHERE id=?1", params![id, content]);
+        let _ = c.execute("DELETE FROM msg_fts WHERE rowid=?1", params![id]);
+        let _ = c.execute("INSERT INTO msg_fts(rowid,content) VALUES(?1,?2)", params![id, content]);
+    }
+
     pub fn add_message(&self, conv: &str, role: &str, content: &str) -> Msg {
         let now = data::now();
         let emb = memory::to_blob(&memory::embed(content));

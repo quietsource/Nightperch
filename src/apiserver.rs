@@ -19,6 +19,35 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Semaphore};
 
 pub const DEFAULT_PORT: u16 = 11500;
+/// A request may name this instead of a model, and gets whichever is chosen in Nightperch.
+const OUR_CHOICE: &str = "nightperch";
+static CHOICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The app says which engine model is chosen.
+pub fn set_choice(model: &str) {
+    let mut choice = CHOICE.lock().unwrap_or_else(|p| p.into_inner());
+    if *choice != model {
+        *choice = model.to_string();
+    }
+}
+
+/// The body with the chosen model written in where the request left the choice to us.
+/// `Err` when it did and nothing is chosen.
+fn name_model(body: Bytes, choice: &str) -> Result<Bytes, ()> {
+    // cheap to rule out: the name has to appear somewhere
+    if !body.windows(OUR_CHOICE.len()).any(|w| w == OUR_CHOICE.as_bytes()) {
+        return Ok(body);
+    }
+    let Ok(mut request) = serde_json::from_slice::<serde_json::Value>(&body) else { return Ok(body) };
+    if request["model"] != OUR_CHOICE {
+        return Ok(body);
+    }
+    if choice.is_empty() {
+        return Err(());
+    }
+    request["model"] = choice.into();
+    Ok(serde_json::to_vec(&request).map(Bytes::from).unwrap_or(body))
+}
 /// Images arrive inside the request, so it can be large.
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
@@ -163,10 +192,14 @@ async fn handle(
     let Some(engine) = engine::current() else {
         return Ok(error(StatusCode::SERVICE_UNAVAILABLE, "The Nightperch Engine is still starting."));
     };
+    let choice = CHOICE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let Ok(body) = name_model(body.to_bytes(), &choice) else {
+        return Ok(error(StatusCode::SERVICE_UNAVAILABLE, "No Nightperch Engine model is chosen on the PC."));
+    };
     let mut forward = client
         .request(method, format!("http://127.0.0.1:{}{path}", engine.port))
         .bearer_auth(&engine.token)
-        .body(body.to_bytes());
+        .body(body);
     if path != "/v1/models" {
         forward = forward.header(CONTENT_TYPE, "application/json");
     }
@@ -188,6 +221,15 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_choice_stands_in_for_a_model() {
+        let ask = |m: &str| Bytes::from(format!(r#"{{"model":"{m}","messages":[]}}"#));
+        let named = name_model(ask("nightperch"), "org/model").unwrap();
+        assert!(String::from_utf8_lossy(&named).contains(r#""model":"org/model""#));
+        assert_eq!(name_model(ask("other"), "org/model").unwrap(), ask("other"));
+        assert!(name_model(ask("nightperch"), "").is_err());
+    }
 
     fn status(addr: SocketAddr, request: &str) -> String {
         use std::io::{Read, Write};

@@ -21,6 +21,7 @@ pub enum Kind {
     Skill,
     Server,
     Action,
+    File,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +48,12 @@ fn typing(text: &str) -> Option<String> {
     (!rest.contains(char::is_whitespace)).then(|| rest.to_lowercase())
 }
 
+/// The file name being typed after an "@" at the end of the box.
+fn mentioning(text: &str) -> Option<String> {
+    let last = text.strip_suffix('\n').unwrap_or(text).split([' ', '\n']).next_back()?;
+    last.strip_prefix('@').map(str::to_lowercase)
+}
+
 /// A server's name as it appears inside its tool names.
 fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
@@ -58,7 +65,11 @@ impl App {
         if self.slash_closed {
             return vec![];
         }
-        let Some(q) = typing(&self.composer.text()) else { return vec![] };
+        let text = self.composer.text();
+        if let Some(q) = mentioning(&text) {
+            return self.file_items(&q);
+        }
+        let Some(q) = typing(&text) else { return vec![] };
         let ws = self.cur_ws().map(|w| w.id.clone());
         let mut all: Vec<Item> = crate::tools::visible_skills(&self.store, ws.as_deref())
             .into_iter()
@@ -85,10 +96,38 @@ impl App {
         all
     }
 
+    /// The project's files that match what has been typed after "@".
+    fn file_items(&self, q: &str) -> Vec<Item> {
+        let Some(root) = self.cur_ws().filter(|w| w.has_folder()).map(|w| std::path::PathBuf::from(&w.root)) else {
+            return vec![];
+        };
+        let mut all: Vec<String> = crate::codetools::files(&root).into_iter().filter(|p| p.to_lowercase().contains(q)).collect();
+        // a match in the file's own name comes before one in the folders above it
+        all.sort_by_key(|p| (!p.rsplit('/').next().unwrap_or(p).to_lowercase().starts_with(q), p.len()));
+        all.into_iter().take(30).map(|name| Item { kind: Kind::File, name, desc: String::new() }).collect()
+    }
+
+    /// What the model is told about the files named with "@".
+    fn mention_note(&self, text: &str) -> Option<String> {
+        let root = self.cur_ws().filter(|w| w.has_folder()).map(|w| std::path::PathBuf::from(&w.root))?;
+        let named: Vec<&str> = text
+            .split_whitespace()
+            .filter_map(|w| w.strip_prefix('@'))
+            .map(|w| w.trim_end_matches([',', '.', ':', ';', '?', ')']))
+            .filter(|p| !p.is_empty() && !p.contains("..") && root.join(p).is_file())
+            .take(10)
+            .collect();
+        (!named.is_empty()).then(|| {
+            format!("{MARK}\nThe user pointed at these project files; read them before answering: {}\n</nightperch-command>", named.join(", "))
+        })
+    }
+
     /// The hidden instructions for a message that opens with a known command.
     /// `Err` means the command cannot run yet and the message should stay in the box.
     pub fn slash_note(&self, text: &str) -> Result<Option<String>, String> {
-        let Some(name) = text.strip_prefix('/').and_then(|r| r.split_whitespace().next()) else { return Ok(None) };
+        let Some(name) = text.strip_prefix('/').and_then(|r| r.split_whitespace().next()) else {
+            return Ok(self.mention_note(text));
+        };
         let ws = self.cur_ws().map(|w| w.id.clone());
         let skill = crate::tools::visible_skills(&self.store, ws.as_deref())
             .into_iter()
@@ -127,7 +166,15 @@ impl App {
                 _ => Msg::Go(Screen::Settings),
             });
         }
-        self.composer = text_editor::Content::with_text(&format!("/{} ", item.name));
+        let next = if item.kind == Kind::File {
+            let typed = self.composer.text();
+            let typed = typed.strip_suffix('\n').unwrap_or(&typed);
+            let at = typed.rfind('@').unwrap_or(typed.len());
+            format!("{}@{} ", &typed[..at], item.name)
+        } else {
+            format!("/{} ", item.name)
+        };
+        self.composer = text_editor::Content::with_text(&next);
         self.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         None
     }
@@ -145,6 +192,7 @@ impl App {
                     Kind::Skill => "SKILLS",
                     Kind::Server => "TOOL SERVERS",
                     Kind::Action => "GO TO",
+                    Kind::File => "FILES",
                 };
                 list = list.push(container(txt(title, 10.0, FAINT)).padding(pad(5.0, 10.0)));
             }
@@ -152,10 +200,11 @@ impl App {
                 Kind::Skill => ("sparkles", PRIMARY),
                 Kind::Server => ("plug", TEAL),
                 Kind::Action => ("right", MUTED),
+                Kind::File => ("file", MUTED),
             };
             let line = row![
                 icon(ic, 14.0, col),
-                bold(format!("/{}", it.name), 13.5, TEXT),
+                bold(format!("{}{}", if it.kind == Kind::File { "@" } else { "/" }, it.name), 13.5, TEXT),
                 txt(short(&it.desc.replace('\n', " "), 80), 12.0, MUTED)
             ]
             .spacing(10)

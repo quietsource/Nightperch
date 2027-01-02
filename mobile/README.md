@@ -1,12 +1,12 @@
 # Nightperch for Android
 
-Nightperch as an Android device assistant. The interface is Rust and [iced](https://iced.rs); tool-call
-parsing, the model client, downloads, document reading, scheduling and secrets are the desktop app's own
-files. The Java in `java/` is only what Android will not let native code do.
+Nightperch as an Android chat app and device assistant. The interface is Rust and [iced](https://iced.rs);
+tool-call parsing, the model client and secrets are the desktop app's own files. The Java in `java/` is only
+what Android will not let native code do.
 
 ## What it does
 
-- Chat with a model on the phone (llama.cpp) or with a provider, your PC included.
+- Chat with a model on the phone (llama.cpp), on your PC, or with a provider.
 - Be the device assistant: a card over any app on a dimmed screen with a moving color glow, after
   AnythingLLM Mobile's and Circle to Search. Type or talk, share what is on the screen, ask about a
   photo or picture, or hold a live voice conversation.
@@ -14,9 +14,18 @@ files. The Java in `java/` is only what Android will not let native code do.
 - Phone tools: apps, links, alarms, timers, calendar, contacts, messages and email (you press send),
   dialler, directions, torch, volume, media, notifications, clipboard, settings pages.
 - Screen control through an accessibility service, off until you turn it on.
-- Documents (PDF, Word, Excel, slides, e-books, text), memory, skills, workspaces, scheduled requests,
-  MCP servers over HTTP, export and branching of chats.
-- One column on phones; two panes on unfolded foldables, tablets and landscape.
+- Web search and page reading, memory, history.
+- Phones get one column; unfolded foldables, tablets and landscape get a narrow sidebar you can hide.
+
+## Using your PC's models
+
+1. On the PC: Settings → API server, turn it on with **Allow other devices**, then **Show code**.
+2. Scan the code with the phone's camera, or copy the link and paste it under **Models** in the app.
+
+At home the phone uses your network. To use it from anywhere, install
+[Tailscale](https://tailscale.com/download) on both and sign them into the same tailnet; the code then
+carries the PC's Tailscale address too, and the app uses whichever answers. The PC must be on with
+Nightperch open, and Windows Firewall has to allow it.
 
 Approvals have three levels: never ask (the default), ask only for what reaches other people or apps, or
 always ask. Nightperch never presses its own buttons, at any level.
@@ -42,9 +51,8 @@ screen taller than 2048 pixels cannot be drawn on GPUs that fall back to minimal
 
 ## Not there yet
 
-- Hinge and tabletop posture are not detected; the panes split by window shape.
-- No camera video in live voice (photos can be attached), no QR pairing, no YouTube transcripts.
-- Documents are searched by words, not embeddings.
+- Hinge and tabletop posture are not detected.
+- No camera video in live voice (photos can be attached).
 
 ## Licences
 

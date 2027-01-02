@@ -22,6 +22,15 @@ impl App {
 
     /// End whatever the model is doing in the open chat, keeping what it already wrote.
     pub(crate) fn abort_turn(&mut self) {
+        // what was waiting to be said goes back in the box
+        if !self.queued.is_empty() {
+            let mut back = std::mem::take(&mut self.queued);
+            let typed = self.composer.text();
+            if !typed.trim().is_empty() {
+                back.push(typed.trim_end().to_string());
+            }
+            self.composer = text_editor::Content::with_text(&back.join("\n"));
+        }
         if let Some(h) = self.live.as_mut().and_then(|l| l.handle.take()) {
             h.abort();
         }
@@ -69,7 +78,6 @@ impl App {
         self.scrub_at = None;
         self.marks.clear();
         self.todos = self.read_todos(id);
-        self.todos_hidden = false;
         self.messages = self.store.messages(id);
         self.rendered.clear();
         self.rich.ui.clear();
@@ -77,6 +85,7 @@ impl App {
         self.rich.viewing = None;
         self.feat.flight = None;
         self.load_ui(id);
+        self.load_cards();
         let ms = self.messages.clone();
         self.stats.clear();
         // only the newest page is parsed for the screen; older ones are parsed as they are scrolled to
@@ -105,7 +114,6 @@ impl App {
         self.pending = None;
         self.rounds = 0;
         self.ctx_mark = 0;
-        self.recompute_diff();
         self.feat.receipts.clear();
         self.load_rewinds();
         for id in ms[self.view_from..].iter().filter(|m| m.role == "assistant").map(|m| m.id) {
@@ -152,9 +160,6 @@ impl App {
             self.audit(id);
             self.load_sources();
         }
-        if role == "tool" {
-            self.recompute_diff();
-        }
         self.flight_refresh();
         // while the newest text is being followed, what has run far off the top is let go
         if self.follow && self.view_to.is_none() && self.messages.len() - self.stretch().0 > crate::chat::KEEP {
@@ -187,10 +192,12 @@ impl App {
         self.scrub_at = None;
         self.tail();
         self.fixups = 0;
-        self.nudges = 0;
+        self.fresh_request();
+        self.plan_view = None;
         self.rich.viewing = None;
         self.feat.unattended = false;
         self.push_msg("user", text);
+        self.settle_plan(text);
         self.skill_mode = false;
         self.skill_saved = false;
         self.rounds = 0;
@@ -203,6 +210,12 @@ impl App {
 
     pub(crate) fn send(&mut self) -> Task<Msg> {
         let text = self.composer.text().trim().to_string();
+        // said while it works: kept for its next step
+        if self.working() && !text.is_empty() && !self.talk.on {
+            self.queued.push(text);
+            self.composer = text_editor::Content::new();
+            return Task::none();
+        }
         if (text.is_empty() && self.attachments.is_empty())
             || self.live.is_some()
             || self.busy_tool.is_some()
@@ -229,9 +242,10 @@ impl App {
         self.scrub_at = None;
         self.tail();
         self.fixups = 0;
-        self.nudges = 0;
+        self.fresh_request();
+        self.no_native = false;
         // a finished list belongs to the previous request
-        if !self.todos.is_empty() && self.todos.iter().all(|t| t.status == "done") {
+        if !self.todos.is_empty() && crate::coder::open_steps(&self.todos).is_empty() {
             self.todos.clear();
             self.store.kv_set(&format!("todos:{cid}"), "[]");
         }
@@ -245,6 +259,7 @@ impl App {
             }
         }
         self.push_msg("user", &format!("{text}{}{}", crate::attach::encode(&files), note.unwrap_or_default()));
+        self.settle_plan(&text);
         if self.cur_conv().map(|c| c.title == "New Thread" || c.title == "New conversation").unwrap_or(false) {
             let t: String =
                 if text.is_empty() { files.first().map(|f| f.name.clone()).unwrap_or_default() } else { text.clone() }

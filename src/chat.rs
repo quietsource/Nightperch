@@ -246,11 +246,13 @@ impl App {
         if self.jump.is_none() {
             if gap < NEAR_END && self.view_to.is_none() {
                 self.follow = true;
-            } else if y < self.scroll_y - 0.5 {
+            } else if y < self.scroll_y - 0.5 && (view - self.scroll_h).abs() <= 0.5 {
                 self.follow = false;
             }
         }
-        let rising = y < self.scroll_y - 0.5;
+        // a pane that changed size moved the offset by itself: that is not the reader scrolling up
+        let resized = (view - self.scroll_h).abs() > 0.5;
+        let rising = !resized && y < self.scroll_y - 0.5;
         self.scroll_y = y;
         self.scroll_h = view;
         if self.jump.is_none() && self.last_slide.elapsed().as_millis() > 200 {
@@ -307,7 +309,6 @@ impl App {
             let next = crate::livecall::merge_todos(&self.todos, c);
             if !next.is_empty() {
                 self.todos = next;
-                self.todos_hidden = false;
             }
         }
         // line counts for files being written; each old file is read once, when its path is complete
@@ -476,6 +477,85 @@ impl App {
         })
         .into()
     }
+    /// The task list as numbers down the right edge, level with the message dots on the left.
+    /// The current one is bright, finished ones are struck through, and hovering one reads it.
+    pub fn task_rail(&self) -> El<'_> {
+        responsive(move |size| {
+            const LINE: f32 = 18.0;
+            const EDGE: f32 = 14.0;
+            let tasks = self.todos.len();
+            if tasks == 0 {
+                return space().into();
+            }
+            let now = self
+                .todos
+                .iter()
+                .position(|t| t.status == "in_progress")
+                .or_else(|| self.todos.iter().position(|t| t.status == "pending"));
+            // those around the current one when there are too many
+            let fit = (((size.height * 0.7) / LINE) as usize).max(3).min(tasks);
+            let from = now.unwrap_or(tasks - 1).saturating_sub(fit / 2).min(tasks - fit);
+            let top = ((size.height - LINE * fit as f32) / 2.0).max(8.0);
+            let f = theme::cur_fade();
+            let mut numbers = column![];
+            for (i, task) in self.todos.iter().enumerate().skip(from).take(fit) {
+                let over = matches!(task.status.as_str(), "done" | "cancelled");
+                let col = if now == Some(i) {
+                    Color::WHITE
+                } else if self.task_hover == Some(i) {
+                    TEXT
+                } else {
+                    alpha(Color::WHITE, 0.34)
+                };
+                let number: iced::widget::text::Span<'_, ()> =
+                    iced::widget::span(format!("{}.", i + 1)).strikethrough(over);
+                let cell = container(iced::widget::rich_text([number]).size(12).color(fa(f, col)))
+                    .center_x(Length::Fixed(24.0))
+                    .center_y(Length::Fixed(LINE));
+                numbers = numbers.push(
+                    mouse_area(cell)
+                        .on_enter(Msg::TaskHover(i))
+                        .on_exit(Msg::TaskLeave(i))
+                        .interaction(mouse::Interaction::Pointer),
+                );
+            }
+            let rail = container(numbers)
+                .align_right(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding { top, right: EDGE, ..Padding::ZERO });
+            let mut layers = stack![rail].width(Length::Fill).height(Length::Fill);
+            let hovered = self.task_hover.filter(|i| (from..from + fit).contains(i));
+            if let Some((i, task)) = hovered.and_then(|i| Some((i, self.todos.get(i)?))) {
+                let a = self.anims.get("task").clamp(0.0, 1.0);
+                let y = (top + LINE * (i - from) as f32 - 14.0).clamp(8.0, (size.height - 110.0).max(8.0));
+                let state = match task.status.as_str() {
+                    "done" => " · done",
+                    "cancelled" => " · cancelled",
+                    "in_progress" => " · in progress",
+                    _ => "",
+                };
+                let card = container(
+                    column![
+                        txt(format!("Task {} of {tasks}{state}", i + 1), 10.5, alpha(FAINT, a)),
+                        txt(short(&task.task, 300), 12.5, alpha(TEXT, a))
+                    ]
+                    .spacing(4),
+                )
+                .padding(pad(10.0, 14.0))
+                .max_width(320)
+                .style(theme::tinted(alpha(SURFACE2, a), Color::TRANSPARENT, 14.0));
+                layers = layers.push(
+                    container(card)
+                        .align_right(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(Padding { top: y, right: EDGE + 28.0 - (1.0 - a) * 6.0, ..Padding::ZERO }),
+                );
+            }
+            layers.into()
+        })
+        .into()
+    }
+
 }
 
 #[cfg(test)]

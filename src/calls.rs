@@ -203,7 +203,7 @@ fn skip_space(text: &str, at: usize) -> usize {
 }
 
 /// The JSON at `at`: its value, where it ends, and whether it was finished.
-fn json_at(text: &str, at: usize) -> Option<(Value, usize, bool)> {
+pub(crate) fn json_at(text: &str, at: usize) -> Option<(Value, usize, bool)> {
     let at = skip_space(text, at);
     if !text[at..].starts_with(['{', '[']) {
         return None;
@@ -238,6 +238,12 @@ fn typed(key: &str, raw: &str, is_string: Option<bool>) -> Value {
             | "contents"
             | "text"
             | "command"
+            | "plan"
+            | "summary"
+            | "task"
+            | "include"
+            | "from"
+            | "to"
             | "old"
             | "old_string"
             | "new"
@@ -592,10 +598,37 @@ fn pythonic(text: &str, out: &mut Vec<Found>) {
     }
 }
 
+/// A call written as the tool's name and its arguments on a line of their own, with or without
+/// brackets: `(propose_plan {...})`, `read_file({...})`. Only a whole object counts.
+fn bare(text: &str, out: &mut Vec<Found>) {
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(?m)^[ \t]*(\()?[ \t]*((?:{})|mcp__\w+)[ \t]*(\()?[ \t]*\{{", KNOWN.join("|"))).unwrap()
+    });
+    let mut from = 0;
+    while let Some(c) = HEAD.captures_at(text, from) {
+        let whole = c.get(0).unwrap();
+        from = whole.end();
+        let Some((args, mut end, true)) = json_at(text, whole.end() - 1) else { continue };
+        let brackets = usize::from(c.get(1).is_some()) + usize::from(c.get(3).is_some());
+        for _ in 0..brackets {
+            let after = text[end..].trim_start();
+            if after.starts_with(')') {
+                end = text.len() - after.len() + 1;
+            }
+        }
+        // anything else on the line makes it a sentence about the tool, not a call to it
+        if !text[end..].split('\n').next().unwrap_or("").trim().is_empty() {
+            continue;
+        }
+        from = end;
+        out.push(Found { name: c[2].to_string(), args, closed: true, span: whole.start()..end });
+    }
+}
+
 /// Every call written in a model's own syntax, in order. `text` is a cleaned reply.
 pub fn find(text: &str) -> Vec<Found> {
     let mut all = vec![];
-    for read in [gemma, invoke, function_tags, arg_pairs, mistral, marked, kimi_k3, json_lists, pythonic] {
+    for read in [gemma, invoke, function_tags, arg_pairs, mistral, marked, kimi_k3, json_lists, pythonic, bare] {
         let mut some = vec![];
         read(text, &mut some);
         // the same stretch of text is only read by the first format that claims it
@@ -961,11 +994,20 @@ pub const KNOWN: &[&str] = &[
     "skill_use",
     "skill_create",
     "list_dir",
+    "find_files",
     "read_file",
     "search_files",
     "write_file",
     "edit_file",
+    "move_file",
+    "delete_file",
     "run_command",
+    "check_code",
+    "process_output",
+    "process_stop",
+    "explore",
+    "todo_update",
+    "propose_plan",
     "web_search",
     "web_fetch",
     "browser_open",
@@ -1133,6 +1175,22 @@ pub fn repair_args(raw: &str) -> Option<Value> {
         Some(i) if t[i + 1..].chars().all(|c| c == '}' || c.is_whitespace()) => &t[..=i],
         _ => t.trim_end_matches('}').trim_end(),
     };
+    // switches and numbers written before or after the text fields are taken out first
+    static LEADING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^\s*"(\w+)"\s*:\s*(true|false|-?\d+)\s*,\s*"#).unwrap());
+    static TRAILING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"",\s*"(\w+)"\s*:\s*(true|false|-?\d+)\s*$"#).unwrap());
+    let mut plain = serde_json::Map::new();
+    let mut t = t;
+    while let Some(c) = LEADING.captures(t) {
+        plain.insert(c[1].to_string(), serde_json::from_str(&c[2]).ok()?);
+        t = &t[c.get(0).unwrap().end()..];
+    }
+    while let Some(c) = TRAILING.captures(t) {
+        plain.insert(c[1].to_string(), serde_json::from_str(&c[2]).ok()?);
+        // the quote that closed the field before it stays
+        t = &t[..c.get(0).unwrap().start() + 1];
+    }
     let first = FIRST.captures(t)?;
     let mut keys = vec![(first[1].to_string(), first.get(0).unwrap().end())];
     let mut ends = vec![];
@@ -1145,7 +1203,7 @@ pub fn repair_args(raw: &str) -> Option<Value> {
         keys.push((k.to_string(), m.get(0).unwrap().end()));
     }
     ends.push(if t.ends_with('"') { t.len() - 1 } else { t.len() });
-    let mut obj = serde_json::Map::new();
+    let mut obj = plain;
     for (i, (k, start)) in keys.iter().enumerate() {
         let end = ends[i].max(*start);
         obj.insert(k.clone(), Value::String(unescape(&t[*start..end])));
@@ -1471,5 +1529,36 @@ mod tests {
             assert!(parse_calls(s).is_empty(), "{s}");
             assert_eq!(strip_calls(s), s);
         }
+    }
+}
+
+#[cfg(test)]
+mod bare_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_and_its_arguments_on_their_own_line_are_a_call() {
+        for said in [
+            "(read_file {\"path\":\"a.rs\"})",
+            "I will look.\nread_file({\"path\":\"a.rs\"})",
+            "read_file {\"path\":\"a.rs\"}",
+        ] {
+            let calls = parse_calls(said);
+            let call = calls[0].as_ref().unwrap();
+            assert_eq!((call.name.as_str(), call.args["path"].as_str()), ("read_file", Some("a.rs")), "{said}");
+            assert!(!strip_calls(said).contains("a.rs"), "{said}");
+        }
+        assert!(parse_calls("read_file {\"path\":\"a.rs\"} is how you would ask for it.").is_empty());
+        assert!(parse_calls("Like this:\n```\nread_file({\"path\":\"a.rs\"})\n```").is_empty());
+    }
+
+    #[test]
+    fn a_file_with_a_stray_quote_is_still_written() {
+        let said = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"append\":false,\"content\":\"x = f\\\"{len(a)}\")\\n\",\"path\":\"t.py\"} </tool_call>";
+        let calls = parse_calls(said);
+        let call = calls[0].as_ref().unwrap();
+        assert_eq!(call.args["path"], "t.py");
+        assert_eq!(call.args["append"], false);
+        assert!(call.args["content"].as_str().unwrap().contains("{len(a)}"));
     }
 }

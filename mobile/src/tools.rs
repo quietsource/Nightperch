@@ -1,8 +1,7 @@
 //! What the assistant can do on a phone. Looking things up and the app's own memory are done
 //! here; everything that touches Android is done by `Bridge` in Java.
 use crate::calls::ToolCall;
-use crate::data::now;
-use crate::store::{Approvals, Named, Settings, Store};
+use crate::store::{Approvals, Settings, Store};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -32,11 +31,6 @@ pub const TOOLS: &[Tool] = &[
     t("web_fetch", "Read a web page.", r#"{"url":"https://..."}"#, Web, false),
     t("remember", "Save a lasting fact about the person.", r#"{"fact":"..."}"#, Always, false),
     t("recall", "Search what you have saved about the person.", r#"{"query":"..."}"#, Always, false),
-    t("search_documents", "Search the documents added to this workspace.", r#"{"query":"..."}"#, Always, false),
-    t("create_document", "Make a file the person can share.", r#"{"name":"...","format":"pdf|docx|md|txt","content":"..."}"#, Always, false),
-    t("schedule_task", "Keep the person updated or remind them: run a request later or on a repeat and notify them of the answer. Use it whenever they ask to be kept informed, updated or reminded.", r#"{"when":"every Nm or every Nh with the person's own N | daily HH:MM | weekdays 9am | in 45m | at 17:30","prompt":"the full instruction to carry out each time"}"#, Always, true),
-    t("list_tasks", "The scheduled requests.", "{}", Always, false),
-    t("cancel_task", "Remove a scheduled request.", r#"{"id":"..."}"#, Always, true),
     t("open_app", "Open an app by name.", r#"{"name":"..."}"#, Device, false),
     t("list_apps", "The installed apps.", "{}", Device, false),
     t("open_url", "Open a link or deep link.", r#"{"url":"..."}"#, Device, true),
@@ -77,11 +71,11 @@ pub fn enabled(tool: &Tool, s: &Settings) -> bool {
 }
 
 /// The tools as an OpenAI-style server takes them. It then holds the model to well-formed calls.
-pub fn schemas(s: &Settings, extra: &[(String, String)]) -> Value {
+pub fn schemas(s: &Settings) -> Value {
     let function = |name: &str, desc: &str, parameters: Value| {
         json!({"type": "function", "function": {"name": name, "description": desc, "parameters": parameters}})
     };
-    let mut out: Vec<Value> = TOOLS
+    let out: Vec<Value> = TOOLS
         .iter()
         .filter(|t| enabled(t, s))
         .map(|t| {
@@ -105,31 +99,18 @@ pub fn schemas(s: &Settings, extra: &[(String, String)]) -> Value {
             function(t.name, t.desc, json!({"type": "object", "properties": properties, "required": required}))
         })
         .collect();
-    out.extend(extra.iter().map(|(n, d)| function(n, d, json!({"type": "object"}))));
     Value::Array(out)
 }
 
 /// `native`: the server is given the schemas, so the prompt need not teach a format.
-pub fn prompt(s: &Settings, native: bool, extra: &[(String, String)], skills: &[Named]) -> String {
-    let mut p = String::new();
-    p.push_str("When asked to keep them updated on something, use schedule_task with a prompt that says what to look up each time. If they give no interval, take every 6h, and say which you set. After scheduling, tell them the interval the tool reports.\n");
+pub fn prompt(s: &Settings, native: bool) -> String {
     if native {
-        p.push_str("Use your tools to act on the phone or to look things up. Never invent results. Answer in words when no tool is needed.\n");
-    } else {
+        return "Use your tools to act on the phone or to look things up. Never invent results. Answer in words when no tool is needed.\n".into();
+    }
     // a real call as the example: small models copy a placeholder word for word
-    p.push_str("## Tools\nTo use a tool, reply with ONLY a tool call, then wait for the result. For example, to look up what you know about a birthday:\n<tool_call>{\"name\":\"recall\",\"arguments\":{\"query\":\"birthday\"}}</tool_call>\nUse the name and arguments of the tool you need, from the list below. Never invent results. Answer in words when no tool is needed.\n");
+    let mut p = String::from("## Tools\nTo use a tool, reply with ONLY a tool call, then wait for the result. For example, to look up what you know about a birthday:\n<tool_call>{\"name\":\"recall\",\"arguments\":{\"query\":\"birthday\"}}</tool_call>\nUse the name and arguments of the tool you need, from the list below. Never invent results. Answer in words when no tool is needed.\n");
     for t in TOOLS.iter().filter(|t| enabled(t, s)) {
         p.push_str(&format!("- {} {} — {}\n", t.name, t.args, t.desc));
-    }
-    for (name, desc) in extra {
-        p.push_str(&format!("- {name} — {desc}\n"));
-    }
-    }
-    if !skills.is_empty() {
-        p.push_str("\n## Skills\nProcedures the person saved. Follow one when it matches the request.\n");
-        for k in skills {
-            p.push_str(&format!("### {}\n{}\n", k.name, k.text));
-        }
     }
     p
 }
@@ -165,128 +146,33 @@ fn text<'a>(a: &'a Value, key: &str) -> Result<&'a str, String> {
     a[key].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("'{key}' is required"))
 }
 
-pub async fn run(c: &ToolCall, store: &Store, s: &Settings) -> Result<String, String> {
+pub async fn run(c: &ToolCall, store: &Store) -> Result<String, String> {
     let a = &c.args;
     match c.name.as_str() {
         "web_search" => search(text(a, "query")?).await,
         "web_fetch" => fetch_page(text(a, "url")?).await,
         "remember" => {
             let fact = text(a, "fact")?;
-            let item = Named { id: String::new(), name: String::new(), text: fact.into(), extra: String::new() };
-            store.put("memory", "", &item);
+            store.remember(fact);
             Ok("Saved.".into())
         }
         "recall" => {
             let q = a["query"].as_str().unwrap_or("").to_lowercase();
             let words: Vec<&str> = q.split_whitespace().collect();
             let found: Vec<String> = store
-                .list("memory", None)
+                .memories()
                 .into_iter()
-                .filter(|m| words.is_empty() || words.iter().any(|w| m.text.to_lowercase().contains(w)))
+                .map(|m| m.1)
+                .filter(|m| words.is_empty() || words.iter().any(|w| m.to_lowercase().contains(w)))
                 .take(20)
-                .map(|m| m.text)
                 .collect();
             Ok(if found.is_empty() { "Nothing saved about that.".into() } else { found.join("\n") })
-        }
-        "search_documents" => {
-            let found = store.search_documents(&s.workspace, text(a, "query")?, 6);
-            Ok(if found.is_empty() {
-                "No passage matches.".into()
-            } else {
-                found.into_iter().map(|(n, p, t)| format!("[{n}, page {p}]\n{t}")).collect::<Vec<_>>().join("\n\n")
-            })
-        }
-        "create_document" => create_document(a).await,
-        "schedule_task" => {
-            let line = format!("{} {}", text(a, "when")?, text(a, "prompt")?);
-            let (when, next, prompt) = crate::schedule::parse(&line, chrono::Local::now())
-                .ok_or("say when as: daily 08:00, weekdays 9am, every 2h, in 45m or at 17:30")?;
-            let job = crate::schedule::Job {
-                id: crate::data::new_id(),
-                prompt,
-                when,
-                next,
-                enabled: true,
-                ws_id: Some(s.workspace.clone()),
-                last: None,
-            };
-            store.save_job(&job);
-            arm(store);
-            let offline = if s.web { "" } else { " Web search is off, so news and other fresh facts cannot be looked up until they turn it on." };
-            Ok(format!("Scheduled: {}. They get a notification each time.{offline}", crate::schedule::describe(&job)))
-        }
-        "list_tasks" => Ok(store
-            .jobs()
-            .iter()
-            .map(|j| format!("{}: {} — {}", j.id, crate::schedule::describe(j), j.prompt))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        "cancel_task" => {
-            store.remove(text(a, "id")?);
-            arm(store);
-            Ok("Removed.".into())
         }
         other => {
             let tool = TOOLS.iter().find(|t| t.name == other).ok_or("there is no such tool")?;
             crate::bridge::ask(tool.name, a.clone()).await
         }
     }
-}
-
-/// Ask Android to wake the app when the next scheduled request is due.
-pub fn arm(store: &Store) {
-    let next = store.jobs().iter().filter(|j| j.enabled).map(|j| j.next).min();
-    let _ = crate::bridge::call("arm", json!({ "at": next.unwrap_or(0), "now": now() }));
-}
-
-async fn create_document(a: &Value) -> Result<String, String> {
-    let format = a["format"].as_str().unwrap_or("md").to_lowercase();
-    let content = text(a, "content")?;
-    let stem: String = text(a, "name")?
-        .chars()
-        .map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' })
-        .take(60)
-        .collect();
-    let dir = crate::data::dir("documents");
-    let path = dir.join(format!("{}.{format}", stem.trim()));
-    match format.as_str() {
-        "md" | "txt" => std::fs::write(&path, content).map_err(|e| e.to_string())?,
-        "docx" => write_docx(&path, content)?,
-        // Android lays out the pages
-        "pdf" => {
-            crate::bridge::ask("make_pdf", json!({"path": path, "content": content})).await?;
-        }
-        _ => return Err("the format is pdf, docx, md or txt".into()),
-    }
-    crate::core::emit(crate::core::Event::File { path: path.to_string_lossy().into_owned() });
-    Ok(format!("Made {}. The person can share it from the chat.", path.file_name().unwrap_or_default().to_string_lossy()))
-}
-
-fn write_docx(path: &std::path::Path, content: &str) -> Result<(), String> {
-    use std::io::Write;
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let body: String = content
-        .lines()
-        .map(|l| {
-            let heading = l.starts_with('#');
-            let props = if heading { "<w:rPr><w:b/><w:sz w:val=\"32\"/></w:rPr>" } else { "" };
-            let line = esc(l.trim_start_matches('#').trim());
-            format!("<w:p><w:r>{props}<w:t xml:space=\"preserve\">{line}</w:t></w:r></w:p>")
-        })
-        .collect();
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut z = zip::ZipWriter::new(file);
-    let parts = [
-        ("[Content_Types].xml", r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_string()),
-        ("_rels/.rels", r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.to_string()),
-        ("word/document.xml", format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#)),
-    ];
-    for (name, xml) in parts {
-        z.start_file(name, zip::write::SimpleFileOptions::default()).map_err(|e| e.to_string())?;
-        z.write_all(xml.as_bytes()).map_err(|e| e.to_string())?;
-    }
-    z.finish().map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 // ---- the web ----
@@ -297,8 +183,20 @@ fn plain(html: &str) -> String {
     static DROP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?is)<script.*?</script>|<style.*?</style>|<!--.*?-->|<head.*?</head>").unwrap()
     });
+    // what ends a block ends a line; every other tag goes without a trace
+    static BREAK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)</(p|div|li|tr|h[1-6]|section|article|table|ul|ol)>|<br[^>]*>").unwrap()
+    });
+    static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<[^>]*>").unwrap());
     let t = DROP.replace_all(html, " ");
-    let t = crate::extract::strip_tags(&t);
+    let t = BREAK.replace_all(&t, "\n");
+    let t = TAG.replace_all(&t, "")
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
     t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 

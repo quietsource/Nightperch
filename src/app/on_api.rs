@@ -19,6 +19,16 @@ impl App {
                     return Task::none();
                 }
             },
+            Msg::ApiPairing(found) => {
+                self.pairing = Some(found);
+                self.show_pairing_code();
+                return Task::none();
+            }
+            Msg::ApiShowCode => {
+                self.pairing_shown = !self.pairing_shown;
+                self.show_pairing_code();
+                return if self.pairing_shown { find_addresses() } else { Task::none() };
+            }
             // `update` sends only the messages above
             _ => return Task::none(),
         }
@@ -26,7 +36,20 @@ impl App {
             self.settings.api.key = crate::apiserver::new_key();
         }
         self.save_settings();
-        self.sync_api_server()
+        let task = self.sync_api_server();
+        self.show_pairing_code();
+        task
+    }
+
+    /// Draw the code a phone scans, from the addresses and key as they are now.
+    fn show_pairing_code(&mut self) {
+        let api = &self.settings.api;
+        self.pairing_code = self
+            .pairing
+            .as_ref()
+            .filter(|_| self.pairing_shown && api.enabled && api.network)
+            .and_then(|found| crate::pairing::link(found, api.port, &api.key))
+            .and_then(|link| iced::widget::qr_code::Data::new(link).ok());
     }
 
     /// Bring the server in line with its settings, and the engine up behind it.
@@ -40,7 +63,12 @@ impl App {
         match crate::apiserver::start(&self.settings.api) {
             Ok(server) => {
                 self.api_server = Some(server);
-                self.start_engine()
+                let start = self.start_engine();
+                if self.settings.api.network {
+                    Task::batch([start, find_addresses()])
+                } else {
+                    start
+                }
             }
             Err(why) => {
                 self.api_error = Some(why);
@@ -48,4 +76,11 @@ impl App {
             }
         }
     }
+}
+
+fn find_addresses() -> Task<Msg> {
+    Task::perform(
+        async { tokio::task::spawn_blocking(crate::pairing::addresses).await.unwrap_or_default() },
+        Msg::ApiPairing,
+    )
 }

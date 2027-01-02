@@ -1453,11 +1453,36 @@ impl App {
                 ),
                 card(
                     "Replies",
-                    vec![self.setting(
-                        "Require complete code",
-                        "Placeholders such as “rest of the code here” are rejected and the model is asked again.",
-                        self.switch("fullcode", s.full_code, Some(Msg::ToggleFullCode))
-                    )]
+                    vec![
+                        self.setting(
+                            "Require complete code",
+                            "Placeholders such as “rest of the code here” are rejected and the model is asked again.",
+                            self.switch("fullcode", s.full_code, Some(Msg::ToggleFullCode))
+                        ),
+                        self.setting(
+                            "Plan before large jobs",
+                            "A large coding job shows you its plan and changes nothing until you press Proceed.",
+                            self.switch("planfirst", s.plan_first, Some(Msg::TogglePlanFirst))
+                        ),
+                        self.setting(
+                            "Language servers",
+                            &{
+                                let found: Vec<String> = crate::lsp::installed().iter().map(|(l, s)| format!("{l} ({s})")).collect();
+                                let how = "These let the model see errors as it edits and look up where things are defined. Nightperch uses the ones installed on this PC.";
+                                if found.is_empty() {
+                                    format!("{how} None found: rust-analyzer, typescript-language-server, pyright, gopls and clangd are recognised.")
+                                } else {
+                                    format!("{how} Found: {}.", found.join(", "))
+                                }
+                            },
+                            space().into()
+                        ),
+                        self.setting(
+                            "Skills from other agents",
+                            "Also use the skills Claude Code, Codex and OpenCode keep on this PC. Nightperch only reads them.",
+                            self.switch("outskills", s.outside_skills, Some(Msg::ToggleOutsideSkills))
+                        )
+                    ]
                 ),
                 card(
                     "Persona",
@@ -1583,7 +1608,40 @@ impl App {
                 ),
             ],
         ));
+        if api.network {
+            cards = cards.push(self.phone_card(&copy));
+        }
         cards.into()
+    }
+
+    /// Pairing the Android app: a code to scan, or a link to paste.
+    fn phone_card<'a>(&'a self, copy: &dyn Fn(&str, String) -> El<'a>) -> El<'a> {
+        let api = &self.settings.api;
+        let where_now = match &self.pairing {
+            None => "Looking for this PC's addresses".to_string(),
+            Some(a) => {
+                let home = a.lan.map_or_else(|| "no home network".to_string(), |ip| format!("home network {ip}"));
+                match a.name.clone().or_else(|| a.tailscale.map(|ip| ip.to_string())) {
+                    Some(t) => format!("On your {home} and over Tailscale as {t}."),
+                    None => format!("On your {home}. To reach this PC from anywhere, install Tailscale here and on the phone and sign both in."),
+                }
+            }
+        };
+        let label = if self.pairing_shown { "Hide code" } else { "Show code" };
+        let show = self.btn("api-code", None, label, Some(Msg::ApiShowCode), Look::tonal().p(pad(7.0, 14.0)), TEXT);
+        let mut rows = vec![self.setting("Nightperch on Android", &where_now, show)];
+        if let Some(code) = &self.pairing_code {
+            let link = self.pairing.as_ref().and_then(|a| crate::pairing::link(a, api.port, &api.key)).unwrap_or_default();
+            rows.push(cell(
+                column![
+                    iced::widget::qr_code(code).cell_size(4),
+                    txt("Scan it with the phone's camera, or copy the link and paste it under Models in the app. It contains your API key, so don't share it.", 12.5, MUTED),
+                    copy("api-link", link)
+                ]
+                .spacing(10),
+            ));
+        }
+        card("Phone", rows)
     }
 
     fn voice_settings(&self) -> El<'_> {

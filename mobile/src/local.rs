@@ -1,5 +1,5 @@
 //! The model on the phone: llama.cpp's server, which ships inside the app and is started when a
-//! reply is first wanted. It listens on this phone only unless sharing is turned on.
+//! reply is first wanted. It listens on this phone only.
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -12,9 +12,6 @@ struct Running {
 }
 
 static SERVER: Mutex<Option<Running>> = Mutex::new(None);
-
-/// The port other devices use when the model is shared.
-pub const SHARED_PORT: u16 = 11500;
 
 pub fn models_dir() -> PathBuf {
     crate::data::dir("models")
@@ -64,9 +61,9 @@ pub fn loaded() -> Option<String> {
 }
 
 /// The port of a server that has this model loaded, starting one if need be.
-pub async fn ensure(model: &str, context: u32, threads: u32, share: Option<&str>) -> Result<u16, String> {
+pub async fn ensure(model: &str, context: u32, threads: u32) -> Result<u16, String> {
     if model.is_empty() {
-        return Err("No model is chosen. Download one under Models, or add a provider.".into());
+        return Err("No model is chosen. Download one under Models, or connect your PC.".into());
     }
     // warming up and a first question can both ask at once: one of them loads, the other waits
     static LOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -75,7 +72,7 @@ pub async fn ensure(model: &str, context: u32, threads: u32, share: Option<&str>
     if !path.is_file() {
         return Err(format!("{model} is not on this phone any more"));
     }
-    let want = format!("{model}|{context}|{threads}|{}", share.unwrap_or(""));
+    let want = format!("{model}|{context}|{threads}");
     let mut running = {
         let mut s = SERVER.lock().unwrap_or_else(|p| p.into_inner());
         match s.as_mut() {
@@ -100,16 +97,13 @@ pub async fn ensure(model: &str, context: u32, threads: u32, share: Option<&str>
         return Ok(port);
     }
     stop();
-    let port = match share {
-        Some(_) => SHARED_PORT,
-        None => std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port(),
-    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let libs = crate::data::native_dir();
     let log = std::fs::File::create(crate::data::home().join("server.log")).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(libs.join("libllamaserver.so"));
     cmd.args(["-m".as_ref(), path.as_os_str()])
         .args(["--port", &port.to_string(), "-c", &context.to_string(), "--jinja", "--no-webui", "-np", "1"])
-        .args(["--host", if share.is_some() { "0.0.0.0" } else { "127.0.0.1" }]);
+        .args(["--host", "127.0.0.1"]);
     let threads = if threads > 0 { threads } else { fast_cores() };
     if threads > 0 {
         cmd.args(["-t", &threads.to_string()]);
@@ -117,8 +111,7 @@ pub async fn ensure(model: &str, context: u32, threads: u32, share: Option<&str>
     if let Some(p) = projector(model) {
         cmd.arg("--mmproj").arg(p);
     }
-    // a shared server takes the shared key, so other devices can be given it
-    cmd.env("LLAMA_API_KEY", share.unwrap_or(crate::runtime::api_key()))
+    cmd.env("LLAMA_API_KEY", crate::runtime::api_key())
         .env("LD_LIBRARY_PATH", &libs)
         .current_dir(&libs)
         .stdin(Stdio::null())

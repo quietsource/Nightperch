@@ -12,6 +12,7 @@ mod on_window;
 #[cfg(debug_assertions)]
 mod preview;
 mod transfers;
+mod agent;
 mod turn;
 mod update;
 #[cfg(not(debug_assertions))]
@@ -228,6 +229,8 @@ pub enum Msg {
     ApiPortTyped(String),
     ApiPortSave,
     ApiNewKey,
+    ApiShowCode,
+    ApiPairing(crate::pairing::Addresses),
     MemQuery(String),
     MemSearch,
     FactInput(String),
@@ -357,6 +360,8 @@ pub enum Msg {
     Measured(Vec<(i64, f32)>, Option<i64>),
     ScrubHover(i64),
     ScrubLeave(i64),
+    TaskHover(usize),
+    TaskLeave(usize),
     Jump(i64),
     Ui(crate::menu::Act),
     Tray(crate::tray::Event),
@@ -378,8 +383,13 @@ pub enum Msg {
     Shelf(crate::shelf::Act),
     Og(crate::og::app::Msg),
     SampleUsage,
-    HideTodos,
-    FoldTodos,
+    OpenPlan(i64),
+    ClosePlan,
+    ProceedPlan(i64),
+    Branch(i64),
+    Unqueue(usize),
+    ToggleOutsideSkills,
+    TogglePlanFirst,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -388,6 +398,7 @@ pub enum Pop {
     Model,
     Context,
     Attach,
+    Changes,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -634,7 +645,6 @@ pub struct App {
     pub loaded_ctx: u32,
     pub want_scan: bool,
     pub scan_toast: bool,
-    pub diff_tot: (u32, u32),
     pub ctx_mark: i64,
     /// the stretch of the chat that is laid out; `view_to` none means through the newest
     /// what is being noted down for Flight path while a reply is written
@@ -663,6 +673,11 @@ pub struct App {
     pub set_tab: u8,
     pub mem_search: bool,
     pub api_server: Option<crate::apiserver::Server>,
+    /// where a phone can reach this PC, and the code that tells it; hidden until asked for,
+    /// since it carries the key
+    pub pairing: Option<crate::pairing::Addresses>,
+    pub pairing_shown: bool,
+    pub pairing_code: Option<iced::widget::qr_code::Data>,
     pub api_error: Option<String>,
     /// the port as it is being typed
     pub api_port: String,
@@ -670,10 +685,40 @@ pub struct App {
     pub slash_sel: usize,
     pub slash_closed: bool,
     pub todos: Vec<crate::tools::Todo>,
-    pub todos_hidden: bool,
-    pub todos_folded: bool,
+    /// the task whose number the pointer is on
+    pub task_hover: Option<usize>,
+    /// file changes made since the task list was last updated
+    pub unlisted: u32,
     pub fixups: u8,
     pub nudges: u8,
+    /// how often this request has sent the model back in all
+    pub pushes: u8,
+    /// the reply in progress ran out of room
+    pub cut: bool,
+    /// code was changed and nothing has checked it since
+    pub unchecked: bool,
+    pub asked_check: bool,
+    /// the server turned the tools down, so they are only taught in words
+    pub no_native: bool,
+    pub force_call: bool,
+    /// tests were written and have not been run since
+    pub untested: bool,
+    pub asked_plan: bool,
+    /// the last reply that stopped without a tool call
+    pub last_reply: String,
+    pub retries: u8,
+    /// the last tool call and how many times in a row it has been made
+    pub last_call: (String, u32),
+    pub new_files: HashSet<String>,
+    /// each chat's picture of its project, made once so the prompt cache holds
+    pub briefs: HashMap<String, String>,
+    pub plans: HashMap<i64, crate::coder::Plan>,
+    /// what each file change in the open chat did, shown on its card
+    pub diffs: HashMap<i64, String>,
+    /// said while the model was working; goes in at its next step
+    pub queued: Vec<String>,
+    /// the plan open for reading
+    pub plan_view: Option<(i64, Vec<iced::widget::markdown::Item>)>,
     pub menu: Option<(crate::menu::Target, iced::Point)>,
     pub dialog: Option<crate::menu::Dialog>,
     pub hidden: bool,
@@ -714,8 +759,7 @@ pub const MCP_PRESETS: [(&str, &str, &str); 5] = [
 
 pub const SCROLL: &str = "chat-scroll";
 const MAX_CALLS: usize = 8;
-const MAX_ROUNDS: u32 = 60;
-const MAX_NUDGES: u8 = 3;
+const MAX_ROUNDS: u32 = 200;
 /// Context windows from this size up get the full coding method.
 const ROOMY_CTX: usize = 12_000;
 
@@ -798,17 +842,6 @@ impl App {
             },
             Msg::Headers,
         )
-    }
-
-    pub fn recompute_diff(&mut self) {
-        let (mut a, mut r) = (0u32, 0u32);
-        for m in self.messages.iter().filter(|m| m.role == "tool") {
-            if let Some((x, y)) = tools::parse_diff(&m.content) {
-                a += x;
-                r += y;
-            }
-        }
-        self.diff_tot = (a, r);
     }
 
     pub(crate) fn refresh(&mut self) {

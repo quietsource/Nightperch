@@ -1,6 +1,6 @@
 [package]
 name = "nightperch-mobile"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false
@@ -27,8 +27,6 @@ chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 ring = "0.17"
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
-pdf-extract = "0.12.1"
 log = "0.4"
 
 [patch."https://github.com/Santuzius/iced"]

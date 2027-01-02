@@ -163,7 +163,7 @@ impl App {
         ))
     }
 
-    fn diff_block<'a>(&self, diff: &str) -> El<'a> {
+    pub(crate) fn diff_block<'a>(&self, diff: &str) -> El<'a> {
         const LINES: usize = 500;
         let mut c: Column<'a, Msg> = column![].spacing(1);
         for line in diff.lines().take(LINES) {

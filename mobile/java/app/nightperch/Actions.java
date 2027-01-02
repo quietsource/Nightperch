@@ -1,6 +1,5 @@
 package app.nightperch;
 
-import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -15,7 +14,6 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.database.Cursor;
-import android.graphics.pdf.PdfDocument;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.location.Location;
@@ -31,15 +29,12 @@ import android.provider.CalendarContract;
 import android.provider.ContactsContract;
 import android.provider.Settings;
 import android.text.Layout;
-import android.text.StaticLayout;
-import android.text.TextPaint;
 import android.view.KeyEvent;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -281,15 +276,6 @@ final class Actions {
             case "speak":
                 Voice.speak(c, a.getString("text"), null);
                 return "";
-            case "arm":
-                arm(c, a.optLong("at"));
-                return "";
-            case "due_done":
-                Alarms.done();
-                return "";
-            case "make_pdf":
-                pdf(new File(a.getString("path")), a.getString("content"));
-                return "";
             case "open_assistant_settings":
                 return start(c, new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS));
             case "open_accessibility":
@@ -298,21 +284,8 @@ final class Actions {
                 return start(c, new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
             case "voice_mode":
                 return start(c, new Intent(c, PanelActivity.class).putExtra("live", true));
-            case "share_files": {
-                JSONArray paths = a.getJSONArray("paths");
-                ArrayList<Uri> uris = new ArrayList<>();
-                for (int i = 0; i < paths.length(); i++) uris.add(Files.uri(new File(paths.getString(i))));
-                if (uris.isEmpty()) throw new Exception("there is nothing to share");
-                Intent i = new Intent(Intent.ACTION_SEND_MULTIPLE).setType("*/*").putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
-                ClipData clip = ClipData.newRawUri("", uris.get(0));
-                for (int n = 1; n < uris.size(); n++) clip.addItem(new ClipData.Item(uris.get(n)));
-                i.setClipData(clip);
-                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                return start(c, Intent.createChooser(i, "Share").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
-            }
             case "take_photo":
             case "pick_picture":
-            case "pick_document":
             case "listen":
             case "stop_listening":
             case "request_permissions": {
@@ -345,40 +318,5 @@ final class Actions {
                 .setAutoCancel(true)
                 .build();
         c.getSystemService(NotificationManager.class).notify((int) System.currentTimeMillis(), n);
-    }
-
-    static void arm(Context c, long atSeconds) {
-        AlarmManager am = c.getSystemService(AlarmManager.class);
-        PendingIntent p = PendingIntent.getBroadcast(c, 1, new Intent(c, Alarms.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        am.cancel(p);
-        if (atSeconds <= 0) return;
-        long at = Math.max(System.currentTimeMillis() + 5000, atSeconds * 1000);
-        if (android.os.Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
-        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
-    }
-
-    /** A4 pages of wrapped text. */
-    private static void pdf(File to, String content) throws Exception {
-        final int w = 595, h = 842, m = 56;
-        TextPaint paint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
-        paint.setTextSize(11);
-        StaticLayout layout = StaticLayout.Builder.obtain(content, 0, content.length(), paint, w - 2 * m)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL).setLineSpacing(3, 1).build();
-        PdfDocument doc = new PdfDocument();
-        int line = 0, page = 1;
-        do {
-            int first = line, top = layout.getLineTop(first);
-            while (line < layout.getLineCount() && layout.getLineBottom(line) - top <= h - 2 * m) line++;
-            if (line == first) line++;
-            PdfDocument.Page p = doc.startPage(new PdfDocument.PageInfo.Builder(w, h, page++).create());
-            p.getCanvas().translate(m, m - top);
-            p.getCanvas().clipRect(0, top, w - 2 * m, layout.getLineBottom(line - 1));
-            layout.draw(p.getCanvas());
-            doc.finishPage(p);
-        } while (line < layout.getLineCount() && page < 200);
-        try (FileOutputStream out = new FileOutputStream(to)) {
-            doc.writeTo(out);
-        }
-        doc.close();
     }
 }

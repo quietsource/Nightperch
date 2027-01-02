@@ -333,6 +333,9 @@ impl App {
         if let Some(s) = self.sheet_layer() {
             layers.push(s);
         }
+        if let Some(s) = self.plan_layer() {
+            layers.push(s);
+        }
         // the name and the collapse button stay put above the sidebar
         if !live {
             layers.push(self.brand_layer());
@@ -974,7 +977,7 @@ impl App {
         } else {
             {
                 let mut c: Column<'_, Msg> =
-                    column![stack![self.thread(), self.scrubber()].width(Length::Fill).height(Length::Fill)];
+                    column![stack![self.thread(), self.scrubber(), self.task_rail()].width(Length::Fill).height(Length::Fill)];
                 if let Some(l) = self.model_loading_strip() {
                     c = c.push(l);
                 }
@@ -1015,19 +1018,7 @@ impl App {
             + 38.0
             + 12.0
             + (self.attachments.len() as f32 / 9.0).ceil() * 84.0;
-        // beside the composer it takes no height of its own
-        let todo = if !self.todos_showing() || self.side_layout(size.width).is_some() {
-            0.0
-        } else if self.todos_folded {
-            58.0
-        } else {
-            (58.0 + 22.0 * self.todos.len() as f32).min(238.0)
-        };
-        let changes = match self.docked_rewind() {
-            Some(_) if self.side_layout(size.width).is_none() => 62.0,
-            _ => 0.0,
-        };
-        let dock = todo + changes + if self.pending.is_some() { 66.0 } else { 0.0 };
+        let dock = if self.pending.is_some() { 66.0 } else { 0.0 };
         if empty {
             let extra = if self.assistant_knows() { CONTEXT_H } else { 0.0 };
             let free = (h - TITLE_H - extra - TITLE_GAP - card_h - dock - 20.0).max(0.0);
@@ -1053,6 +1044,8 @@ impl App {
             Pop::Shield => (self.inspector(), 340.0, true, left + 88.0),
             Pop::Model => (self.model_panel(), 340.0, true, 20.0),
             Pop::Context => (self.context_panel(), 360.0, false, left + 92.0),
+            // over its button, which stands after the four round ones on the left
+            Pop::Changes => (self.changes_panel(), 380.0, true, left + 190.0),
         };
         let panel = container(body)
             .width(Length::Fixed(width))
@@ -1284,22 +1277,8 @@ impl App {
             );
         }
         let vis_msgs = self.messages[from..to].iter().filter(|m| self.msg_visible(m));
-        // the request the first message shown belongs to
-        let mut turn = self.messages[..from].iter().rev().find(|m| m.role == "user").map(|m| m.id);
-        let mut rest = vis_msgs.peekable();
-        while let Some(m) = rest.next() {
+        for m in vis_msgs {
             col = col.push(crate::chat::anchored(m.id, self.message(m)));
-            if m.role == "user" {
-                turn = Some(m.id);
-            }
-            // the undo bar closes off the request whose files it restores
-            let next = rest.peek().copied().or_else(|| self.messages.get(to));
-            if next.is_none_or(|n| n.role == "user") {
-                let docked = self.docked_rewind();
-                if let Some(bar) = turn.filter(|t| Some(*t) != docked).and_then(|t| self.rewind_bar(t, false)) {
-                    col = col.push(bar);
-                }
-            }
         }
         if let Some(l) = self.live.as_ref().filter(|_| self.view_to.is_none()) {
             col = col.push(self.streaming_reply(l));
@@ -1464,10 +1443,17 @@ impl App {
                     hover_wrap(container(column![sent, acts].spacing(2)).id(crate::chat::mark_id(m.id)).into()),
                 )
             }
+            "tool" if self.plans.contains_key(&m.id) => {
+                let card = self.plan_card(m.id).unwrap_or_else(|| space().into());
+                ctx(Target::Message(m.id), container(card).padding(pad(0.0, 10.0)))
+            }
             "tool" if crate::studio::made(&m.content).is_some() => {
                 // what was generated stands in the chat as itself, not as a line about a file
                 let path = crate::studio::made(&m.content).unwrap_or_default();
                 ctx(Target::Message(m.id), container(self.result_card(&path)).padding(pad(0.0, 10.0)))
+            }
+            "tool" if m.content.starts_with("<tool_result name=\"continue_check\"") => {
+                container(txt("Not finished: asked to carry on", 11.5, FAINT)).padding(pad(2.0, 10.0)).into()
             }
             "tool" => {
                 let first = m.content.lines().next().unwrap_or("");
@@ -1520,7 +1506,10 @@ impl App {
                         },
                     ),
                 );
-                row
+                match self.diffs.get(&m.id).filter(|_| open) {
+                    Some(diff) => column![row, container(self.diff_block(diff)).padding(pad(0.0, 10.0))].spacing(4).into(),
+                    None => row,
+                }
             }
             _ => {
                 let mut b: Column<'a, Msg> = column![].spacing(8);
@@ -1552,6 +1541,7 @@ impl App {
                     foot = foot
                         .push(self.act(format!("cp{}", m.id), "copy", "Copy", Msg::CopyText(plain)))
                         .push(self.act(format!("rg{}", m.id), "refresh", "Regenerate", Msg::Regen(m.id)))
+                        .push(self.act(format!("fk{}", m.id), "branch", "Branch", Msg::Branch(m.id)))
                         .push(gap(8.0, 0.0));
                 }
                 if let Some(line) = self.stats.get(&m.id).map(stat_line).filter(|l| !l.is_empty()) {
@@ -1638,96 +1628,6 @@ impl App {
         .into()
     }
 
-    /// The model's task list, beside the composer while there is work on it.
-    fn todo_card(&self, max_height: f32) -> Option<El<'_>> {
-        let total = self.todos.len();
-        let done = self.todos.iter().filter(|t| t.status == "done").count();
-        if !self.todos_showing() {
-            return None;
-        }
-        let now = self
-            .todos
-            .iter()
-            .find(|t| t.status == "in_progress")
-            .or_else(|| self.todos.iter().find(|t| t.status != "done"));
-        // open, the list below already says what is being done; folded, one line of it does
-        let title = match now {
-            _ if done == total => "All tasks done".to_string(),
-            Some(t) if self.todos_folded => short(&t.task, 28),
-            _ => "Tasks".to_string(),
-        };
-        let head = row![
-            container(self.tap(
-                "todo-fold",
-                row![
-                    icon(if self.todos_folded { "right" } else { "down" }, 11.0, FAINT),
-                    bold(title, 13.0, TEXT)
-                ]
-                .spacing(9)
-                .align_y(Alignment::Center),
-                Some(Msg::FoldTodos),
-                Look { pad: pad(4.0, 6.0), radius: 8.0, ..Look::ghost() }
-            ))
-            .width(Length::Fill),
-            txt(format!("{done} of {total}"), 12.0, MUTED),
-            self.icon_btn("todo-x", "x", Some(Msg::HideTodos), FAINT)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-        let mut body: Column<'_, Msg> =
-            column![head, self.bar(done as f32 / total as f32, if done == total { TEAL } else { PRIMARY }, 3.0)]
-                .spacing(8);
-        if !self.todos_folded {
-            let mut items: Column<'_, Msg> = column![].spacing(7);
-            for t in &self.todos {
-                let mark: El<'_> = match t.status.as_str() {
-                    "done" => icon("check", 13.0, TEAL),
-                    "in_progress" if self.working() => self.spinner(13.0),
-                    s => {
-                        let f = theme::cur_fade();
-                        let c = if s == "in_progress" { PRIMARY } else { FAINT };
-                        container(space())
-                            .width(9)
-                            .height(9)
-                            .style(move |_| container::Style {
-                                border: Border { color: fa(f, c), width: 1.5, radius: 5.0.into() },
-                                ..Default::default()
-                            })
-                            .into()
-                    }
-                };
-                let col = match t.status.as_str() {
-                    "done" => FAINT,
-                    "in_progress" => TEXT,
-                    _ => MUTED,
-                };
-                items = items.push(
-                    row![
-                        container(mark).center_x(Length::Fixed(16.0)).padding(pad(2.0, 0.0)),
-                        txt(short(&t.task, 200), 13.0, col)
-                            .width(Length::Fill)
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    ]
-                    .spacing(9),
-                );
-            }
-            body = body.push(
-                // room on the right for the scrollbar
-                scrollable(container(items).padding(Padding { top: 2.0, bottom: 2.0, left: 6.0, right: 14.0 }))
-                    .style(theme::scroll_style)
-                    .height(Length::Shrink),
-            );
-        }
-        Some(
-            container(body)
-                .max_height(max_height)
-                .padding(pad(10.0, 14.0))
-                .width(Length::Fill)
-                .style(theme::card_plain(theme::pick(hex(0x202024), theme::PANEL_CARD), 18.0))
-                .into(),
-        )
-    }
-
     /// GPU, VRAM, CPU and memory, for the title bar.
     fn monitor_strip(&self) -> Option<El<'_>> {
         if !self.settings.monitor {
@@ -1761,36 +1661,11 @@ impl App {
         Some(r.into())
     }
 
-    fn todos_showing(&self) -> bool {
-        let done = self.todos.iter().all(|t| t.status == "done");
-        !self.todos.is_empty() && !self.todos_hidden && (!done || self.working())
-    }
-
-    /// The widths of the panels beside the composer and of the composer itself, in a chat pane
-    /// `width` wide; `None` when there is nothing to put there or no room, so they go above it.
-    fn side_layout(&self, width: f32) -> Option<(f32, f32)> {
-        let shown = usize::from(self.todos_showing()) + usize::from(self.docked_rewind().is_some());
-        if shown == 0 {
-            return None;
-        }
-        let side = ((width - 48.0 - COMPOSER_W) / 2.0 - 10.0).max(230.0);
-        let beside = |sides: f32| (width - 48.0 - sides * (side + 10.0)).min(COMPOSER_W);
-        // room on both sides keeps the composer centred; otherwise only what is there takes room
-        if beside(2.0) >= 520.0 {
-            Some((side, beside(2.0)))
-        } else {
-            // what the composer leaves over goes to the panels
-            let composer = beside(shown as f32);
-            let side = (width - 48.0 - composer) / shown as f32 - 10.0;
-            (composer >= 480.0).then_some((side, composer))
-        }
-    }
-
     fn composer_block(&self) -> El<'_> {
         responsive(move |size| self.composer_area(size.width)).height(Length::Shrink).into()
     }
 
-    /// The composer, with the list of changes to its left and the task list to its right.
+    /// The composer and what waits on it.
     fn composer_area<'a>(&'a self, width: f32) -> El<'a> {
         let listing = !self.slash_items().is_empty();
         let editor = text_editor(&self.composer)
@@ -1844,7 +1719,7 @@ impl App {
         let p = self.perms();
         let busy = self.working();
         let has_text = !self.composer.text().trim().is_empty() || !self.attachments.is_empty();
-        let send = if busy {
+        let send = if busy && (!has_text || self.talk.on) {
             self.tap(
                 "stop",
                 icon("stop", 16.0, TEXT),
@@ -1894,6 +1769,7 @@ impl App {
             circle("at", "at", TEXT, Some(Msg::Suggest("/".into()))),
             tools,
             self.web_toggle(p.web),
+            self.changes_button().unwrap_or_else(|| space().into()),
             fill(),
             self.composer_extras(),
             self.voice_button(),
@@ -1917,43 +1793,28 @@ impl App {
         let lift = self.anims.get("lift").clamp(0.0, 1.0);
         let fill_col = theme::lerp(theme::pick(hex(0x252529), theme::PANEL_CARD), theme::pick(hex(0x2B2B30), hex(0x222222)), lift);
         let card = card.style(theme::tinted(fill_col, alpha(Color::WHITE, 0.07 + 0.07 * lift), 20.0));
-        let beside = self.side_layout(width);
-        let docked = self.docked_rewind();
         // one wrapper for whatever sits above the card, so the card keeps its place and its focus
         let mut above: Column<'_, Msg> = column![];
         let under = Padding { bottom: 8.0, ..Padding::ZERO };
-        if beside.is_none() {
-            if let Some(bar) = docked.and_then(|t| self.rewind_bar(t, false)) {
-                above = above.push(container(bar).padding(under));
-            }
-            if let Some(t) = self.todo_card(230.0) {
-                above = above.push(container(t).padding(under));
-            }
+        for (i, said) in self.queued.iter().enumerate() {
+            let line = row![
+                icon("send", 12.0, MUTED),
+                txt(short(&said.replace('\n', " "), 90), 12.5, TEXT).width(Length::Fill),
+                txt("goes in at the next step", 11.0, FAINT),
+                self.icon_btn(&format!("unq{i}"), "x", Some(Msg::Unqueue(i)), MUTED)
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center);
+            above = above.push(
+                container(container(line).padding(pad(4.0, 12.0)).style(theme::card_plain(hex(0x202024), 12.0)))
+                    .padding(under),
+            );
         }
         if let Some(c) = &self.pending {
             above = above.push(container(self.approval_dock(c)).padding(under));
         }
         let middle = column![above, card].max_width(COMPOSER_W);
-        // always the same three places, so the composer keeps its focus when a panel comes or goes
-        let (side, composer) = beside.unwrap_or((0.0, (width - 48.0).min(COMPOSER_W)));
-        let left: Option<El<'a>> = beside.and(docked).and_then(|t| self.rewind_bar(t, true));
-        let right = beside.and_then(|_| self.todo_card(340.0));
-        // an empty place is still held when there's room for both, which keeps the composer centred
-        let both = beside.is_some() && width - 48.0 - composer >= 2.0 * (side + 10.0);
-        let slot = |panel: Option<El<'a>>, pad: Padding| -> El<'a> {
-            match panel {
-                Some(p) => container(p).width(Length::Fixed(side + 10.0)).padding(pad).into(),
-                // a row drops a child of no height, which would shift the composer and lose its focus
-                None if both => gap(side + 10.0, 1.0),
-                None => space().into(),
-            }
-        };
-        let all = row![
-            slot(left, Padding { right: 10.0, ..Padding::ZERO }),
-            container(middle).width(Length::Fixed(composer)),
-            slot(right, Padding { left: 10.0, ..Padding::ZERO })
-        ]
-        .align_y(Alignment::End);
+        let all = container(middle).width(Length::Fixed((width - 48.0).min(COMPOSER_W)));
         container(all)
             .padding(Padding { top: 10.0 - 5.0 * lift, bottom: 10.0 + 5.0 * lift, left: 24.0, right: 24.0 })
             .center_x(Length::Fill)
@@ -1990,10 +1851,6 @@ impl App {
     }
 
     /// Green +added / red -removed line counts.
-    /// Lines changed in this chat, including file calls still being written or run.
-    pub fn diff_live(&self) -> (u32, u32) {
-        self.in_flight.iter().fold(self.diff_tot, |(a, r), d| (a + d.0, r + d.1))
-    }
     pub fn diff_chip<'a>(&self, a: u32, r: u32, size: f32) -> El<'a> {
         let mut c = row![].spacing(7).align_y(Alignment::Center);
         if a > 0 {
@@ -2005,13 +1862,9 @@ impl App {
         c.into()
     }
 
-    /// Diff counters and the context gauge: each appears only when it has something real to show.
+    /// The context gauge, once there is a model to measure against.
     fn composer_extras(&self) -> El<'_> {
         let mut r = row![].spacing(8).align_y(Alignment::Center);
-        let (add, del) = self.diff_live();
-        if add > 0 || del > 0 {
-            r = r.push(container(self.diff_chip(add, del, 13.0)).padding(pad(0.0, 6.0)));
-        }
         if matches!(self.server, Server::On { .. }) {
             r = r.push(self.ctx_chip());
         }
@@ -2201,10 +2054,10 @@ impl App {
             row![
                 txt("Changes", 12.5, MUTED),
                 fill(),
-                if self.diff_live() == (0, 0) {
-                    txt("none yet", 12.5, FAINT).into()
+                if self.changed_lines() == (0, 0) {
+                    txt("none waiting", 12.5, FAINT).into()
                 } else {
-                    let (a, r) = self.diff_live();
+                    let (a, r) = self.changed_lines();
                     self.diff_chip(a, r, 12.5)
                 }
             ]

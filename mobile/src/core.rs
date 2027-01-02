@@ -20,8 +20,7 @@ pub enum Event {
     Failed { conv: String, error: String },
     Progress { file: String, done: u64, total: u64 },
     Downloaded { file: String, error: Option<String> },
-    File { path: String },
-    /// something Java saw: a share, a picked file, words heard
+    /// something Java saw: a share, a picked picture, words heard
     Java { data: Value },
 }
 
@@ -137,10 +136,9 @@ pub fn from_java(raw: &str) {
     match v["type"].as_str().unwrap_or("") {
         // the assistant panel, or "ask" from the text selection menu
         "ask" => {
-            let settings = core.store.settings();
             let mut conv = s("conv");
             if conv.is_empty() {
-                conv = core.store.new_conv(&settings.workspace);
+                conv = core.store.new_conv();
             }
             let mut content = s("text");
             if !s("context").is_empty() {
@@ -168,10 +166,6 @@ pub fn from_java(raw: &str) {
             core.answer(v["id"].as_u64().unwrap_or(0), v["yes"].as_bool().unwrap_or(false))
         }
         "stop" => core.stop(&s("conv")),
-        "due" => {
-            let c = core.clone();
-            core.rt.spawn(async move { crate::agent::run_due(c).await });
-        }
         _ => {
             if core.listening.load(std::sync::atomic::Ordering::SeqCst) {
                 emit(Event::Java { data: v });

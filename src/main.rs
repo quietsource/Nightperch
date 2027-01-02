@@ -11,6 +11,8 @@ mod browser;
 mod calls;
 mod cfg;
 mod chat;
+mod coder;
+mod codetools;
 mod compare;
 mod contain;
 mod data;
@@ -34,6 +36,7 @@ mod live;
 mod livecall;
 mod liveui;
 mod llm;
+mod lsp;
 mod mcp;
 mod memory;
 mod menu;
@@ -43,8 +46,10 @@ mod neural;
 mod newws;
 mod og;
 mod overlay;
+mod pairing;
 mod pc;
 mod pixels;
+mod planui;
 mod receipts;
 mod rewind;
 mod rich;
@@ -85,6 +90,8 @@ fn update(app: &mut App, m: Msg) -> Task<Msg> {
             | Msg::ThinkScrolled(_)
             | Msg::ScrubHover(_)
             | Msg::ScrubLeave(_)
+            | Msg::TaskHover(_)
+            | Msg::TaskLeave(_)
             | Msg::SampleUsage
             | Msg::Og(og::app::Msg::AnimTick | og::app::Msg::RefreshVram | og::app::Msg::VramTick(_))
             | Msg::Usage(_)

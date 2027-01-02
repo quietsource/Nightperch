@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
 };
 
 /// How many characters one `read_file` may return; follows the loaded model's context window.
@@ -50,6 +49,52 @@ pub struct ToolDef {
 
 pub use crate::calls::{parse_calls, parse_json, strip_calls, ToolCall};
 
+/// The same tools as the server's own tool calling wants them described. The example arguments say
+/// what each one is.
+pub fn schemas(defs: &[ToolDef]) -> Value {
+    let required = |tool: &str| -> &'static [&'static str] {
+        match tool {
+            "read_file" | "delete_file" => &["path"],
+            "find_files" | "search_files" => &["pattern"],
+            "write_file" => &["path", "content"],
+            "edit_file" => &["path"],
+            "move_file" => &["from", "to"],
+            "run_command" => &["command"],
+            "code_intel" => &["action", "path"],
+            "explore" => &["task"],
+            "todo_write" => &["todos"],
+            "propose_plan" => &["title", "plan", "steps"],
+            _ => &[],
+        }
+    };
+    let out = defs.iter().map(|d| {
+        let example: Value = serde_json::Deserializer::from_str(&d.args)
+            .into_iter::<Value>()
+            .next()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let mut properties = serde_json::Map::new();
+        for (key, value) in example.as_object().into_iter().flatten() {
+            let kind = match value {
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "integer",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+                _ => "string",
+            };
+            properties.insert(key.clone(), serde_json::json!({"type": kind}));
+        }
+        if d.name == "edit_file" {
+            properties.extend([("edits".to_string(), serde_json::json!({"type": "array"}))]);
+        }
+        serde_json::json!({"type": "function", "function": {
+            "name": d.name, "description": d.desc,
+            "parameters": {"type": "object", "properties": properties, "required": required(&d.name)}
+        }})
+    });
+    Value::Array(out.collect())
+}
+
 pub struct Ctx {
     pub root: Option<PathBuf>,
     pub ws_id: Option<String>,
@@ -89,11 +134,12 @@ pub fn parse_todos(args: &Value) -> Vec<Todo> {
                     let status = match t["status"].as_str().unwrap_or("pending") {
                         "done" | "completed" | "complete" => "done",
                         "in_progress" | "active" | "doing" => "in_progress",
+                        "cancelled" | "skipped" => "cancelled",
                         _ => "pending",
                     };
                     (!task.is_empty()).then(|| Todo { task, status: status.into() })
                 })
-                .take(30)
+                .take(60)
                 .collect()
         })
         .unwrap_or_default()
@@ -104,7 +150,8 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
     let mut v = vec![
         d("remember", "Save a durable fact about the user or project to long-term memory.", r#"{"fact":"...","scope":"global|workspace|conversation"}"#, Memory, false),
         d("recall", "Search everything remembered (all past messages, facts) for a topic.", r#"{"query":"..."}"#, Memory, false),
-        d("todo_write", "Keep your task list for a job with several steps; the user sees it. Send the whole list every time.", r#"{"todos":[{"task":"...","status":"pending|in_progress|done"}]}"#, Memory, false),
+        d("todo_write", "Set your task list for a job with several steps; the user sees it. Send the whole list.", r#"{"todos":[{"task":"...","status":"pending|in_progress|done"}]}"#, Memory, false),
+        d("todo_update", "Change one step by its number (the next one starts by itself), or add steps.", r#"{"id":2,"status":"done"} or {"updates":[...]} or {"add":["..."]}"#, Memory, false),
         d("skill_list", "List saved skills.", "{}", Memory, false),
         d("skill_use", "Load a saved skill's full instructions by name, then follow them.", r#"{"name":"..."}"#, Memory, false),
         d("skill_create", "Save a reusable skill (create or update by name). Use after something worked and the user wants it reusable.", r#"{"name":"kebab-case-name","description":"one line: when to use it","instructions":"markdown steps with exact commands/tools, placeholders, checks and pitfalls","scope":"global|workspace"}"#, Memory, true),
@@ -112,18 +159,32 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
         d("schedule_task", "Make a request run later or repeatedly by itself, when the user asks for that. 'when' is one of: daily 08:00, weekdays 9am, every 2h, in 45m, at 17:30.", r#"{"when":"daily 08:00","prompt":"what to do, complete on its own"}"#, Memory, true),
     ];
     if has_ws && perms.read {
-        v.push(d("list_dir", "List files in a workspace directory.", r#"{"path":"."}"#, Read, false));
+        v.push(d("list_dir", "Show a folder as a tree.", r#"{"path":".","depth":2}"#, Read, false));
         v.push(d(
-            "read_file",
-            "Read a text file in the workspace. Long files come in parts: pass start_line to continue.",
-            r#"{"path":"src/main.rs","start_line":1}"#,
+            "find_files",
+            "Find files by name pattern, newest first.",
+            r#"{"pattern":"**/*.rs","path":"."}"#,
             Read,
             false,
         ));
         v.push(d(
             "search_files",
-            "Regex search across workspace files.",
-            r#"{"pattern":"TODO","path":"."}"#,
+            "Search file contents by regular expression. include narrows by file pattern; context shows lines around each match.",
+            r#"{"pattern":"fn main","path":".","include":"*.rs","context":0,"ignore_case":false,"files_only":false}"#,
+            Read,
+            false,
+        ));
+        v.push(d(
+            "read_file",
+            "Read a text file. Lines come numbered; the numbers are not part of the file. Long files come in parts.",
+            r#"{"path":"src/main.rs","start_line":1}"#,
+            Read,
+            false,
+        ));
+        v.push(d(
+            "explore",
+            "Send a helper to read through the project and answer a question; only its short report comes back. Use for wide questions.",
+            r#"{"task":"the question to answer about this project"}"#,
             Read,
             false,
         ));
@@ -131,12 +192,21 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
     if has_ws && perms.write {
         v.push(d(
             "write_file",
-            "Create or overwrite a workspace file.",
-            r#"{"path":"notes.md","content":"..."}"#,
+            "Create or replace a file with its complete contents. append adds to the end instead.",
+            r#"{"path":"notes.md","content":"...","append":false}"#,
             Write,
             true,
         ));
-        v.push(d("edit_file", "Replace exact text in a workspace file. 'old' must be copied from the file and match one place (or set replace_all).", r#"{"path":"a.txt","old":"...","new":"...","replace_all":false}"#, Write, true));
+        v.push(d("edit_file", "Change parts of a file. 'old' is copied from the file and matches one place (or set replace_all). Several changes to one file go in 'edits', applied together or not at all.", r#"{"path":"a.txt","old":"...","new":"..."} or {"path":"a.txt","edits":[{"old":"...","new":"..."}]}"#, Write, true));
+        v.push(d("move_file", "Move or rename a file or folder.", r#"{"from":"a.rs","to":"src/a.rs"}"#, Write, true));
+        v.push(d("delete_file", "Delete one file.", r#"{"path":"old.rs"}"#, Write, true));
+        v.push(d(
+            "propose_plan",
+            "Show the user your implementation plan for a large job and wait for them to approve it. Required before a large job.",
+            r#"{"title":"...","summary":"two sentences","plan":"short markdown: what is built, one line per file, design, risks, how it is checked. No code","steps":["..."]}"#,
+            Memory,
+            false,
+        ));
     }
     if has_ws {
         v.extend(crate::git::defs(perms));
@@ -144,10 +214,35 @@ pub fn catalog(perms: &Perms, has_ws: bool) -> Vec<ToolDef> {
     if has_ws && perms.shell {
         v.push(d(
             "run_command",
-            "Run a PowerShell command with the workspace as working directory (60s limit).",
-            r#"{"command":"git status"}"#,
+            "Run a PowerShell command in the project folder. It is stopped after timeout_seconds (120, up to 600). Use background for servers and watchers.",
+            r#"{"command":"cargo test","timeout_seconds":300,"background":false}"#,
             Shell,
             true,
+        ));
+        v.push(d(
+            "check_code",
+            "Compile or type-check the project with its own tools (cargo, tsc, go, dotnet, python...) and return the errors.",
+            r#"{"path":"."}"#,
+            Shell,
+            true,
+        ));
+        v.push(d(
+            "process_output",
+            "Read what a background process has printed.",
+            r#"{"id":1,"wait_seconds":5}"#,
+            Shell,
+            false,
+        ));
+        v.push(d("process_stop", "Stop a background process.", r#"{"id":1}"#, Shell, false));
+    }
+    // reading a project this way runs its build scripts, so it goes with permission to run things
+    if has_ws && perms.read && perms.shell && !crate::lsp::installed().is_empty() {
+        v.push(d(
+            "code_intel",
+            "Ask the language server about code: where a name is defined, every place it is used, its type and docs, the outline of a file, or a file's errors. Surer than searching for text.",
+            r#"{"action":"definition|references|hover|symbols|diagnostics","path":"src/main.rs","symbol":"name","line":12}"#,
+            Shell,
+            false,
         ));
     }
     if crate::studio::available() {
@@ -486,11 +581,11 @@ pub fn searched_for(url: &str) -> Option<String> {
 }
 
 pub fn needs_approval(def: &ToolDef, perms: &Perms) -> bool {
-    perms.approval == Approval::Ask && (def.mutating || matches!(def.class, Class::Mcp))
+    perms.approval == Approval::Ask && (def.mutating || matches!(def.class, Class::Mcp) || def.name == "code_intel")
 }
 
 pub fn prompt(defs: &[ToolDef], skills: &[Skill]) -> String {
-    let mut s = String::from("## Tools\nTo use a tool, reply with ONLY a tool call block (you may write one short sentence before it), then stop and wait for the result:\n<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>\nResults arrive in a <tool_result> message. Chain calls until the task is done, then answer normally. Never invent results.\n\nAvailable tools:\n");
+    let mut s = String::from("## Tools\nTo use a tool, write a tool call block (with at most a short sentence before it), then stop and wait for the result:\n<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>\nYou may send several blocks in one reply when they do not depend on each other, such as reading several files. Results arrive in <tool_result> messages. Keep calling tools until the task is done, then answer normally. Never invent results.\n\nAvailable tools:\n");
     for t in defs {
         s.push_str(&format!("- {} {} — {}\n", t.name, t.args, t.desc));
     }
@@ -644,130 +739,6 @@ fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// One page of a file, whole lines only, with directions to the next page.
-fn page(text: &str, start: usize, end: usize, budget: usize, path: &str) -> String {
-    let total = text.lines().count();
-    if start <= 1 && end >= total && text.len() <= budget {
-        return text.to_string();
-    }
-    if start > total {
-        return format!("[{path} has only {total} lines]");
-    }
-    let (mut out, mut last) = (String::new(), start - 1);
-    for (i, l) in text.split_inclusive('\n').enumerate().skip(start - 1) {
-        if i + 1 > end || (!out.is_empty() && out.len() + l.len() > budget) {
-            break;
-        }
-        out.push_str(&clip(l.to_string(), budget));
-        last = i + 1;
-    }
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    let more = if last < total { format!(" Continue with start_line {}.", last + 1) } else { String::new() };
-    format!("{out}[lines {start}-{last} of {total}.{more}]")
-}
-
-/// Where `old` sits in `text` when only trailing spaces differ: byte ranges of whole-line matches.
-fn loose_matches(text: &str, old: &str) -> Vec<(usize, usize)> {
-    let want: Vec<&str> = old.lines().map(str::trim_end).collect();
-    if want.is_empty() || want.iter().all(|l| l.is_empty()) {
-        return vec![];
-    }
-    let mut at = vec![0];
-    let have: Vec<&str> = text.split_inclusive('\n').inspect(|l| at.push(at.last().unwrap() + l.len())).collect();
-    let mut found = vec![];
-    let mut i = 0;
-    while i + want.len() <= have.len() {
-        if (0..want.len()).all(|k| have[i + k].trim_end() == want[k]) {
-            let last = i + want.len() - 1;
-            let mut end = at[last + 1];
-            // keep the file's line break unless `old` asked to replace it too
-            if !old.ends_with('\n') {
-                end -= have[last].len() - have[last].trim_end_matches(['\r', '\n']).len();
-            }
-            found.push((at[i], end));
-            i += want.len();
-        } else {
-            i += 1;
-        }
-    }
-    found
-}
-
-/// The new text of a file after replacing `old`, with the file's own line endings.
-fn apply_edit(text: &str, old: &str, new: &str, all: bool) -> Result<(String, usize), String> {
-    let crlf = text.contains("\r\n");
-    let fit = |s: &str| if crlf { s.replace("\r\n", "\n").replace('\n', "\r\n") } else { s.replace("\r\n", "\n") };
-    let (mut find, put) = (old.to_string(), fit(new));
-    if !text.contains(&find) {
-        find = fit(old);
-    }
-    let exact = text.matches(&find).count();
-    if exact == 1 || (exact > 1 && all) {
-        return Ok((if all { text.replace(&find, &put) } else { text.replacen(&find, &put, 1) }, exact));
-    }
-    if exact > 1 {
-        return Err(format!("'old' text must match exactly once (found {exact}). Include more of the surrounding lines, or set replace_all to true."));
-    }
-    let loose = loose_matches(text, old);
-    if loose.len() == 1 || (loose.len() > 1 && all) {
-        let mut out = text.to_string();
-        for &(a, b) in loose.iter().rev() {
-            out.replace_range(a..b, &put);
-        }
-        return Ok((out, loose.len()));
-    }
-    let hint = old.lines().map(str::trim).find(|l| l.len() > 3).and_then(|first| text.lines().position(|l| l.trim() == first).map(|i| format!(" Its first line is at line {} but the lines after it (or the indentation) differ; read_file from there and copy the text exactly.", i + 1)))
-        .unwrap_or_else(|| " None of it was found; read the file again and copy the text exactly.".into());
-    Err(format!("'old' text must match exactly once (found {}).{hint}", loose.len()))
-}
-
-fn search(root: &Path, base: &Path, re: &Regex) -> String {
-    let (mut out, mut scanned) = (vec![], 0usize);
-    let walk = walkdir::WalkDir::new(base).sort_by_file_name().into_iter().filter_entry(|e| {
-        e.depth() == 0
-            || !matches!(
-                e.file_name().to_string_lossy().as_ref(),
-                ".git" | "node_modules" | "target" | ".tools" | "__pycache__"
-            )
-    });
-    'files: for e in walk.filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
-        if e.metadata().map(|m| m.len() > 2_000_000).unwrap_or(true) {
-            continue;
-        }
-        scanned += 1;
-        if scanned > 20_000 {
-            out.push("[stopped after 20000 files; narrow the path]".into());
-            break;
-        }
-        let Ok(b) = std::fs::read(e.path()) else { continue };
-        if b.contains(&0) {
-            continue;
-        }
-        for (i, l) in String::from_utf8_lossy(&b).lines().enumerate() {
-            if !re.is_match(l) {
-                continue;
-            }
-            out.push(format!(
-                "{}:{}: {}",
-                e.path().strip_prefix(root).unwrap_or(e.path()).display(),
-                i + 1,
-                l.trim().chars().take(180).collect::<String>()
-            ));
-            if out.len() >= 80 {
-                out.push("[first 80 matches; narrow the pattern or path for more]".into());
-                break 'files;
-            }
-        }
-    }
-    if out.is_empty() {
-        "No matches.".into()
-    } else {
-        out.join("\n")
-    }
-}
-
 async fn web_fetch(url: &str) -> Result<String, String> {
     use futures::StreamExt;
     let url = url.trim();
@@ -816,24 +787,61 @@ async fn web_fetch(url: &str) -> Result<String, String> {
     }
 }
 
+/// The arguments of a tool that name files it changes.
+fn changed_paths(tool: &str) -> &'static [&'static [&'static str]] {
+    match tool {
+        "write_file" | "edit_file" | "delete_file" => &[PATH_KEYS],
+        "move_file" => &[&["from", "source"], &["to", "destination"]],
+        "diagram" => &[&["save_as"]],
+        _ => &[],
+    }
+}
+
 /// Run a tool, remembering how any file it changes was before.
 pub async fn execute(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
-    let key = match c.name.as_str() {
-        "write_file" | "edit_file" => Some(PATH_KEYS),
-        "diagram" => Some(&["save_as"][..]),
-        _ => None,
-    };
-    let target = key
-        .and_then(|k| arg(&c.args, k))
-        .and_then(Value::as_str)
+    let before: Vec<_> = changed_paths(&c.name)
+        .iter()
+        .filter_map(|keys| arg(&c.args, keys))
+        .filter_map(Value::as_str)
         .filter(|p| !p.trim().is_empty())
-        .zip(cx.root.as_ref())
-        .and_then(|(p, r)| resolve(r, p).ok());
-    let before = target.as_ref().and_then(|p| crate::rewind::snapshot(p).ok());
-    let result = run(c, cx, perms).await;
-    if let (true, Some(p), Some(before)) = (result.is_ok(), target, before) {
-        if let Ok(after) = crate::rewind::snapshot(&p) {
-            crate::rewind::record(&cx.conv_id, cx.turn, &p, before, after);
+        .zip(std::iter::repeat(cx.root.as_ref()))
+        .filter_map(|(p, r)| resolve(r?, p).ok())
+        .filter_map(|p| crate::rewind::snapshot(&p).ok().map(|b| (p, b)))
+        .collect();
+    let mut result = run(c, cx, perms).await;
+    if result.is_ok() {
+        for (p, before) in before {
+            if let Ok(after) = crate::rewind::snapshot(&p) {
+                // what the card in the chat shows when it is opened
+                if matches!(c.name.as_str(), "write_file" | "edit_file") {
+                    let now = read_text_file(&p, "").map(|f| f.text.replace("\r\n", "\n")).unwrap_or_default();
+                    let was = before.as_ref().map(|b| String::from_utf8_lossy(b).replace("\r\n", "\n")).unwrap_or_default();
+                    if now != was && now.len() + was.len() < 400_000 {
+                        let diff = clip(diff_lines(&was, &now), 8000);
+                        cx.store.kv_set(&format!("lastdiff:{}", cx.conv_id), &diff);
+                    }
+                }
+                crate::rewind::record(&cx.conv_id, cx.turn, &p, before, after);
+            }
+        }
+        // a mistake that stops a file being read is said right away, not when something next builds
+        if matches!(c.name.as_str(), "write_file" | "edit_file") {
+            if let Some((p, r)) = arg(&c.args, PATH_KEYS).and_then(Value::as_str).zip(cx.root.as_ref()) {
+                if let Some(why) = match resolve(r, p) {
+                    Ok(full) => crate::codetools::syntax(&full).await,
+                    Err(_) => None,
+                } {
+                    result = result.map(|s| format!("{s}\n\nThe file does not parse. Fix this now:\n{why}"));
+                } else if let Some(full) = perms.shell.then(|| resolve(r, p).ok()).flatten() {
+                    // when asking first, only a server the user already let start is used
+                    let may_start = perms.approval != Approval::Ask;
+                    if let Some((server, errors)) = crate::lsp::after_edit(r, &full, may_start).await {
+                        result = result.map(|s| {
+                            format!("{s}\n\n{server} reports errors in this file. Fix them unless a later edit of yours will:\n{errors}")
+                        });
+                    }
+                }
+            }
         }
     }
     result
@@ -854,13 +862,12 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
         || arg(a, PATH_KEYS).and_then(Value::as_str).filter(|v| !v.trim().is_empty()).unwrap_or(".").to_string();
     let root = || cx.root.clone().ok_or_else(|| "no workspace is attached to this conversation".to_string());
     // the repository's own workings are not the model's to write: a hook or setting there runs programs
-    let written = match c.name.as_str() {
-        "write_file" | "edit_file" => arg(a, PATH_KEYS),
-        "diagram" => a.get("save_as"),
-        _ => None,
-    };
-    if let (Some(p), Some(r)) = (written.and_then(Value::as_str).filter(|p| !p.trim().is_empty()), cx.root.as_ref()) {
-        writable(r, p)?;
+    for keys in changed_paths(&c.name) {
+        if let (Some(p), Some(r)) =
+            (arg(a, keys).and_then(Value::as_str).filter(|p| !p.trim().is_empty()), cx.root.as_ref())
+        {
+            writable(r, p)?;
+        }
     }
     // defence in depth: refuse anything the gate doesn't allow even if the model asks
     let allowed = catalog(perms, cx.root.is_some());
@@ -915,9 +922,23 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
             if list.is_empty() {
                 return Err(r#"send the whole list as {"todos":[{"task":"...","status":"pending"}]}"#.into());
             }
-            cx.store.kv_set(&format!("todos:{}", cx.conv_id), &serde_json::to_string(&list).unwrap_or_default());
-            let done = list.iter().filter(|t| t.status == "done").count();
-            Ok(format!("Task list updated: {done} of {} done.", list.len()))
+            let mut list = list;
+            crate::coder::advance(&mut list);
+            Ok(save_todos(cx, &list))
+        }
+        "todo_update" => {
+            let key = format!("todos:{}", cx.conv_id);
+            let mut list: Vec<Todo> =
+                cx.store.kv_get(&key).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            if list.is_empty() {
+                return Err("there is no task list yet; make one with todo_write".into());
+            }
+            crate::coder::update_list(&mut list, a)?;
+            Ok(save_todos(cx, &list))
+        }
+        "propose_plan" => {
+            crate::coder::Plan::from_args(a)?;
+            Ok("The plan is now shown to the user. Stop here: say in one sentence that it is ready for them to review, and change nothing until they approve it.".into())
         }
         "skill_list" => {
             let k = visible_skills(&cx.store, cx.ws_id.as_deref());
@@ -968,38 +989,39 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
             ))
         }
         "list_dir" => {
-            let p = resolve(&root()?, &dir_arg())?;
-            let mut rows: Vec<String> = std::fs::read_dir(&p)
+            let base = std::fs::canonicalize(root()?).map_err(|e| e.to_string())?;
+            let p = resolve(&base, &dir_arg())?;
+            if !p.is_dir() {
+                return Err(format!("'{}' is not a folder", dir_arg()));
+            }
+            let depth = num(a, &["depth"]).unwrap_or(2) as usize;
+            tokio::task::spawn_blocking(move || clip(crate::codetools::tree(&base, &p, depth, 300), 9000))
+                .await
+                .map_err(|e| e.to_string())
+        }
+        "find_files" => {
+            let r = std::fs::canonicalize(root()?).map_err(|e| e.to_string())?;
+            let base = resolve(&r, &dir_arg())?;
+            let pattern = need(&["pattern", "glob", "query", "name"])?;
+            tokio::task::spawn_blocking(move || crate::codetools::find(&r, &base, &pattern))
+                .await
                 .map_err(|e| e.to_string())?
-                .filter_map(|e| e.ok())
-                .map(|e| {
-                    let m = e.metadata().ok();
-                    let dir = m.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                    format!(
-                        "{}{}",
-                        e.file_name().to_string_lossy(),
-                        if dir { "/".to_string() } else { format!("  ({} B)", m.map(|m| m.len()).unwrap_or(0)) }
-                    )
-                })
-                .collect();
-            rows.sort();
-            Ok(if rows.is_empty() { "(empty folder)".into() } else { clip(rows.join("\n"), 6000) })
         }
         "read_file" => {
             let shown = path_arg()?;
-            let p = resolve(&root()?, &shown)?;
+            let base = std::fs::canonicalize(root()?).map_err(|e| e.to_string())?;
+            let p = resolve(&base, &shown)?;
             let f = read_text_file(&p, &shown)?;
             if f.text.is_empty() {
                 return Ok("(empty file)".into());
             }
-            let num = |keys: &[&str]| {
-                arg(a, keys).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-            };
-            let start = num(&["start_line", "start", "offset"]).unwrap_or(1).max(1) as usize;
-            let end = num(&["end_line", "end"]).map(|n| n as usize).unwrap_or(usize::MAX).max(start);
+            let start = num(a, &["start_line", "start", "offset"]).unwrap_or(1).max(1) as usize;
+            let end = num(a, &["end_line", "end"]).map(|n| n as usize).unwrap_or(usize::MAX).max(start);
             let note =
                 if f.lossy { "\n[this file is not valid UTF-8; unreadable bytes are shown as \u{FFFD}]" } else { "" };
-            Ok(format!("{}{note}", page(&f.text, start, end, READ_BUDGET.load(Ordering::Relaxed), &shown)))
+            let rules = crate::coder::nested_rules(&base, &p, &cx.conv_id);
+            let page = crate::codetools::page(&f.text, start, end, READ_BUDGET.load(Ordering::Relaxed));
+            Ok(format!("{page}{note}{rules}"))
         }
         "search_files" => {
             let r = std::fs::canonicalize(root()?).map_err(|e| e.to_string())?;
@@ -1007,8 +1029,44 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
             if !base.exists() {
                 return Err(format!("'{}' does not exist", dir_arg()));
             }
-            let re = Regex::new(&need(&["pattern", "query", "regex"])?).map_err(|e| format!("bad regex: {e}"))?;
-            tokio::task::spawn_blocking(move || search(&r, &base, &re)).await.map_err(|e| e.to_string())
+            let flag = |k: &str| a[k].as_bool().unwrap_or(false) || a[k] == "true";
+            let q = crate::codetools::Search {
+                pattern: need(&["pattern", "query", "regex"])?,
+                include: s("include"),
+                ignore_case: flag("ignore_case") || flag("case_insensitive"),
+                literal: flag("literal"),
+                context: num(a, &["context", "context_lines"]).unwrap_or(0).min(10) as usize,
+                files_only: flag("files_only"),
+            };
+            tokio::task::spawn_blocking(move || crate::codetools::search(&r, &base, &q).map(|t| clip(t, 12000)))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        "explore" => Err("the helper needs the chat model; it cannot be run from here".into()),
+        "move_file" => {
+            let (from, to) = (need(&["from", "source"])?, need(&["to", "destination"])?);
+            let r = root()?;
+            let (a, b) = (resolve(&r, &from)?, resolve(&r, &to)?);
+            if !a.exists() {
+                return Err(format!("'{from}' does not exist"));
+            }
+            if b.exists() {
+                return Err(format!("'{to}' already exists; delete it first if it should be replaced"));
+            }
+            if let Some(par) = b.parent() {
+                std::fs::create_dir_all(par).map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&a, &b).map_err(|e| e.to_string())?;
+            Ok(format!("Moved {from} to {to}."))
+        }
+        "delete_file" => {
+            let shown = path_arg()?;
+            let p = resolve(&root()?, &shown)?;
+            if p.is_dir() {
+                return Err(format!("'{shown}' is a folder; delete its files one by one, or use run_command"));
+            }
+            std::fs::remove_file(&p).map_err(|e| format!("could not delete '{shown}': {e}"))?;
+            Ok(format!("Deleted {shown}."))
         }
         "diagram" => {
             let source = need(&["source", "code", "diagram", "mermaid"])?;
@@ -1080,6 +1138,14 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
                 std::fs::create_dir_all(par).map_err(|e| e.to_string())?;
             }
             let old = read_text_file(&p, &shown).ok();
+            let append = a["append"].as_bool().unwrap_or(false) || a["append"] == "true";
+            if append && old.is_none() && p.exists() {
+                return Err(format!("'{shown}' is not a text file, so nothing was added to it"));
+            }
+            let content = match &old {
+                Some(f) if append => format!("{}{content}", f.text),
+                _ => content,
+            };
             // overwriting keeps the line endings and encoding the file already had
             let body = if old.as_ref().is_some_and(TextFile::crlf) {
                 content.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -1098,15 +1164,7 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
             if f.lossy {
                 return Err(format!("'{shown}' is not valid UTF-8; editing it here would damage it"));
             }
-            let old = arg(a, OLD_KEYS)
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-                .ok_or("'old' is required: the exact text to replace")?;
-            let new = arg(a, NEW_KEYS)
-                .and_then(Value::as_str)
-                .ok_or("'new' is required (send an empty string to delete the old text)")?;
-            let all = a["replace_all"].as_bool().unwrap_or(false) || a["replace_all"] == "true";
-            let (next, n) = apply_edit(&f.text, old, new, all)?;
+            let (next, n) = edited(&f.text, a)?;
             write_atomic(&p, &f.bytes(&next))?;
             let (add, del) = diff_counts(&f.text, &next);
             Ok(format!(
@@ -1136,35 +1194,45 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
         "run_command" => {
             let r = root()?;
             let command = need(&["command", "cmd"])?;
-            // the workspace is looked over before and after, so Rewind covers what the command did
-            let look = |r: PathBuf| async move {
-                tokio::task::spawn_blocking(move || crate::rewind::scan(&r))
+            let dir = match arg(a, &["workdir", "cwd"]).and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
+                Some(d) => resolve(&r, d)?,
+                None => r.clone(),
+            };
+            if a["background"].as_bool().unwrap_or(false) || a["background"] == "true" {
+                return crate::codetools::start(&cx.conv_id, &command, &dir)
                     .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|x| x)
-            };
-            let before = look(r.clone()).await;
-            let result = ps(&command, Some(&r), 60).await;
-            let note = match before {
-                Ok(before) => match look(r.clone()).await {
-                    Ok(after) => {
-                        let lost = crate::rewind::record_tree(&cx.conv_id, cx.turn, &before, &after);
-                        (!lost.is_empty()).then(|| {
-                            format!(
-                                "{} changed file(s) are too large or locked to undo, such as {}",
-                                lost.len(),
-                                lost[0].display()
-                            )
-                        })
-                    }
-                    Err(e) => Some(format!("this command cannot be undone: {e}")),
-                },
-                Err(e) => Some(format!("this command cannot be undone: {e}")),
-            };
-            match note {
-                Some(n) => result.map(|s| format!("{s}\n(Rewind: {n}.)")).map_err(|s| format!("{s}\n(Rewind: {n}.)")),
-                None => result,
+                    .map(|s| format!("{s}\n(Rewind does not cover what a background process changes.)"));
             }
+            let secs = num(a, &["timeout_seconds", "timeout"]).unwrap_or(120).clamp(1, 600);
+            // a test file run without a runner prints nothing, which is easily taken for a pass
+            let testing = command.to_lowercase().contains("test");
+            let ran = watched(cx, r, async move { crate::codetools::run(&command, Some(&dir), secs, 0).await }).await;
+            ran.map(|s| {
+                if testing && (s.trim().is_empty() || s.trim() == "(no output)") {
+                    format!("{s}\nNothing was printed, so no test is known to have run. Run the tests with their runner, such as `python -m unittest`, `cargo test` or `npm test`.")
+                } else {
+                    s
+                }
+            })
+        }
+        "code_intel" => {
+            let r = root()?;
+            let path = resolve(&r, &path_arg()?)?;
+            let line = num(a, &["line", "line_number"]).map(|n| n as u64);
+            crate::lsp::ask(&r, &path, &s("action"), s("symbol").trim(), line).await
+        }
+        "check_code" => {
+            let r = root()?;
+            let dir = resolve(&r, &dir_arg())?;
+            watched(cx, r, async move { crate::codetools::check(&dir).await }).await
+        }
+        "process_output" => {
+            let id = num(a, &["id", "process"]).ok_or("'id' is required")? as u32;
+            crate::codetools::output(&cx.conv_id, id, num(a, &["wait_seconds", "wait"]).unwrap_or(0)).await
+        }
+        "process_stop" => {
+            let id = num(a, &["id", "process"]).ok_or("'id' is required")? as u32;
+            crate::codetools::stop(&cx.conv_id, id)
         }
         "web_search" => {
             let count = arg(a, &["count", "max_results"])
@@ -1194,130 +1262,88 @@ async fn run(c: &ToolCall, cx: &Ctx, perms: &Perms) -> Result<String, String> {
     }
 }
 
-pub fn visible_skills(store: &Store, ws: Option<&str>) -> Vec<Skill> {
-    store.skills().into_iter().filter(|k| k.enabled && (k.scope == "global" || Some(k.scope.as_str()) == ws)).collect()
+fn num(a: &Value, keys: &[&str]) -> Option<u64> {
+    arg(a, keys).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
 }
 
-/// The start and the end of a stream of output, however much of it there is.
-#[derive(Default)]
-struct Capped {
-    head: Vec<u8>,
-    tail: std::collections::VecDeque<u8>,
-    dropped: usize,
-}
-const KEEP: usize = 6000;
-impl Capped {
-    fn push(&mut self, b: &[u8]) {
-        let room = KEEP.saturating_sub(self.head.len()).min(b.len());
-        self.head.extend_from_slice(&b[..room]);
-        self.tail.extend(&b[room..]);
-        while self.tail.len() > KEEP {
-            self.tail.pop_front();
-            self.dropped += 1;
-        }
-    }
-    fn text(&self) -> String {
-        let tail: Vec<u8> = self.tail.iter().copied().collect();
-        if self.dropped == 0 {
-            return String::from_utf8_lossy(&[&self.head[..], &tail[..]].concat()).into_owned();
-        }
-        format!(
-            "{}\n…[{} bytes of output omitted]…\n{}",
-            String::from_utf8_lossy(&self.head),
-            self.dropped,
-            String::from_utf8_lossy(&tail)
-        )
-    }
+fn save_todos(cx: &Ctx, list: &[Todo]) -> String {
+    cx.store.kv_set(&format!("todos:{}", cx.conv_id), &serde_json::to_string(list).unwrap_or_default());
+    crate::coder::listing(list)
 }
 
-fn drain(
-    mut from: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-) -> (Arc<Mutex<Capped>>, tokio::task::JoinHandle<()>) {
-    let into: Arc<Mutex<Capped>> = Default::default();
-    let keep = into.clone();
-    let task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = from.read(&mut buf).await {
-            if n == 0 {
-                break;
+/// The text after an edit call, which holds one change or a list of them.
+fn edited(text: &str, a: &Value) -> Result<(String, usize), String> {
+    let list: Vec<&Value> = match &a["edits"] {
+        Value::Array(v) if !v.is_empty() => v.iter().collect(),
+        _ => vec![a],
+    };
+    let (mut out, mut places) = (text.to_string(), 0);
+    for (i, e) in list.iter().enumerate() {
+        let at = if list.len() > 1 { format!("edit {} of {}: ", i + 1, list.len()) } else { String::new() };
+        let old = arg(e, OLD_KEYS)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("{at}'old' is required: the exact text to replace"))?;
+        let new = arg(e, NEW_KEYS)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{at}'new' is required (send an empty string to delete the old text)"))?;
+        let all = e["replace_all"].as_bool().unwrap_or(false) || e["replace_all"] == "true";
+        let (next, n) = crate::codetools::apply_edit(&out, old, new, all).map_err(|why| format!("{at}{why}"))?;
+        out = next;
+        places += n;
+    }
+    Ok((out, places))
+}
+
+/// Run something that may change any file, looking the project over before and after so that Rewind
+/// covers what it did.
+async fn watched(
+    cx: &Ctx,
+    root: PathBuf,
+    work: impl std::future::Future<Output = Result<String, String>>,
+) -> Result<String, String> {
+    let look = |r: PathBuf| async move {
+        tokio::task::spawn_blocking(move || crate::rewind::scan(&r))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|x| x)
+    };
+    let before = look(root.clone()).await;
+    let result = work.await;
+    let note = match before {
+        Ok(before) => match look(root).await {
+            Ok(after) => {
+                let lost = crate::rewind::record_tree(&cx.conv_id, cx.turn, &before, &after);
+                (!lost.is_empty()).then(|| {
+                    format!("{} changed file(s) are too large or locked to undo, such as {}", lost.len(), lost[0].display())
+                })
             }
-            keep.lock().unwrap().push(&buf[..n]);
-        }
-    });
-    (into, task)
+            Err(e) => Some(format!("this command cannot be undone: {e}")),
+        },
+        Err(e) => Some(format!("this command cannot be undone: {e}")),
+    };
+    match note {
+        Some(n) => result.map(|s| format!("{s}\n(Rewind: {n}.)")).map_err(|s| format!("{s}\n(Rewind: {n}.)")),
+        None => result,
+    }
 }
 
-/// Ends a process and everything it started, even if the future waiting on it is dropped.
-struct Tree(Option<u32>);
-impl Drop for Tree {
-    fn drop(&mut self) {
-        use std::os::windows::process::CommandExt;
-        if let Some(pid) = self.0 {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F", "/T"])
-                .creation_flags(0x08000000)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+pub fn visible_skills(store: &Store, ws: Option<&str>) -> Vec<Skill> {
+    let mut all: Vec<Skill> = store.skills();
+    for k in crate::skills::outside() {
+        // one of the user's own with the same name wins
+        if !all.iter().any(|own| own.name.eq_ignore_ascii_case(&k.name)) {
+            all.push(k);
         }
     }
+    all.retain(|k| k.enabled && (k.scope == "global" || Some(k.scope.as_str()) == ws));
+    all
 }
 
 /// Computer tools block on windows and input, so they run on a thread of their own.
 async fn computer(name: &str, args: Value) -> Result<String, String> {
     let name = name.to_string();
     tokio::task::spawn_blocking(move || crate::pc::run(&name, &args)).await.map_err(|e| e.to_string())?
-}
-
-pub async fn ps(script: &str, cwd: Option<&Path>, secs: u64) -> Result<String, String> {
-    ps_flags(script, cwd, secs, 0).await
-}
-
-/// `ps` with extra process creation flags.
-async fn ps_flags(script: &str, cwd: Option<&Path>, secs: u64, flags: u32) -> Result<String, String> {
-    use std::process::Stdio;
-    let script = format!("$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $false; $OutputEncoding=[Console]::OutputEncoding }} catch {{}}\n{script}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}");
-    let mut cmd = tokio::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .creation_flags(0x08000000 | flags);
-    if let Some(c) = cwd {
-        cmd.current_dir(c);
-    }
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let mut tree = Tree(child.id());
-    let (out, t1) = drain(child.stdout.take().ok_or("no output pipe")?);
-    let (err, t2) = drain(child.stderr.take().ok_or("no output pipe")?);
-    let status = tokio::time::timeout(std::time::Duration::from_secs(secs), child.wait()).await;
-    let timed_out = status.is_err();
-    if !timed_out {
-        tree.0 = None;
-    }
-    drop(tree);
-    // something left running in the background can hold the pipes open: do not wait for it
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let _ = t1.await;
-        let _ = t2.await;
-    })
-    .await;
-    let mut t = out.lock().unwrap().text();
-    let e = err.lock().unwrap().text();
-    if !e.trim().is_empty() {
-        t.push_str(&format!("\n[stderr]\n{e}"));
-    }
-    if timed_out {
-        return Err(format!("timed out after {secs}s and was stopped\n{t}"));
-    }
-    let status = status.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(if t.trim().is_empty() { "(no output)".into() } else { t })
-    } else {
-        Err(format!("exit {}\n{t}", status.code().unwrap_or(-1)))
-    }
 }
 
 pub fn html_to_text(h: &str) -> String {

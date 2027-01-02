@@ -1,5 +1,5 @@
-//! Rewind: every file the agent writes or edits is kept as it was, so the changes made for one
-//! request can be taken back (and put back). A file the user has touched since is left alone.
+//! Rewind: every file the agent writes or edits is kept as it was, until the user accepts the
+//! change or rejects it and gets the file back. A file the user has touched since is left alone.
 //! A shell command can change anything, so the whole workspace is compared before and after it;
 //! dependency, build and version-control folders are left out, as is anything outside the workspace.
 use crate::data;
@@ -16,32 +16,55 @@ pub struct Change {
     /// content hashes; `None` is "no such file"
     pub before: Option<String>,
     pub after: Option<String>,
+    /// still waiting to be accepted or rejected (changes recorded by older versions are not)
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// What was changed for one request.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Turn {
     pub changes: Vec<Change>,
-    pub undone: bool,
-}
-
-impl Turn {
-    /// One entry per file: how it was before the request, and how the request left it.
-    pub fn net(&self) -> Vec<Change> {
-        let mut files: Vec<Change> = vec![];
-        for c in &self.changes {
-            match files.iter_mut().find(|f| f.path == c.path) {
-                Some(f) => f.after = c.after.clone(),
-                None => files.push(c.clone()),
-            }
-        }
-        files.retain(|f| f.before != f.after);
-        files
-    }
 }
 
 /// The journal of one chat, by the id of the request's message.
 pub type Journal = BTreeMap<i64, Turn>;
+
+/// One file waiting to be accepted or rejected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub path: PathBuf,
+    /// what the agent did, as (before, after) stretches. There is more than one when the file was
+    /// changed by someone else in between, which is not the agent's doing and is not counted.
+    pub stretches: Vec<(Option<String>, Option<String>)>,
+}
+
+impl Pending {
+    fn before(&self) -> &Option<String> {
+        &self.stretches[0].0
+    }
+    fn after(&self) -> &Option<String> {
+        &self.stretches[self.stretches.len() - 1].1
+    }
+}
+
+/// Every file with changes not yet dealt with, across all requests, oldest first.
+pub fn pending(j: &Journal) -> Vec<Pending> {
+    let mut files: Vec<Pending> = vec![];
+    for c in j.values().flat_map(|t| &t.changes).filter(|c| c.pending) {
+        let stretch = (c.before.clone(), c.after.clone());
+        match files.iter_mut().find(|f| f.path == c.path) {
+            Some(f) => match f.stretches.last_mut() {
+                Some(last) if last.1 == c.before => last.1 = stretch.1,
+                _ => f.stretches.push(stretch),
+            },
+            None => files.push(Pending { path: c.path.clone(), stretches: vec![stretch] }),
+        }
+    }
+    // changed and changed back is nothing to decide about
+    files.retain(|f| f.stretches.iter().any(|(a, b)| a != b) && (f.stretches.len() > 1 || f.before() != f.after()));
+    files
+}
 
 fn root() -> PathBuf {
     data::home().join("rewind")
@@ -97,55 +120,67 @@ pub fn record_in(dir: &Path, conv: &str, turn: i64, path: &Path, before: Option<
     let _ = std::fs::create_dir_all(dir);
     let mut j = load_from(dir, conv);
     let t = j.entry(turn).or_default();
-    t.undone = false;
-    t.changes.push(Change { path: path.to_path_buf(), before: keep(dir, &before), after: keep(dir, &after) });
+    let change = Change { path: path.to_path_buf(), before: keep(dir, &before), after: keep(dir, &after), pending: true };
+    t.changes.push(change);
     save_to(dir, conv, &j);
 }
 pub fn record(conv: &str, turn: i64, path: &Path, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
     record_in(&root(), conv, turn, path, before, after)
 }
 
-/// Take a request's changes back, or put them back again. Returns how many files were restored and
-/// the ones left alone because they are no longer as expected.
-pub fn flip_in(dir: &Path, conv: &str, turn: i64) -> (usize, Vec<PathBuf>) {
+fn settle(j: &mut Journal, path: &Path) {
+    j.values_mut().flat_map(|t| &mut t.changes).filter(|c| c.path == path).for_each(|c| c.pending = false);
+}
+
+/// Keep a file's changes (or every file's, with no `path`).
+pub fn accept_in(dir: &Path, conv: &str, path: Option<&Path>) {
     let mut j = load_from(dir, conv);
-    let Some(t) = j.get_mut(&turn) else { return (0, vec![]) };
-    let undoing = !t.undone;
+    for f in pending(&j) {
+        if path.is_none_or(|p| p == f.path) {
+            settle(&mut j, &f.path);
+        }
+    }
+    save_to(dir, conv, &j);
+}
+pub fn accept(conv: &str, path: Option<&Path>) {
+    accept_in(&root(), conv, path)
+}
+
+/// Put a file (or every file) back as it was before the agent's changes. Returns how many were
+/// restored and the ones left alone, still waiting, because someone else has changed them since.
+pub fn reject_in(dir: &Path, conv: &str, path: Option<&Path>) -> (usize, Vec<PathBuf>) {
+    let mut j = load_from(dir, conv);
     let (mut done, mut left) = (0, vec![]);
-    for c in t.net() {
-        let (expect, want) = if undoing { (&c.after, &c.before) } else { (&c.before, &c.after) };
-        let now = snapshot(&c.path).ok().map(|b| b.as_deref().map(hash));
-        if now.as_ref() == Some(want) {
-            done += 1;
+    for f in pending(&j) {
+        if path.is_some_and(|p| p != f.path) {
             continue;
         }
-        if now.as_ref() != Some(expect) {
-            left.push(c.path.clone());
-            continue;
-        }
-        let ok = match want {
-            None => std::fs::remove_file(&c.path).is_ok(),
-            Some(h) => std::fs::read(dir.join("blobs").join(h)).ok().is_some_and(|b| {
-                if let Some(p) = c.path.parent() {
-                    let _ = std::fs::create_dir_all(p);
-                }
-                std::fs::write(&c.path, b).is_ok()
-            }),
-        };
+        let now = snapshot(&f.path).ok().map(|b| b.as_deref().map(hash));
+        // putting it back would also undo what was done to it between the agent's changes
+        let untouched = f.stretches.len() == 1 && now.as_ref() == Some(f.after());
+        let ok = now.as_ref() == Some(f.before())
+            || untouched
+                && match f.before() {
+                    None => std::fs::remove_file(&f.path).is_ok(),
+                    Some(h) => std::fs::read(dir.join("blobs").join(h)).ok().is_some_and(|b| {
+                        if let Some(p) = f.path.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        std::fs::write(&f.path, b).is_ok()
+                    }),
+                };
         if ok {
             done += 1;
+            settle(&mut j, &f.path);
         } else {
-            left.push(c.path.clone());
+            left.push(f.path);
         }
     }
-    if done > 0 {
-        t.undone = undoing;
-        save_to(dir, conv, &j);
-    }
+    save_to(dir, conv, &j);
     (done, left)
 }
-pub fn flip(conv: &str, turn: i64) -> (usize, Vec<PathBuf>) {
-    flip_in(&root(), conv, turn)
+pub fn reject(conv: &str, path: Option<&Path>) -> (usize, Vec<PathBuf>) {
+    reject_in(&root(), conv, path)
 }
 
 // ------------------------------------------------------------------ whole folders (shell commands)
@@ -169,7 +204,7 @@ const SKIPPED: &[&str] = &[
 
 /// Build output that shares its name with folders people write by hand, so it is told apart by
 /// what lies next to or inside it.
-fn built(dir: &Path) -> bool {
+pub(crate) fn built(dir: &Path) -> bool {
     let name = dir.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     // .NET: bin and obj beside a project file
     let dotnet = matches!(name.as_str(), "bin" | "obj")
@@ -285,14 +320,13 @@ pub fn record_tree_in(dir: &Path, conv: &str, turn: i64, before: &Tree, after: &
         }
         let (b, a) = (b.and_then(|s| s.hash.clone()), a.and_then(|s| s.hash.clone()));
         if b != a {
-            changes.push(Change { path: path.clone(), before: b, after: a });
+            changes.push(Change { path: path.clone(), before: b, after: a, pending: true });
         }
     }
     if !changes.is_empty() {
         let _ = std::fs::create_dir_all(dir);
         let mut j = load_from(dir, conv);
         let t = j.entry(turn).or_default();
-        t.undone = false;
         t.changes.extend(changes);
         save_to(dir, conv, &j);
     }
@@ -367,31 +401,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn undo_redo_and_leaving_the_users_edits_alone() {
+    fn accepting_rejecting_and_leaving_the_users_edits_alone() {
         let d = std::env::temp_dir().join(format!("np-rewind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let (a, b, journal) = (d.join("a.txt"), d.join("b.txt"), d.join("journal"));
         std::fs::write(&a, "one").unwrap();
-        let change = |p: &Path, text: &str| {
+        let change = |p: &Path, turn: i64, text: &str| {
             let before = snapshot(p).unwrap();
             std::fs::write(p, text).unwrap();
-            record_in(&journal, "c", 1, p, before, snapshot(p).unwrap());
+            record_in(&journal, "c", turn, p, before, snapshot(p).unwrap());
         };
-        change(&a, "two");
-        change(&a, "three");
-        change(&b, "new");
-        assert_eq!(flip_in(&journal, "c", 1), (2, vec![]));
+        let waiting = || pending(&load_from(&journal, "c")).into_iter().map(|f| f.path).collect::<Vec<_>>();
+        // one file, however many requests changed it, goes back to before the first of them
+        change(&a, 1, "two");
+        change(&a, 2, "three");
+        change(&b, 2, "new");
+        assert_eq!(waiting(), [a.clone(), b.clone()]);
+        assert_eq!(reject_in(&journal, "c", Some(&a)), (1, vec![]));
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "one");
-        assert!(!b.exists());
-        assert_eq!(flip_in(&journal, "c", 1), (2, vec![]));
-        assert_eq!(
-            (std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()),
-            ("three".into(), "new".into())
-        );
+        assert_eq!(waiting(), [b.clone()]);
+        accept_in(&journal, "c", None);
+        assert!(waiting().is_empty() && b.exists());
+        // what was accepted is not counted or undone again
+        change(&b, 3, "newer");
+        assert_eq!(reject_in(&journal, "c", None), (1, vec![]));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "new");
+        // edited by the user afterwards, or in between: left alone and still waiting
+        change(&a, 4, "agent");
         std::fs::write(&a, "mine now").unwrap();
-        assert_eq!(flip_in(&journal, "c", 1), (1, vec![a.clone()]));
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine now");
+        assert_eq!(reject_in(&journal, "c", None), (0, vec![a.clone()]));
+        change(&a, 5, "agent again");
+        assert_eq!(pending(&load_from(&journal, "c"))[0].stretches.len(), 2);
+        assert_eq!(reject_in(&journal, "c", None), (0, vec![a.clone()]));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "agent again");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -420,12 +463,10 @@ mod tests {
         let after = scan_in(&journal, &work, all).unwrap();
         assert!(record_tree_in(&journal, "c", 1, &before, &after).is_empty());
         sweep_in(&journal, std::time::Duration::ZERO);
-        assert_eq!(flip_in(&journal, "c", 1), (3, vec![]));
+        assert_eq!(reject_in(&journal, "c", None), (3, vec![]));
         assert_eq!(std::fs::read_to_string(&edited).unwrap(), "one");
         assert_eq!(std::fs::read_to_string(&removed).unwrap(), "keep me");
         assert!(!made.exists() && skipped.exists());
-        assert_eq!(flip_in(&journal, "c", 1), (3, vec![]));
-        assert!(made.exists() && !removed.exists());
         assert!(scan_in(&journal, &work, Bounds { files: 1, bytes: 1 << 20 }).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }

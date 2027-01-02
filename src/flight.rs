@@ -130,8 +130,9 @@ fn target(c: &ToolCall) -> String {
 
 fn icon(name: &str) -> &'static str {
     match name {
-        "write_file" | "edit_file" | "read_file" => "file",
-        "run_command" => "terminal",
+        "write_file" | "edit_file" | "read_file" | "move_file" | "delete_file" => "file",
+        "run_command" | "check_code" | "process_output" | "process_stop" => "terminal",
+        "search_files" | "find_files" | "explore" => "search",
         n if n.starts_with("git_") => "terminal",
         "web_search" => "search",
         n if n.starts_with("web_") || n.starts_with("browser_") => "globe",
@@ -143,11 +144,13 @@ fn icon(name: &str) -> &'static str {
 fn tally(t: &mut Turn, c: &ToolCall) {
     let what = clip(&target(c), 110);
     match c.name.as_str() {
-        "write_file" | "edit_file" => note_once(&mut t.changed, what),
+        "write_file" | "edit_file" | "delete_file" => note_once(&mut t.changed, what),
+        "move_file" => note_once(&mut t.changed, format!("moved {}", c.args["from"].as_str().unwrap_or(""))),
         "run_command" => note_once(&mut t.ran, what),
+        "check_code" => note_once(&mut t.ran, "checked the code".into()),
         n if n.starts_with("git_") => note_once(&mut t.ran, format!("{} {what}", n.replace('_', " "))),
         "web_search" => note_once(&mut t.looked, format!("searched “{what}”")),
-        "todo_write" => {}
+        "todo_write" | "todo_update" | "propose_plan" => {}
         n => note_once(&mut t.looked, if what.is_empty() { n.replace('_', " ") } else { what }),
     }
 }

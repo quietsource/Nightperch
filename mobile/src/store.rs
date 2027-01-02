@@ -1,7 +1,6 @@
 //! Everything the app remembers, in one SQLite file.
 use crate::data::{new_id, now};
 use crate::llm::Endpoint;
-use crate::schedule::Job;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -42,11 +41,12 @@ pub struct Settings {
     pub speak_replies: bool,
     pub user_name: String,
     pub instructions: String,
-    /// let other devices on the network use the model on this phone
-    pub share_network: bool,
+    /// where Nightperch on the PC answers, as "host:port": the home network first, then Tailscale
+    pub pc_addresses: Vec<String>,
     #[serde(with = "crate::secret::field")]
-    pub share_key: String,
-    pub workspace: String,
+    pub pc_key: String,
+    /// the list of chats beside the page on a wide screen was put away
+    pub side_hidden: bool,
 }
 
 impl Default for Settings {
@@ -68,9 +68,9 @@ impl Default for Settings {
             speak_replies: false,
             user_name: String::new(),
             instructions: String::new(),
-            share_network: false,
-            share_key: String::new(),
-            workspace: "main".into(),
+            pc_addresses: vec![],
+            pc_key: String::new(),
+            side_hidden: false,
         }
     }
 }
@@ -90,14 +90,6 @@ pub struct Msg {
     pub speed: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
-pub struct Named {
-    pub id: String,
-    pub name: String,
-    pub text: String,
-    pub extra: String,
-}
-
 pub struct Store(Mutex<Connection>);
 
 impl Store {
@@ -110,8 +102,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS items(kind TEXT, id TEXT PRIMARY KEY, ws TEXT, name TEXT, text TEXT, extra TEXT, created INTEGER);
              CREATE TABLE IF NOT EXISTS convs(id TEXT PRIMARY KEY, ws TEXT, title TEXT, updated INTEGER);
              CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, conv TEXT, role TEXT, content TEXT, created INTEGER);
-             CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv, id);
-             CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(text, doc UNINDEXED, ws UNINDEXED, page UNINDEXED);",
+             CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv, id);",
         )?;
         // added after the first version: fails harmlessly where it is already there
         let _ = c.execute("ALTER TABLE messages ADD COLUMN speed REAL", []);
@@ -137,22 +128,22 @@ impl Store {
         let _ = self.db().execute("INSERT OR REPLACE INTO kv VALUES('settings',?1)", params![text]);
     }
 
-    pub fn new_conv(&self, ws: &str) -> String {
+    pub fn new_conv(&self) -> String {
         let id = new_id();
-        let _ = self.db().execute("INSERT INTO convs VALUES(?1,?2,'New chat',?3)", params![id, ws, now()]);
+        let _ = self.db().execute("INSERT INTO convs VALUES(?1,'main','New chat',?2)", params![id, now()]);
         id
     }
 
-    pub fn convs(&self, ws: &str, search: &str) -> Vec<Conv> {
+    pub fn convs(&self, search: &str) -> Vec<Conv> {
         let c = self.db();
         let like = format!("%{search}%");
         let Ok(mut st) = c.prepare(
-            "SELECT id,title,updated FROM convs WHERE ws=?1 AND (title LIKE ?2 OR EXISTS
-             (SELECT 1 FROM messages WHERE conv=convs.id AND content LIKE ?2)) ORDER BY updated DESC LIMIT 200",
+            "SELECT id,title,updated FROM convs WHERE title LIKE ?1 OR EXISTS
+             (SELECT 1 FROM messages WHERE conv=convs.id AND content LIKE ?1) ORDER BY updated DESC LIMIT 200",
         ) else {
             return vec![];
         };
-        st.query_map(params![ws, like], |r| Ok(Conv { id: r.get(0)?, title: r.get(1)?, updated: r.get(2)? }))
+        st.query_map(params![like], |r| Ok(Conv { id: r.get(0)?, title: r.get(1)?, updated: r.get(2)? }))
             .map(|rows| rows.filter_map(Result::ok).collect())
             .unwrap_or_default()
     }
@@ -204,85 +195,27 @@ impl Store {
         );
     }
 
-    // ---- small named things: memories, skills, documents, workspaces, jobs, tool servers ----
+    // ---- what it remembers about the person ----
 
-    pub fn put(&self, kind: &str, ws: &str, item: &Named) -> String {
-        let id = if item.id.is_empty() { new_id() } else { item.id.clone() };
+    pub fn remember(&self, fact: &str) {
         let _ = self.db().execute(
-            "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![kind, id, ws, item.name, item.text, item.extra, now()],
+            "INSERT INTO items VALUES('memory',?1,'','',?2,'',?3)",
+            params![new_id(), fact, now()],
         );
-        id
     }
 
-    pub fn list(&self, kind: &str, ws: Option<&str>) -> Vec<Named> {
+    /// Each fact with its id, newest first.
+    pub fn memories(&self) -> Vec<(String, String)> {
         let c = self.db();
-        let Ok(mut st) = c.prepare(
-            "SELECT id,name,text,extra FROM items WHERE kind=?1 AND (?2 IS NULL OR ws=?2) ORDER BY created DESC",
-        ) else {
+        let Ok(mut st) = c.prepare("SELECT id,text FROM items WHERE kind='memory' ORDER BY created DESC") else {
             return vec![];
         };
-        st.query_map(params![kind, ws], |r| {
-            Ok(Named { id: r.get(0)?, name: r.get(1)?, text: r.get(2)?, extra: r.get(3)? })
-        })
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
-    }
-
-    pub fn remove(&self, id: &str) {
-        let c = self.db();
-        let _ = c.execute("DELETE FROM items WHERE id=?1", params![id]);
-        let _ = c.execute("DELETE FROM passages WHERE doc=?1", params![id]);
-    }
-
-    pub fn jobs(&self) -> Vec<Job> {
-        self.list("job", None).iter().filter_map(|n| serde_json::from_str(&n.text).ok()).collect()
-    }
-
-    pub fn save_job(&self, job: &Job) {
-        let text = serde_json::to_string(job).unwrap_or_default();
-        let item = Named { id: job.id.clone(), name: job.prompt.clone(), text, extra: String::new() };
-        self.put("job", "", &item);
-    }
-
-    // ---- documents ----
-
-    pub fn add_document(&self, ws: &str, name: &str, path: &std::path::Path) -> Result<String, String> {
-        let pages = crate::extract::extract(path)?;
-        let item = Named { id: String::new(), name: name.into(), text: String::new(), extra: String::new() };
-        let id = self.put("doc", ws, &item);
-        let mut c = self.db();
-        let tx = c.transaction().map_err(|e| e.to_string())?;
-        for (page, text) in pages {
-            for part in crate::extract::split(&text) {
-                tx.execute("INSERT INTO passages VALUES(?1,?2,?3,?4)", params![part, id, ws, page])
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(id)
-    }
-
-    /// Passages that share words with the question, best first, each with where it came from.
-    pub fn search_documents(&self, ws: &str, query: &str, limit: usize) -> Vec<(String, u32, String)> {
-        let words: Vec<String> = query
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|w| w.chars().count() > 2)
-            .take(24)
-            .map(|w| format!("\"{w}\""))
-            .collect();
-        if words.is_empty() {
-            return vec![];
-        }
-        let c = self.db();
-        let Ok(mut st) = c.prepare(
-            "SELECT items.name, passages.page, passages.text FROM passages JOIN items ON items.id=passages.doc
-             WHERE passages MATCH ?1 AND passages.ws=?2 ORDER BY bm25(passages) LIMIT ?3",
-        ) else {
-            return vec![];
-        };
-        st.query_map(params![words.join(" OR "), ws, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map(|rows| rows.filter_map(Result::ok).collect())
             .unwrap_or_default()
+    }
+
+    pub fn forget(&self, id: &str) {
+        let _ = self.db().execute("DELETE FROM items WHERE kind='memory' AND id=?1", params![id]);
     }
 }

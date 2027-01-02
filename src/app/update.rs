@@ -5,6 +5,10 @@ impl App {
     // ---- update ---------------------------------------------------------
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         let task = self.handle(msg);
+        // a paired phone that leaves the model to us gets the one chosen here
+        if self.api_server.is_some() {
+            crate::apiserver::set_choice(self.selected_eng().or(self.eng_loaded.as_deref()).unwrap_or_default());
+        }
         // whatever happened, decode the results that are now in the chat
         let paths: Vec<std::path::PathBuf> = if matches!(self.screen, Screen::Chat | Screen::Board) {
             let (from, to) = self.stretch();
@@ -191,7 +195,8 @@ impl App {
                     }
                 }
             }
-            msg @ (Msg::ApiToggle | Msg::ApiNetwork | Msg::ApiPortTyped(_) | Msg::ApiPortSave | Msg::ApiNewKey) => {
+            msg @ (Msg::ApiToggle | Msg::ApiNetwork | Msg::ApiPortTyped(_) | Msg::ApiPortSave | Msg::ApiNewKey
+            | Msg::ApiShowCode | Msg::ApiPairing(_)) => {
                 return self.api_msg(msg)
             }
             Msg::Frame(now) => {
@@ -452,6 +457,7 @@ impl App {
                         }
                     }
                 }
+                self.native_tools(&engine, &mut samp);
                 self.rec_sent(&msgs, &samp);
                 let (t, h) = Task::run(llm::stream_engine(engine, msgs, samp), Msg::Llm).abortable();
                 if let Some(l) = &mut self.live {
@@ -499,8 +505,56 @@ impl App {
             }
             Msg::SampleUsage => return Task::perform(crate::monitor::sample(), Msg::Usage),
             Msg::Usage(u) => self.usage = Some(u),
-            Msg::HideTodos => self.todos_hidden = true,
-            Msg::FoldTodos => self.todos_folded = !self.todos_folded,
+            Msg::TaskHover(i) => {
+                if self.task_hover != Some(i) {
+                    self.task_hover = Some(i);
+                    self.anims.snap("task", 0.0, 1.0);
+                }
+            }
+            Msg::TaskLeave(i) => {
+                if self.task_hover == Some(i) {
+                    self.task_hover = None;
+                }
+            }
+            Msg::OpenPlan(id) => {
+                if let Some(p) = self.plans.get(&id) {
+                    // the steps become the task list on Proceed, so they are read with the plan
+                    let mut text = p.plan.clone();
+                    if !p.steps.is_empty() && !text.to_lowercase().contains("# steps") {
+                        text.push_str("\n\n## Steps\n");
+                        for (i, s) in p.steps.iter().enumerate() {
+                            text.push_str(&format!("{}. {s}\n", i + 1));
+                        }
+                    }
+                    self.plan_view = Some((id, iced::widget::markdown::parse(&text).collect()));
+                    self.anims.snap("sheet", 0.0, 1.0);
+                }
+            }
+            Msg::ClosePlan => self.plan_view = None,
+            Msg::ProceedPlan(id) => return self.proceed_plan(id),
+            Msg::Branch(id) => {
+                let made = self.cur.clone().and_then(|c| self.store.branch_conversation(&c, id));
+                if let Some(new) = made {
+                    self.load_conversation(&new.id);
+                    self.refresh();
+                    self.toast("Branched. The first chat is still as it was.", false);
+                    return self.scroll_end();
+                }
+            }
+            Msg::Unqueue(i) => {
+                if i < self.queued.len() {
+                    self.queued.remove(i);
+                }
+            }
+            Msg::ToggleOutsideSkills => {
+                self.settings.outside_skills = !self.settings.outside_skills;
+                crate::skills::set_outside(self.settings.outside_skills);
+                self.save_settings();
+            }
+            Msg::TogglePlanFirst => {
+                self.settings.plan_first = !self.settings.plan_first;
+                self.save_settings();
+            }
             Msg::CloseSheet => {
                 self.sk_open = false;
                 self.conn_add = None;
@@ -740,6 +794,7 @@ impl App {
             Msg::Llm(ev) => match ev {
                 // the desktop times the reply itself
                 LlmEvent::Speed(_) => {}
+                LlmEvent::Cut => self.cut = true,
                 LlmEvent::Token(t) => {
                     self.prefill = None;
                     if let Some(l) = &mut self.live {
@@ -802,6 +857,19 @@ impl App {
                     return self.on_done();
                 }
                 LlmEvent::Error(e) => {
+                    // not every server or model takes tools: carry on with them taught in words
+                    let bare = self.live.as_ref().is_some_and(|l| l.text.is_empty() && l.think.is_empty());
+                    if bare && !self.no_native && e.to_lowercase().contains("tool") {
+                        self.no_native = true;
+                        self.live = None;
+                        return Task::batch([self.generate(), self.scroll_end()]);
+                    }
+                    // a dropped connection in the middle of a job is tried once more before giving up
+                    if self.rounds > 0 && self.retries < 1 && e == "stream interrupted" {
+                        self.retries += 1;
+                        self.live = None;
+                        return Task::batch([self.generate(), self.scroll_end()]);
+                    }
                     // keep whatever arrived before it went wrong
                     self.in_flight.clear();
                     if let Some(c) = self.cur.clone() {
@@ -832,14 +900,13 @@ impl App {
                     return Task::none();
                 }
                 self.tool_handle = None;
-                let (status, body) = match &r {
+                let (status, mut body) = match &r {
                     Ok(s) => ("ok", s.clone()),
                     Err(e) => ("error", e.clone()),
                 };
-                if name == "todo_write" && r.is_ok() {
+                if matches!(name.as_str(), "todo_write" | "todo_update") && r.is_ok() {
                     if let Some(c) = self.cur.clone() {
                         self.todos = self.read_todos(&c);
-                        self.todos_hidden = false;
                     }
                 }
                 if name == "skill_create" && r.is_ok() {
@@ -847,15 +914,30 @@ impl App {
                     self.toast("Skill saved to your library.", false);
                 }
                 let dattr = tools::parse_diff(&body).map(|(a, r)| format!(" diff=\"+{a} -{r}\"")).unwrap_or_default();
+                if let Some(reminder) = self.list_reminder(&name, r.is_ok()) {
+                    body.push_str(reminder);
+                }
                 self.push_msg(
                     "tool",
                     &format!("<tool_result name=\"{name}\" status=\"{status}\"{dattr}>\n{body}\n</tool_result>"),
                 );
+                let args = self.running.as_ref().map(|c| c.args.clone()).unwrap_or_default();
+                self.track_progress(&name, r.is_ok(), &args);
+                self.keep_diff(&name);
                 self.rec_tool_done();
+                // a proposed plan ends the turn: the next word is the user's
+                if name == "propose_plan" && r.is_ok() {
+                    self.keep_plan(&args);
+                    self.queue.clear();
+                    return self.finish_turn();
+                }
                 if name == "schedule_task" {
                     self.load_jobs();
                 }
-                if matches!(name.as_str(), "write_file" | "edit_file" | "diagram" | "run_command")
+                if matches!(
+                    name.as_str(),
+                    "write_file" | "edit_file" | "move_file" | "delete_file" | "diagram" | "run_command" | "check_code"
+                )
                     || name.starts_with("git_")
                 {
                     self.load_rewinds();

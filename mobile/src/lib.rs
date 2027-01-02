@@ -4,24 +4,15 @@
 #[path = "../../src/calls.rs"]
 #[allow(dead_code)]
 mod calls;
-#[path = "../../src/extract.rs"]
-#[allow(dead_code)]
-mod extract;
 #[path = "../../src/fetch.rs"]
 #[allow(dead_code)]
 mod fetch;
-#[path = "../../src/hftoken.rs"]
-#[allow(dead_code)]
-mod hftoken;
 #[path = "../../src/icons.rs"]
 #[allow(dead_code)]
 mod icons;
 #[path = "../../src/llm.rs"]
 #[allow(dead_code)]
 mod llm;
-#[path = "../../src/schedule.rs"]
-#[allow(dead_code)]
-mod schedule;
 #[path = "../../src/secret.rs"]
 #[allow(dead_code)]
 mod secret;
@@ -35,6 +26,7 @@ mod bridge;
 mod catalog;
 mod core;
 mod local;
+mod pc;
 mod store;
 mod tools;
 
@@ -59,11 +51,51 @@ mod runtime {
     }
 }
 
+/// Where a failure is written down, to be shown the next time the app opens.
+pub(crate) fn crash_file() -> std::path::PathBuf {
+    data::home().join("crash.txt")
+}
+
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: iced_android::AndroidApp) {
-    iced_android::init(app);
-    if let Err(e) = app::run() {
-        log::error!("the interface stopped: {e}");
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // The interface can be started only once in a process, and the assistant's services keep
+    // the process alive after the interface is gone. A second start would fail every time the
+    // app is opened, so the process is ended instead and the next start is a fresh one.
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        end();
     }
+    let interface = std::thread::current().id();
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |what| {
+        let thread = if std::thread::current().id() == interface { "interface" } else { "background" };
+        let report = format!(
+            "Nightperch {} ({thread} thread)\n{what}\n\n{}",
+            env!("CARGO_PKG_VERSION"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        let _ = std::fs::write(crash_file(), report);
+        before(what);
+    }));
+    iced_android::init(app);
+    match std::panic::catch_unwind(app::run) {
+        Ok(Err(e)) => {
+            let _ = std::fs::write(crash_file(), format!("the interface stopped: {e}"));
+        }
+        Ok(Ok(())) => {}
+        Err(_) => log::error!("the interface failed"),
+    }
+    end();
+}
+
+/// Leave at once: a process without its interface would only sit there unusable.
+#[cfg(target_os = "android")]
+fn end() -> ! {
+    extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    local::stop();
+    unsafe { _exit(0) }
 }

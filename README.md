@@ -17,6 +17,35 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Windows** – the installer. The builds are not code-signed, so Windows SmartScreen may warn you the first time.
 - **Android** – the APK (Android 11 or later, 64-bit ARM). See [mobile/](mobile/README.md).
 
+## New in 0.7.0
+**Coding**
+- **Task numbers** – a job's steps are numbered down the right of the chat; hover one to read it. The current one
+  is bright and finished ones are struck through.
+- **Accept or reject** – changed files are counted in the message box. Keep each one, or put it back as it was.
+- **Plan first** – a large job shows you an implementation plan as a card in the chat and changes nothing until
+  you press Proceed. Click the card to read it all. Turn it off in Settings.
+- **Finishes the job** – a model that stops early, only says what it will do, pastes code into the chat or leaves
+  tests unrun is sent back, and one that starts repeating itself is stopped.
+- **Native tool calling** – in project chats, local and OpenAI-style servers are also given the tools their own way.
+- **Tools** – find files by pattern, search with context, numbered reads, several edits at once, move and delete,
+  background processes, a code check, and a helper that explores the project and reports back.
+- **Language servers** – with rust-analyzer, typescript-language-server, pyright or pylsp, gopls or clangd
+  installed, the model sees errors as it edits and can look up where things are defined and used.
+- **Project instructions** – `AGENTS.md` or `CLAUDE.md` is followed.
+
+**Chat**
+- Send a message while it works and it goes in at the next step.
+- Open an edit to see its diff, branch a chat from any reply, and type `@` to point at a file.
+- Optionally use the skills Claude Code, Codex and OpenCode keep on this PC.
+
+**Android**
+- **Your PC's models** – scan a code from Settings → API server and the phone answers with the model chosen on
+  your PC, at home or anywhere over [Tailscale](https://tailscale.com).
+- **Foldables and tablets** – a narrow sidebar that can be hidden, and the room goes to the chat.
+- **Leaner** – chat and assistant only. Documents, skills, scheduled requests, tool servers, workspaces, chat
+  export, sharing the phone's model to the network and the Hugging Face browser are gone.
+- **Crashes** – after one, the app reopens instead of crashing on every launch, and offers a report to copy.
+
 ## New in 0.6.4
 - **Changed files** – the bar shows just how many files changed. Click it to slide up the list with each file's
   added and removed lines, and click a file to see its diff.
@@ -74,9 +103,9 @@ Get them from [Releases](https://github.com/quietsource/Nightperch/releases):
 - **Flight path** – a full record of every request: what the model was sent, what it thought and said, each tool with its arguments, result, time and who approved it, what was read, changed and run. Open any step, or copy the whole record.
 - **Fast downloads** – up to 16 connections per file from Hugging Face, resumable, for Discover and For this PC alike. Add an access token in Settings for gated
   models; it is stored encrypted.
-- **Rewind** – undo (or redo) every file the agent changed for a request, shell commands included, without git. Files
-  you have edited since are left alone. Dependency, build and `.git` folders are not covered, nor is anything outside
-  the workspace.
+- **Accept or reject** – every file the agent changes, shell commands included, waits in the message box until you
+  keep it or have it put back, without git. Files you have edited since are left alone. Dependency, build and `.git`
+  folders are not covered, nor is anything outside the workspace.
 - **Night Shift** – `/schedule weekdays 9am …` runs a request on time, from the tray if need be, loads the model for it,
   frees it afterwards and tells you when it is done. Anything needing approval is refused.
 - **Live voice conversations** – press the microphone (or Ctrl+Alt+Space from anywhere) to open a live screen where the

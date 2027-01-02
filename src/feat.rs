@@ -11,11 +11,12 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub enum Act {
-    Rewind(i64),
-    /// open or close the list of files a request changed
-    Changes(i64),
-    /// show or hide one file's diff in that list
-    ChangedFile(usize),
+    /// keep a changed file, or all of them
+    Accept(Option<std::path::PathBuf>),
+    /// put a changed file back as it was, or all of them
+    Reject(Option<std::path::PathBuf>),
+    /// show or hide one file's diff in the list of changes
+    ChangedFile(std::path::PathBuf),
     Details(i64),
     Verify(i64),
     Flight,
@@ -39,8 +40,9 @@ pub enum Act {
 
 #[derive(Default)]
 pub struct Features {
-    pub rewinds: rewind::Journal,
-    changes: Option<Changes>,
+    /// the files changed and not yet accepted or rejected, worked out when they change
+    pub changed: Vec<FileDiff>,
+    shown: Option<std::path::PathBuf>,
     pub receipts: HashMap<i64, receipts::Report>,
     open: HashSet<i64>,
     pub flight: Option<crate::flightview::Panel>,
@@ -55,37 +57,37 @@ pub struct Features {
     pub unattended: bool,
 }
 
-/// The list of changed files as it was last opened, worked out once rather than every frame.
-struct Changes {
-    turn: i64,
-    open: bool,
-    files: Vec<FileDiff>,
-    shown: Option<usize>,
-}
-
-struct FileDiff {
+pub struct FileDiff {
+    path: std::path::PathBuf,
     name: String,
-    added: u32,
-    removed: u32,
+    pub added: u32,
+    pub removed: u32,
     /// `None` if either side is not text
     diff: Option<String>,
 }
 
-fn file_diffs(turn: &rewind::Turn) -> Vec<FileDiff> {
+fn file_diff(file: rewind::Pending) -> FileDiff {
     let text = |side: &Option<String>| match side {
         None => Some(String::new()),
         Some(h) => rewind::content(h).and_then(|b| String::from_utf8(b).ok()),
     };
-    turn.net()
-        .into_iter()
-        .map(|c| {
-            let name = c.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let sides = text(&c.before).zip(text(&c.after));
-            let (added, removed) = sides.as_ref().map(|(a, b)| crate::tools::diff_counts(a, b)).unwrap_or_default();
-            let diff = sides.map(|(a, b)| crate::tools::diff_lines(&a, &b));
-            FileDiff { name, added: added as u32, removed: removed as u32, diff }
-        })
-        .collect()
+    let name = file.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (mut added, mut removed, mut diff) = (0, 0, Some(String::new()));
+    for (before, after) in &file.stretches {
+        match text(before).zip(text(after)) {
+            Some((a, b)) => {
+                let (x, y) = crate::tools::diff_counts(&a, &b);
+                added += x as u32;
+                removed += y as u32;
+                if let Some(d) = &mut diff {
+                    d.push_str(&crate::tools::diff_lines(&a, &b));
+                    d.push('\n');
+                }
+            }
+            None => diff = None,
+        }
+    }
+    FileDiff { path: file.path, name, added, removed, diff }
 }
 
 const JOBS_KEY: &str = "schedules";
@@ -104,13 +106,10 @@ impl App {
     }
 
     pub(crate) fn load_rewinds(&mut self) {
-        self.feat.rewinds = self.cur.as_deref().map(rewind::load).unwrap_or_default();
-        // an open list follows what is now in the journal
-        if let Some(c) = &mut self.feat.changes {
-            match self.feat.rewinds.get(&c.turn) {
-                Some(t) => c.files = file_diffs(t),
-                None => self.feat.changes = None,
-            }
+        let journal = self.cur.as_deref().map(rewind::load).unwrap_or_default();
+        self.feat.changed = rewind::pending(&journal).into_iter().map(file_diff).collect();
+        if self.feat.changed.is_empty() && self.pop == Some(Pop::Changes) {
+            self.pop = None;
         }
     }
 
@@ -215,84 +214,64 @@ impl App {
         Some(col.into())
     }
 
-    /// The latest request that changed files: its bar sits beside the composer.
-    pub(crate) fn docked_rewind(&self) -> Option<i64> {
-        self.feat.rewinds.iter().rev().find(|(_, t)| !t.net().is_empty()).map(|(turn, _)| *turn)
+    /// The lines added and removed that are still waiting for a decision.
+    pub(crate) fn changed_lines(&self) -> (u32, u32) {
+        self.feat.changed.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed))
     }
 
-    /// What a request changed, with the button to undo it. `narrow` puts the button underneath.
-    pub(crate) fn rewind_bar<'a>(&'a self, turn: i64, narrow: bool) -> Option<El<'a>> {
-        let t = self.feat.rewinds.get(&turn)?;
-        let files = t.net();
-        if files.is_empty() {
+    /// The button in the composer, there only while something waits.
+    pub(crate) fn changes_button(&self) -> Option<El<'_>> {
+        let n = self.feat.changed.len();
+        if n == 0 {
             return None;
         }
-        let count = format!(
-            "{} {} {}",
-            files.len(),
-            if files.len() == 1 { "file" } else { "files" },
-            if t.undone { "put back as before" } else { "changed" }
-        );
-        let list = self.feat.changes.as_ref().filter(|c| c.turn == turn);
-        let open = list.is_some_and(|c| c.open);
-        let button = self.btn(
-            &format!("rwd{turn}"),
-            Some(if t.undone { "refresh" } else { "undo" }),
-            if t.undone { "Redo" } else { "Undo changes" },
-            (!self.working()).then_some(Msg::Feat(Act::Rewind(turn))),
-            Look::tonal().p(pad(6.0, 13.0)),
-            TEXT,
-        );
-        let head = self.tap(
-            &format!("chg{turn}"),
-            row![
-                icon("file", 15.0, MUTED),
-                txt(count, 13.0, TEXT).width(Length::Fill),
-                icon(if open { "down" } else { "up" }, 11.0, FAINT)
-            ]
-            .spacing(9)
-            .align_y(Alignment::Center),
-            Some(Msg::Feat(Act::Changes(turn))),
-            Look { pad: pad(6.0, 6.0), radius: 8.0, ..Look::ghost() }.w(Length::Fill),
-        );
-        let bar: El<'a> = if narrow {
-            column![head, button].spacing(7).into()
-        } else {
-            row![head, button].spacing(11).align_y(Alignment::Center).into()
-        };
-        // the list sits above the count and grows upward, so the count and button stay put
-        let mut body: iced::widget::Column<'a, Msg> = column![].spacing(7);
-        let height = self.anims.get("changes").clamp(0.0, 1.0);
-        if let Some(c) = list.filter(|c| c.open || height > 0.01) {
-            body = body.push(container(self.change_list(c)).max_height(320.0 * height).clip(true));
-        }
-        let body = body.push(bar);
-        Some(
-            container(body)
-                .padding(pad(10.0, 14.0))
-                .max_width(if narrow { f32::INFINITY } else { 720.0 })
-                .width(if narrow { Length::Fill } else { Length::Shrink })
-                .style(theme::card_plain(theme::pick(hex(0x202024), theme::PANEL_CARD), 18.0))
-                .into(),
-        )
+        let (added, removed) = self.changed_lines();
+        let words = format!("{n} {} changed", if n == 1 { "file" } else { "files" });
+        Some(self.tap(
+            "changes",
+            row![txt(words, 13.0, TEXT), self.diff_chip(added, removed, 12.5)].spacing(9).align_y(Alignment::Center),
+            Some(Msg::OpenPop(Pop::Changes)),
+            Look {
+                base: alpha(SURFACE3, if self.pop == Some(Pop::Changes) { 0.9 } else { 0.0 }),
+                hover: SURFACE3,
+                line: Color::TRANSPARENT,
+                line_hover: Color::TRANSPARENT,
+                radius: 999.0,
+                pad: pad(7.0, 12.0),
+                width: Length::Shrink,
+            },
+        ))
     }
 
-    fn change_list<'a>(&'a self, c: &'a Changes) -> El<'a> {
+    /// Every file waiting, each to be accepted or rejected, and all of them at once.
+    pub(crate) fn changes_panel(&self) -> El<'_> {
         let wrap = iced::widget::text::Wrapping::WordOrGlyph;
-        let mut rows: iced::widget::Column<'a, Msg> = column![].spacing(2);
-        for (i, f) in c.files.iter().enumerate() {
-            let shown = c.shown == Some(i);
-            rows = rows.push(self.tap(
-                &format!("chf{}-{i}", c.turn),
+        let idle = !self.working();
+        let mut rows: iced::widget::Column<'_, Msg> = column![].spacing(2);
+        for (i, f) in self.feat.changed.iter().enumerate() {
+            let shown = self.feat.shown.as_ref() == Some(&f.path);
+            let file = self.tap(
+                &format!("chf{i}"),
                 row![
-                    txt(f.name.clone(), 12.0, if shown { TEXT } else { MUTED }).width(Length::Fill).wrapping(wrap),
+                    txt(f.name.clone(), 12.5, if shown { TEXT } else { MUTED }).width(Length::Fill).wrapping(wrap),
                     self.diff_chip(f.added, f.removed, 11.0)
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                Some(Msg::Feat(Act::ChangedFile(i))),
-                Look { pad: pad(5.0, 6.0), radius: 8.0, ..Look::ghost() }.w(Length::Fill),
-            ));
+                Some(Msg::Feat(Act::ChangedFile(f.path.clone()))),
+                Look { pad: pad(6.0, 6.0), radius: 8.0, ..Look::ghost() }.w(Length::Fill),
+            );
+            let accept = idle.then(|| Msg::Feat(Act::Accept(Some(f.path.clone()))));
+            let reject = idle.then(|| Msg::Feat(Act::Reject(Some(f.path.clone()))));
+            rows = rows.push(
+                row![
+                    file,
+                    self.icon_btn(&format!("cha{i}"), "check", accept, TEAL),
+                    self.icon_btn(&format!("chr{i}"), "x", reject, RED)
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center),
+            );
             if !shown {
                 continue;
             }
@@ -301,7 +280,7 @@ impl App {
                 continue;
             };
             const LINES: usize = 300;
-            let mut code: iced::widget::Column<'a, Msg> = column![].spacing(1);
+            let mut code: iced::widget::Column<'_, Msg> = column![].spacing(1);
             for line in diff.lines().take(LINES) {
                 let color = match line.chars().next() {
                     Some('+') => TEAL,
@@ -327,11 +306,35 @@ impl App {
                     .style(theme::card_plain(theme::pick(hex(0x141417), hex(0x101010)), 10.0)),
             );
         }
+        let all = row![
+            self.btn(
+                "ch-reject",
+                None,
+                "Reject all",
+                idle.then_some(Msg::Feat(Act::Reject(None))),
+                Look::tonal().p(pad(7.0, 14.0)),
+                TEXT,
+            ),
+            crate::ui::fill(),
+            self.btn(
+                "ch-accept",
+                Some("check"),
+                "Accept all",
+                idle.then_some(Msg::Feat(Act::Accept(None))),
+                Look::primary().p(pad(7.0, 14.0)),
+                ON_PRIMARY,
+            )
+        ]
+        .align_y(Alignment::Center);
+        let (added, removed) = self.changed_lines();
+        let head = row![bold("Changes", 14.0, TEXT), crate::ui::fill(), self.diff_chip(added, removed, 12.5)]
+            .align_y(Alignment::Center);
         // room on the right for the scrollbar
-        iced::widget::scrollable(container(rows).padding(iced::Padding { right: 12.0, ..iced::Padding::ZERO }))
+        let list = iced::widget::scrollable(container(rows).padding(iced::Padding { right: 12.0, ..iced::Padding::ZERO }))
             .style(theme::scroll_style)
-            .height(Length::Shrink)
-            .into()
+            .height(Length::Shrink);
+        // the buttons stay put while a long list scrolls
+        column![head, container(list).max_height(340.0), all].spacing(10).padding(6).into()
     }
 
     /// Commands handled here instead of going to the model. True if `text` was one.
@@ -551,45 +554,31 @@ impl App {
 
     pub(crate) fn feat_act(&mut self, a: Act) -> Task<Msg> {
         match a {
-            Act::Rewind(turn) => {
+            Act::Accept(path) => {
+                if !self.working() {
+                    if let Some(cid) = &self.cur {
+                        rewind::accept(cid, path.as_deref());
+                        self.load_rewinds();
+                    }
+                }
+            }
+            Act::Reject(path) => {
                 if self.working() {
                     return Task::none();
                 }
                 let Some(cid) = self.cur.clone() else { return Task::none() };
-                let undoing = self.feat.rewinds.get(&turn).is_some_and(|t| !t.undone);
-                let (done, left) = rewind::flip(&cid, turn);
+                let (done, left) = rewind::reject(&cid, path.as_deref());
                 self.load_rewinds();
                 if left.is_empty() {
-                    self.toast(
-                        format!(
-                            "{} {done} {}",
-                            if undoing { "Restored" } else { "Reapplied" },
-                            if done == 1 { "file" } else { "files" }
-                        ),
-                        false,
-                    );
+                    self.toast(format!("Put back {done} {}", if done == 1 { "file" } else { "files" }), false);
                 } else {
                     let names: Vec<String> =
                         left.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
-                    self.toast(format!("Left alone, changed since: {}", names.join(", ")), true);
+                    self.toast(format!("Left alone, you changed it too: {}", names.join(", ")), true);
                 }
             }
-            Act::Changes(turn) => {
-                let open = self.feat.changes.as_ref().is_some_and(|c| c.turn == turn && c.open);
-                if open {
-                    if let Some(c) = &mut self.feat.changes {
-                        c.open = false;
-                    }
-                    self.anims.set("changes", 0.0);
-                } else if let Some(t) = self.feat.rewinds.get(&turn) {
-                    self.feat.changes = Some(Changes { turn, open: true, files: file_diffs(t), shown: None });
-                    self.anims.snap("changes", 0.0, 1.0);
-                }
-            }
-            Act::ChangedFile(i) => {
-                if let Some(c) = &mut self.feat.changes {
-                    c.shown = (c.shown != Some(i)).then_some(i);
-                }
+            Act::ChangedFile(path) => {
+                self.feat.shown = (self.feat.shown.as_ref() != Some(&path)).then_some(path);
             }
             Act::Details(id) => {
                 if !self.feat.open.remove(&id) {
